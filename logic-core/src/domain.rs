@@ -48,8 +48,8 @@ const MAX_DOCUMENT_TITLE_LENGTH: usize = 200;
 const MAX_QUESTION_TITLE_LENGTH: usize = 500;
 /// 单个选项显示文字的 Unicode 标量值上限。
 const MAX_CHOICE_LABEL_LENGTH: usize = 500;
-/// 提交结束语的 Unicode 标量值上限。
-const MAX_THANK_YOU_LENGTH: usize = 1000;
+/// 提交结束语与结束节点自定义文案的 Unicode 标量值上限。
+pub(crate) const MAX_THANK_YOU_LENGTH: usize = 1000;
 /// 评分端点说明的 Unicode 标量值上限。
 const MAX_RATING_LABEL_LENGTH: usize = 100;
 
@@ -255,6 +255,17 @@ impl Document {
         check_length(&self.description, MAX_TEXT_LENGTH, None, "调查说明")?;
         check_length(&self.purpose, MAX_TEXT_LENGTH, None, "收集目的")?;
         check_length(&self.thank_you, MAX_THANK_YOU_LENGTH, None, "结束语")?;
+        if let Some(flow) = self.logic.as_ref().and_then(|logic| logic.flow.as_ref()) {
+            for node in &flow.nodes {
+                if let FlowNode::End {
+                    message: Some(text),
+                    ..
+                } = node
+                {
+                    check_length(text, MAX_THANK_YOU_LENGTH, None, "结束节点文案")?;
+                }
+            }
+        }
         if self.questions.len() > MAX_QUESTIONS {
             return Err(ValidationError::new(
                 None,

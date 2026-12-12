@@ -889,3 +889,56 @@ fn match_and_rounding_functions_round_trip_in_text() {
         logic
     );
 }
+
+/// 多终点自定义文案与转义字符文本往返保持一致
+#[test]
+fn multi_end_custom_messages_and_escapes_round_trip_in_text() {
+    let document: Document = serde_json::from_value(support::flow_document("multi_end")).unwrap();
+    let logic = document.logic.as_ref().unwrap();
+    let formatted = format_logic_text(logic, &document.questions).unwrap();
+    assert!(
+        formatted.contains(
+            "end n3 = complete \"感谢参与！请凭回执号前往学生活动中心 201 领取纪念品。\";"
+        ),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "end n4 = screen_out \"本次调研仅面向本校本科生开放，感谢研究生同学关注。\";"
+        ),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("end n5 = screen_out \"本次调研仅面向校内同学开放，感谢您的支持。\";"),
+        "{formatted}"
+    );
+    assert_eq!(
+        parse_logic_text(&formatted, &document.questions).unwrap(),
+        *logic
+    );
+
+    // 转义引号、换行、反斜杠与显式空串均满足 parse(format(parse(t))) == parse(t)。
+    let escaped = concat!(
+        "dsl 1 semantics 1;\n",
+        "bind question q1 = \"00000000-0000-4000-8000-000000000001\";\n",
+        "bind option o1 = \"00000000-0000-4000-8000-000000000101\";\n",
+        "bind node p1 = \"00000000-0000-4000-8000-000000001001\";\n",
+        "bind node b1 = \"00000000-0000-4000-8000-000000001002\";\n",
+        "bind node ok = \"00000000-0000-4000-8000-000000001003\";\n",
+        "bind node reject = \"00000000-0000-4000-8000-000000001004\";\n",
+        "entry p1;\n",
+        "page p1 [q1] -> b1;\n",
+        "branch b1 {\n",
+        "  when selected(q1, o1) -> ok;\n",
+        "  else -> reject;\n",
+        "}\n",
+        "end ok = complete \"第一行\\n含\\\"引号\\\"与\\\\反斜杠\";\n",
+        "end reject = screen_out \"\";\n",
+    );
+    let parsed = parse_logic_text(escaped, &document.questions).unwrap();
+    let reformatted = format_logic_text(&parsed, &document.questions).unwrap();
+    assert_eq!(
+        parse_logic_text(&reformatted, &document.questions).unwrap(),
+        parsed
+    );
+}

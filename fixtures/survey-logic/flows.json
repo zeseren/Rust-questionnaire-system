@@ -439,6 +439,83 @@
           }
         ]
       }
+    },
+    "multi_end": {
+      "title": "多终点自定义结束语",
+      "description": "",
+      "purpose": "验证多终点自定义文案契约",
+      "thank_you": "默认结束语",
+      "questions": [
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "title": "身份核验",
+          "required": true,
+          "type": "single_choice",
+          "options": [
+            {"id": "00000000-0000-4000-8000-000000000101", "label": "本校本科生"},
+            {"id": "00000000-0000-4000-8000-000000000102", "label": "本校研究生"},
+            {"id": "00000000-0000-4000-8000-000000000103", "label": "校外访客"}
+          ]
+        }
+      ],
+      "logic": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "variables": [],
+        "rules": [],
+        "flow": {
+          "entry": "00000000-0000-4000-8000-000000001001",
+          "nodes": [
+            {
+              "type": "page",
+              "id": "00000000-0000-4000-8000-000000001001",
+              "question_ids": ["00000000-0000-4000-8000-000000000001"],
+              "next": "00000000-0000-4000-8000-000000001002"
+            },
+            {
+              "type": "branch",
+              "id": "00000000-0000-4000-8000-000000001002",
+              "branches": [
+                {
+                  "when": {
+                    "op": "selected",
+                    "question_id": "00000000-0000-4000-8000-000000000001",
+                    "option_id": "00000000-0000-4000-8000-000000000101"
+                  },
+                  "target": "00000000-0000-4000-8000-000000001003"
+                },
+                {
+                  "when": {
+                    "op": "selected",
+                    "question_id": "00000000-0000-4000-8000-000000000001",
+                    "option_id": "00000000-0000-4000-8000-000000000102"
+                  },
+                  "target": "00000000-0000-4000-8000-000000001004"
+                }
+              ],
+              "otherwise": "00000000-0000-4000-8000-000000001005"
+            },
+            {
+              "type": "end",
+              "id": "00000000-0000-4000-8000-000000001003",
+              "outcome": "complete",
+              "message": "感谢参与！请凭回执号前往学生活动中心 201 领取纪念品。"
+            },
+            {
+              "type": "end",
+              "id": "00000000-0000-4000-8000-000000001004",
+              "outcome": "screen_out",
+              "message": "本次调研仅面向本校本科生开放，感谢研究生同学关注。"
+            },
+            {
+              "type": "end",
+              "id": "00000000-0000-4000-8000-000000001005",
+              "outcome": "screen_out",
+              "message": "本次调研仅面向校内同学开放，感谢您的支持。"
+            }
+          ]
+        }
+      }
     }
   },
   "compilation": [
@@ -1296,6 +1373,80 @@
             ],
             "answers": {"00000000-0000-4000-8000-000000000001": "00000000-0000-4000-8000-000000000101"},
             "errors": {"00000000-0000-4000-8000-000000000002": "required_answer"}
+          },
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "多终点节点按分支返回对应自定义结束语",
+      "document": "multi_end",
+      "steps": [
+        {
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001001",
+            "outcome": null,
+            "end_message": null
+          },
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"change\",\"question_id\":\"00000000-0000-4000-8000-000000000001\",\"value\":\"00000000-0000-4000-8000-000000000101\"}",
+          "expected": {"outcome": null, "end_message": null},
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"next\"}",
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001003",
+            "outcome": "complete",
+            "end_message": "感谢参与！请凭回执号前往学生活动中心 201 领取纪念品。"
+          },
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"previous\"}",
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001001",
+            "outcome": null,
+            "end_message": null
+          },
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"change\",\"question_id\":\"00000000-0000-4000-8000-000000000001\",\"value\":\"00000000-0000-4000-8000-000000000102\"}",
+          "expected": {"outcome": null, "end_message": null},
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"next\"}",
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001004",
+            "outcome": "screen_out",
+            "end_message": "本次调研仅面向本校本科生开放，感谢研究生同学关注。"
+          },
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"previous\"}",
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001001",
+            "outcome": null,
+            "end_message": null
+          },
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"change\",\"question_id\":\"00000000-0000-4000-8000-000000000001\",\"value\":\"00000000-0000-4000-8000-000000000103\"}",
+          "expected": {"outcome": null, "end_message": null},
+          "error": null
+        },
+        {
+          "event_json": "{\"type\":\"next\"}",
+          "expected": {
+            "current_node": "00000000-0000-4000-8000-000000001005",
+            "outcome": "screen_out",
+            "end_message": "本次调研仅面向校内同学开放，感谢您的支持。"
           },
           "error": null
         }

@@ -8,7 +8,7 @@ use serde_json::Value;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::domain::{Answer, Document, Question};
+use crate::domain::{Answer, Document, MAX_THANK_YOU_LENGTH, Question};
 use crate::logic::{
     CompilationContext, CompiledExpression, LogicError, LogicErrorCode, LogicValue, LogicValueType,
     error,
@@ -83,13 +83,16 @@ pub enum FlowNode {
         #[serde(deserialize_with = "crate::identity::deserialize")]
         otherwise: Uuid,
     },
-    /// 终点。
+    /// 终点节点：支持区分完成或甄别淘汰的自定义结束语。
     End {
         /// 终点身份。
         #[serde(deserialize_with = "crate::identity::deserialize")]
         id: Uuid,
         /// 结果种类。
         outcome: FlowOutcome,
+        /// 可选节点级结束语，最多 1000 个 Unicode 标量值；缺省时回退到问卷级结束语或默认提示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
 }
 
@@ -193,6 +196,7 @@ pub(crate) enum Node {
     End {
         id: Uuid,
         outcome: FlowOutcome,
+        message: Option<String>,
     },
 }
 
@@ -216,6 +220,7 @@ impl CompiledFlow {
                 Node::End {
                     id: IMPLICIT_END_ID,
                     outcome: FlowOutcome::Complete,
+                    message: None,
                 },
             ]
             .into(),
@@ -438,10 +443,20 @@ pub(crate) fn compile_flow(
                 questions: question_ids.clone(),
                 next: structure.indices[next],
             },
-            FlowNode::End { id, outcome } => Node::End {
-                id: *id,
-                outcome: *outcome,
-            },
+            FlowNode::End {
+                id,
+                outcome,
+                message,
+            } => {
+                if let Some(text) = message {
+                    validate_end_message(text, index)?;
+                }
+                Node::End {
+                    id: *id,
+                    outcome: *outcome,
+                    message: message.clone(),
+                }
+            }
             FlowNode::Branch {
                 branches,
                 otherwise,
@@ -455,6 +470,20 @@ pub(crate) fn compile_flow(
     Ok(CompiledFlow {
         nodes: nodes.into(),
     })
+}
+
+/// 校验结束节点自定义文案：拒绝空字符与超过 1000 个 Unicode 标量值的文本。
+fn validate_end_message(text: &str, index: usize) -> Result<(), LogicError> {
+    let path = || format!("$.logic.flow.nodes[{index}].message");
+    for (count, character) in text.chars().enumerate() {
+        if count == MAX_THANK_YOU_LENGTH {
+            return Err(error(LogicErrorCode::LimitExceeded, &path(), None));
+        }
+        if character == '\0' {
+            return Err(error(LogicErrorCode::InvalidSyntax, &path(), None));
+        }
+    }
+    Ok(())
 }
 
 /// 题目身份到文档下标的一次性索引；流程编译保证页面题目都来自本文档。
@@ -521,6 +550,8 @@ pub struct FlowSnapshot<'a> {
     pub current_node: Uuid,
     /// 只有真正前进到结束节点后才有结果。
     pub outcome: Option<FlowOutcome>,
+    /// 抵达结束节点时的自定义结束语；未配置或尚未抵达结束节点时为 `None`。
+    pub end_message: Option<&'a str>,
     /// 实际访问且仍有效的历史。
     pub history: Vec<Uuid>,
     /// 根据当前答案推导出的页面及结束节点路径。
@@ -564,6 +595,9 @@ pub struct EvaluatedResponse {
     pub path: Vec<Uuid>,
     /// 路径终点：正常完成或筛选结束；筛选结束同样可以持久化为正式记录。
     pub outcome: FlowOutcome,
+    /// 抵达结束节点时的自定义结束语；未配置时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_message: Option<String>,
 }
 
 /// 已存储答案的重建结果：规范化答案与题目适用性（跳过路径分配）。
@@ -689,7 +723,7 @@ impl CompiledPlan {
         answers: &BTreeMap<Uuid, Value>,
     ) -> Result<StoredStates, LogicError> {
         let projection = self.project(document, answers);
-        let (visible, _) = self.check_projection(document, &projection, answers)?;
+        let (visible, _, _) = self.check_projection(document, &projection, answers)?;
         let states = Self::question_states(&document.questions, &projection, &visible);
         Ok((projection.answers, states))
     }
@@ -721,23 +755,25 @@ impl CompiledPlan {
         inputs: &BTreeMap<Uuid, Value>,
     ) -> Result<EvaluatedResponse, LogicError> {
         let projection = self.project(document, inputs);
-        let (visible, outcome) = self.check_projection(document, &projection, inputs)?;
+        let (visible, outcome, end_message) =
+            self.check_projection(document, &projection, inputs)?;
         let question_states = Self::question_states(&document.questions, &projection, &visible);
         Ok(EvaluatedResponse {
             answers: projection.answers,
             question_states,
             path: self.flow.ids(&projection.path),
             outcome,
+            end_message: end_message.map(str::to_owned),
         })
     }
 
-    /// 校验投影，错误顺序与提交路径完全一致；返回可见题目集合与终点结果。
+    /// 校验投影，错误顺序与提交路径完全一致；返回可见题目集合、终点结果与可选终点文案。
     fn check_projection(
         &self,
         document: &Document,
         projection: &Projection,
         inputs: &BTreeMap<Uuid, Value>,
-    ) -> Result<(BTreeSet<Uuid>, FlowOutcome), LogicError> {
+    ) -> Result<(BTreeSet<Uuid>, FlowOutcome, Option<&str>), LogicError> {
         for question in &document.questions {
             if let Some(failure) = projection.answer_error(question.id) {
                 return Err(failure);
@@ -756,11 +792,14 @@ impl CompiledPlan {
                 ));
             }
         }
-        let outcome = match projection.path.last().map(|index| &self.flow.nodes[*index]) {
-            Some(Node::End { outcome, .. }) => *outcome,
-            _ => return Err(error(LogicErrorCode::UnknownCondition, "$.route", None)),
-        };
-        Ok((visible, outcome))
+        let (outcome, end_message) =
+            match projection.path.last().map(|index| &self.flow.nodes[*index]) {
+                Some(Node::End {
+                    outcome, message, ..
+                }) => (*outcome, message.as_deref()),
+                _ => return Err(error(LogicErrorCode::UnknownCondition, "$.route", None)),
+            };
+        Ok((visible, outcome, end_message))
     }
 
     fn question_states(
@@ -995,12 +1034,16 @@ impl FlowSession {
     #[must_use]
     pub fn snapshot(&self) -> FlowSnapshot<'_> {
         let current = self.current();
+        let (outcome, end_message) = match &self.evaluator.plan.flow.nodes[current] {
+            Node::End {
+                outcome, message, ..
+            } => (Some(*outcome), message.as_deref()),
+            _ => (None, None),
+        };
         FlowSnapshot {
             current_node: self.evaluator.plan.flow.id(current),
-            outcome: match &self.evaluator.plan.flow.nodes[current] {
-                Node::End { outcome, .. } => Some(*outcome),
-                _ => None,
-            },
+            outcome,
+            end_message,
             history: self.evaluator.plan.flow.ids(&self.history),
             path: self.evaluator.plan.flow.ids(&self.projection.path),
             visible: &self.projection.visible,

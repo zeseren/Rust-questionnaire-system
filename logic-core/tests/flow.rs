@@ -189,6 +189,7 @@ fn flow_node_limit_allows_256_and_rejects_257() {
     nodes.push(FlowNode::End {
         id: Uuid::from_u128(1_000 + 255),
         outcome: FlowOutcome::Complete,
+        message: None,
     });
     document.logic.as_mut().unwrap().flow = Some(FlowDefinition {
         entry: Uuid::from_u128(1_000),
@@ -218,6 +219,7 @@ fn flow_node_limit_allows_256_and_rejects_257() {
         .map(|index| FlowNode::End {
             id: Uuid::from_u128(1_000 + index),
             outcome: FlowOutcome::Complete,
+            message: None,
         })
         .collect();
     document.logic.as_mut().unwrap().flow = Some(FlowDefinition {
@@ -591,6 +593,56 @@ fn dynamic_required_unknown_rebuilds_responses_as_not_required() {
         .unwrap();
     assert_eq!(evaluated.outcome, FlowOutcome::Complete);
     assert_eq!(evaluated.answers[&id(2)], json!("保留输入"));
+    assert_eq!(evaluated.end_message, None);
+}
+
+/// 多终点流程的会话快照与服务端重建保持自定义结束语一致
+#[test]
+fn multi_end_flow_keeps_custom_end_messages_consistent_between_session_and_evaluator() {
+    let document = document("multi_end");
+    let evaluator = FlowEvaluator::new(&document).unwrap();
+    let cases = [
+        (
+            id(101),
+            FlowOutcome::Complete,
+            "感谢参与！请凭回执号前往学生活动中心 201 领取纪念品。",
+        ),
+        (
+            id(102),
+            FlowOutcome::ScreenOut,
+            "本次调研仅面向本校本科生开放，感谢研究生同学关注。",
+        ),
+        (
+            id(103),
+            FlowOutcome::ScreenOut,
+            "本次调研仅面向校内同学开放，感谢您的支持。",
+        ),
+    ];
+
+    for (option_id, expected_outcome, expected_message) in cases {
+        let mut session = FlowSession::new(&document).unwrap();
+        assert_eq!(session.snapshot().end_message, None);
+        session
+            .dispatch(FlowEvent::Change {
+                question_id: id(1),
+                value: json!(option_id.to_string()),
+            })
+            .unwrap();
+        assert_eq!(session.snapshot().end_message, None);
+        session.dispatch(FlowEvent::Next).unwrap();
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.outcome, Some(expected_outcome));
+        assert_eq!(snapshot.end_message, Some(expected_message));
+
+        let evaluated = evaluator
+            .evaluate_answers(vec![Answer {
+                question_id: id(1),
+                value: json!(option_id.to_string()),
+            }])
+            .unwrap();
+        assert_eq!(evaluated.outcome, expected_outcome);
+        assert_eq!(evaluated.end_message.as_deref(), Some(expected_message));
+    }
 }
 
 // JSON 的整数与浮点表示不影响数值语义，其他字段仍严格比较。

@@ -70,6 +70,7 @@ fn 结束(value: u128) -> FlowNode {
     FlowNode::End {
         id: id(value),
         outcome: FlowOutcome::Complete,
+        message: None,
     }
 }
 
@@ -303,4 +304,118 @@ fn flow_continuation_identity_returns_old_to_new_node_mapping() {
     assert_eq!(flow.entry, 映射[&id(201)]);
     assert_eq!(flow.nodes[0].id(), 映射[&id(201)]);
     assert_eq!(flow.nodes[1].id(), 映射[&id(202)]);
+}
+
+/// 结束节点自定义文案穿透快照与求值并在重签身份时保留
+#[test]
+fn end_node_message_propagates_to_snapshot_and_evaluation_and_survives_renew_ids() {
+    let mut flow = FlowDefinition {
+        entry: id(201),
+        nodes: vec![
+            页面(201, &[1], 202),
+            FlowNode::Branch {
+                id: id(202),
+                branches: vec![FlowBranch {
+                    when: json!({
+                        "op": "selected",
+                        "question_id": id(1).to_string(),
+                        "option_id": id(101).to_string(),
+                    }),
+                    target: id(203),
+                }],
+                otherwise: id(204),
+            },
+            FlowNode::End {
+                id: id(203),
+                outcome: FlowOutcome::Complete,
+                message: Some("领奖结束语".into()),
+            },
+            FlowNode::End {
+                id: id(204),
+                outcome: FlowOutcome::ScreenOut,
+                message: Some("仅面向本校同学".into()),
+            },
+        ],
+    };
+    let 问卷 = 文档(vec![单选题(1, &[101, 102])], Some(逻辑(flow.clone())));
+    let mut 会话 = FlowSession::new(&问卷).unwrap();
+    assert_eq!(会话.snapshot().end_message, None, "未抵达终点时无结束语");
+
+    会话
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!(id(101).to_string()),
+        })
+        .unwrap();
+    assert_eq!(
+        会话.snapshot().end_message,
+        None,
+        "停留在页面时即使路径已确定也不提前输出结束语"
+    );
+    会话.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(会话.snapshot().outcome, Some(FlowOutcome::Complete));
+    assert_eq!(会话.snapshot().end_message, Some("领奖结束语"));
+
+    let complete = 会话
+        .evaluate_answers(vec![Answer {
+            question_id: id(1),
+            value: json!(id(101).to_string()),
+        }])
+        .unwrap();
+    assert_eq!(complete.outcome, FlowOutcome::Complete);
+    assert_eq!(complete.end_message.as_deref(), Some("领奖结束语"));
+
+    let screened = 会话
+        .evaluate_answers(vec![Answer {
+            question_id: id(1),
+            value: json!(id(102).to_string()),
+        }])
+        .unwrap();
+    assert_eq!(screened.outcome, FlowOutcome::ScreenOut);
+    assert_eq!(screened.end_message.as_deref(), Some("仅面向本校同学"));
+
+    // 重签身份时只更新节点 ID，保留自定义文案。
+    flow.renew_ids(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    match &flow.nodes[2] {
+        FlowNode::End { message, .. } => assert_eq!(message.as_deref(), Some("领奖结束语")),
+        _ => panic!("第三节点必须是结束节点"),
+    }
+    match &flow.nodes[3] {
+        FlowNode::End { message, .. } => assert_eq!(message.as_deref(), Some("仅面向本校同学")),
+        _ => panic!("第四节点必须是结束节点"),
+    }
+}
+
+/// 结束节点文案校验长度上限与空字符
+#[test]
+fn end_node_message_validates_length_limit_and_null_character() {
+    let questions = [单选题(1, &[101, 102])];
+    let make_logic = |message: String| {
+        逻辑(FlowDefinition {
+            entry: id(201),
+            nodes: vec![
+                页面(201, &[1], 202),
+                FlowNode::End {
+                    id: id(202),
+                    outcome: FlowOutcome::ScreenOut,
+                    message: Some(message),
+                },
+            ],
+        })
+    };
+
+    // 恰好 1000 个补充平面字符仍按 1000 个标量值放行。
+    assert!(make_logic("😀".repeat(1_000)).compile(&questions).is_ok());
+
+    let overlong = make_logic("😀".repeat(1_001))
+        .compile(&questions)
+        .unwrap_err();
+    assert_eq!(overlong.code, LogicErrorCode::LimitExceeded);
+    assert_eq!(overlong.path, "$.logic.flow.nodes[1].message");
+
+    let nul = make_logic("无效\0文案".into())
+        .compile(&questions)
+        .unwrap_err();
+    assert_eq!(nul.code, LogicErrorCode::InvalidSyntax);
+    assert_eq!(nul.path, "$.logic.flow.nodes[1].message");
 }

@@ -30,7 +30,7 @@ page = { kw_page ~ identifier ~ references ~ "->" ~ identifier ~ ";" }
 branch = { kw_branch ~ identifier ~ "{" ~ branch_case* ~ otherwise ~ "}" }
 branch_case = { kw_when ~ expression ~ "->" ~ identifier ~ ";" }
 otherwise = { kw_else ~ "->" ~ identifier ~ ";" }
-end = { kw_end ~ identifier ~ "=" ~ outcome ~ ";" }
+end = { kw_end ~ identifier ~ "=" ~ outcome ~ string? ~ ";" }
 outcome = @{ ("complete" | "screen_out") ~ !identifier_continue }
 references = { "[" ~ (identifier ~ ("," ~ identifier)*)? ~ "]" }
 

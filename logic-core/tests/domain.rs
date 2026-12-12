@@ -946,9 +946,14 @@ fn document_copy_with_logic_and_flow_keeps_references_consistent() {
         }
     }
     match &flow.nodes[5] {
-        questionnaire_logic::domain::FlowNode::End { id, outcome } => {
+        questionnaire_logic::domain::FlowNode::End {
+            id,
+            outcome,
+            message,
+        } => {
             assert_eq!(*id, new_nodes[5]);
             assert_eq!(*outcome, questionnaire_logic::domain::FlowOutcome::Complete);
+            assert_eq!(*message, None);
         }
         node => panic!("最后一个节点必须是结束：{node:?}"),
     }
@@ -973,6 +978,77 @@ fn document_copy_with_logic_and_flow_keeps_references_consistent() {
         logic.rules[1].required_if.as_ref().unwrap()["value"]["left"]["variable_id"],
         json!(new_variables[0])
     );
+}
+
+/// 结束节点文案在草稿校验中遵守长度与空字符限制且复制后保留
+#[test]
+fn end_node_message_obeys_draft_limits_and_survives_document_copy() {
+    let mut doc: Document = serde_json::from_value(support::flow_document("multi_end")).unwrap();
+    doc.validate_draft().expect("合法多终点文案应通过草稿校验");
+    doc.validate_publish().expect("合法多终点问卷应可发布");
+
+    // 恰好 1000 个字符允许保存，1001 个字符与空字符在草稿阶段即被拒绝。
+    let set_end_message = |doc: &mut Document, text: String| {
+        if let Some(questionnaire_logic::domain::FlowNode::End { message, .. }) = doc
+            .logic
+            .as_mut()
+            .unwrap()
+            .flow
+            .as_mut()
+            .unwrap()
+            .nodes
+            .get_mut(2)
+        {
+            *message = Some(text);
+        }
+    };
+    let mut boundary = doc.clone();
+    set_end_message(&mut boundary, "完".repeat(1_000));
+    boundary
+        .validate_draft()
+        .expect("1000 字符结束节点文案应通过");
+    set_end_message(&mut boundary, "完".repeat(1_001));
+    let error = boundary.validate_draft().unwrap_err();
+    assert_eq!(error.question_id, None);
+    assert_eq!(error.message, "结束节点文案最多允许 1000 个 Unicode 字符");
+
+    let mut with_nul = doc.clone();
+    set_end_message(&mut with_nul, "含\0空字符".into());
+    let error = with_nul.validate_draft().unwrap_err();
+    assert_eq!(error.question_id, None);
+    assert_eq!(error.message, "结束节点文案不能包含 U+0000 空字符");
+
+    // 复制重写 ID 后各终点自定义文案保持原样。
+    let expected_messages: Vec<Option<String>> = doc
+        .logic
+        .as_ref()
+        .unwrap()
+        .flow
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|node| match node {
+            questionnaire_logic::domain::FlowNode::End { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    doc.renew_ids();
+    let actual_messages: Vec<Option<String>> = doc
+        .logic
+        .as_ref()
+        .unwrap()
+        .flow
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|node| match node {
+            questionnaire_logic::domain::FlowNode::End { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actual_messages, expected_messages);
 }
 
 /// 读取选择题选项身份；其他题型没有选项。

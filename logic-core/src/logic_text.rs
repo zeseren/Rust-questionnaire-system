@@ -309,6 +309,8 @@ enum Location {
     },
     /// 分支节点的默认出口；路径到 `otherwise`。
     BranchOtherwise(usize),
+    /// 结束节点的自定义文案；路径到 `message`，用于精确指向超长或含空字符的字符串字面量。
+    EndMessage(usize),
 }
 
 impl Location {
@@ -323,6 +325,7 @@ impl Location {
                 format!("$.logic.flow.nodes[{node}].branches[{case}]")
             }
             Self::BranchOtherwise(node) => format!("$.logic.flow.nodes[{node}].otherwise"),
+            Self::EndMessage(node) => format!("$.logic.flow.nodes[{node}].message"),
         }
     }
 }
@@ -846,14 +849,28 @@ impl<'a> Compiler<'a> {
                             question_ids: self.references(next(&mut fields), Category::Question)?,
                             next: self.reference(next(&mut fields), Category::Node)?,
                         },
-                        Rule::end => FlowNode::End {
-                            id,
-                            outcome: if next(&mut fields).as_str() == "complete" {
+                        Rule::end => {
+                            let outcome = if next(&mut fields).as_str() == "complete" {
                                 FlowOutcome::Complete
                             } else {
                                 FlowOutcome::ScreenOut
-                            },
-                        },
+                            };
+                            let message = match fields.next() {
+                                Some(pair) => {
+                                    self.locations.push((
+                                        Location::EndMessage(nodes.len()),
+                                        pair.as_span().start(),
+                                    ));
+                                    Some(string(self.source, &pair)?)
+                                }
+                                None => None,
+                            };
+                            FlowNode::End {
+                                id,
+                                outcome,
+                                message,
+                            }
+                        }
                         _ => {
                             let mut branches = Vec::new();
                             let node_index = nodes.len();
@@ -1431,13 +1448,28 @@ impl Formatter {
                     }
                     write!(self.output, "] -> {next};").expect("写入 String 不会失败");
                 }
-                FlowNode::End { id, outcome } => {
+                FlowNode::End {
+                    id,
+                    outcome,
+                    message,
+                } => {
                     let node = alias(&self.aliases, *id)?;
                     let outcome = match outcome {
                         FlowOutcome::Complete => "complete",
                         FlowOutcome::ScreenOut => "screen_out",
                     };
-                    write!(self.output, "end {node} = {outcome};").expect("写入 String 不会失败");
+                    match message {
+                        Some(text) => {
+                            let quoted = serde_json::to_string(text)
+                                .map_err(|_| error(LogicErrorCode::InvalidSyntax, "$", None))?;
+                            write!(self.output, "end {node} = {outcome} {quoted};")
+                                .expect("写入 String 不会失败");
+                        }
+                        None => {
+                            write!(self.output, "end {node} = {outcome};")
+                                .expect("写入 String 不会失败");
+                        }
+                    }
                 }
                 FlowNode::Branch {
                     id,

@@ -44,7 +44,11 @@ export interface SurveySummary {
   title: string
   status: Status
   mode: FillingMode | null
+  open_at: string | null
   deadline: string | null
+  max_responses: number | null
+  complete_count: number
+  has_access_code: boolean
   taken_down: boolean
   revision: number
   current_version_id: string | null
@@ -53,6 +57,14 @@ export interface SurveySummary {
 }
 export interface SurveyDetail extends Omit<SurveySummary, 'title'> {
   draft: SurveyDocument
+}
+/** 回收设置增量更新载荷；字段省略保留原值，null 清空对应配置。 */
+export interface CollectionSettings {
+  mode?: FillingMode
+  open_at?: string | null
+  deadline?: string | null
+  max_responses?: number | null
+  access_code?: string | null
 }
 export interface SurveyCounts {
   unpublished: number
@@ -83,7 +95,10 @@ export interface PublicSurvey {
   version_id: string
   version_number: number
   mode: FillingMode
+  open_at: string | null
   deadline: string | null
+  max_responses: number | null
+  remaining_responses: number | null
   document: SurveyDocument
   privacy: PrivacyNotice
 }
@@ -94,7 +109,12 @@ export interface PublicSurveyMeta {
   description: string
   purpose: string
   mode: FillingMode
+  open_at: string | null
+  server_now: string
   deadline: string | null
+  max_responses: number | null
+  remaining_responses: number | null
+  requires_access_code: boolean
   privacy: PrivacyNotice
 }
 export interface PrivacyNotice {
@@ -112,12 +132,15 @@ export interface Submission {
   version_id: string
   idempotency_key: string
   answers: Answer[]
+  channel?: string | null
 }
 export interface Receipt {
   status: 'submitted'
   receipt_id: string
   /** 完整答卷或筛选结束；两者都返回回执，但不一定生成可统计答卷。 */
   outcome: FlowOutcome
+  /** 最终展示的结束语（节点自定义文案 > 问卷级 thank_you > 系统默认文案）。 */
+  message: string
 }
 export interface ReportSelection {
   version_id: string
@@ -126,10 +149,19 @@ export interface ReportSelection {
   from: string | null
   to: string | null
 }
+/** 报表筛选参数：版本、时间区间、可选渠道及答卷结果。 */
+export interface ReportFilter {
+  version_id?: string
+  from?: string | null
+  to?: string | null
+  channel?: string | null
+  outcome?: FlowOutcome | null
+}
 export interface ResponseSummary {
   receipt_id: string
   submitted_at: string
   outcome: FlowOutcome
+  channel: string | null
 }
 export interface ResponseDetail extends Omit<ReportSelection, 'from' | 'to'>, ResponseSummary {
   document: SurveyDocument
@@ -170,11 +202,26 @@ export interface TextResponse {
   submitted_at: string
   value: string
 }
+export interface DailyCount {
+  date: string
+  count: number
+  complete_count: number
+  screen_out_count: number
+}
+export interface ChannelCount {
+  channel: string | null
+  total_count: number
+  complete_count: number
+  screen_out_count: number
+}
 export interface Statistics extends ReportSelection {
   total_count: number
   complete_count: number
   screen_out_count: number
-  trend: { date: string; count: number }[]
+  completion_rate: number | null
+  screen_out_rate: number | null
+  trend: DailyCount[]
+  channels: ChannelCount[]
   questions: QuestionStatistics[]
 }
 export interface AdminUser extends User {
@@ -237,7 +284,7 @@ export interface FlowBranch {
 export type FlowNode =
   | { type: 'page'; id: string; question_ids: string[]; next: string }
   | { type: 'branch'; id: string; branches: FlowBranch[]; otherwise: string }
-  | { type: 'end'; id: string; outcome: FlowOutcome }
+  | { type: 'end'; id: string; outcome: FlowOutcome; message?: string }
 export interface FlowDefinition {
   entry: string
   nodes: FlowNode[]
@@ -253,6 +300,8 @@ export type FlowEvent =
 export interface FlowSnapshot {
   current_node: string
   outcome: FlowOutcome | null
+  /** 抵达结束节点时的自定义结束语；未配置或尚未抵达结束节点时为 null。 */
+  end_message: string | null
   history: string[]
   path: string[]
   visible: string[]

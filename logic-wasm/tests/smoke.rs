@@ -215,3 +215,45 @@ fn inspection_envelope_returns_scanned_bindings_after_syntax_error() {
             .is_some_and(|column| column >= 1)
     );
 }
+
+/// 结束节点自定义文案穿透_wasm_解析格式化与超长诊断信封
+#[test]
+fn end_node_custom_message_passes_through_wasm_parse_format_and_limit_error_envelope() {
+    let multi_end = support::flow_document("multi_end");
+    let questions = multi_end["questions"].to_string();
+    let logic = multi_end["logic"].to_string();
+
+    let formatted = ok_envelope(&logic_wasm::format_logic_text(&logic, &questions));
+    let text = formatted.as_str().expect("格式化必须返回字符串");
+    assert!(
+        text.contains(
+            "end n4 = screen_out \"本次调研仅面向本校本科生开放，感谢研究生同学关注。\";"
+        ),
+        "{text}"
+    );
+
+    let reparsed = ok_envelope(&logic_wasm::parse_logic_text(text, &questions));
+    assert_eq!(
+        reparsed["flow"]["nodes"][2]["message"],
+        "感谢参与！请凭回执号前往学生活动中心 201 领取纪念品。"
+    );
+    assert_eq!(
+        reparsed["flow"]["nodes"][3]["message"],
+        "本次调研仅面向本校本科生开放，感谢研究生同学关注。"
+    );
+    assert_eq!(
+        reparsed["flow"]["nodes"][4]["message"],
+        "本次调研仅面向校内同学开放，感谢您的支持。"
+    );
+
+    // 超长 1001 字符结束语经解析信封穿透 limit_exceeded 与精确行列。
+    let overlong_text = text.replace(
+        "本次调研仅面向本校本科生开放，感谢研究生同学关注。",
+        &"超".repeat(1_001),
+    );
+    let error = domain_envelope(&logic_wasm::parse_logic_text(&overlong_text, &questions));
+    assert_eq!(error["code"], "limit_exceeded", "{error}");
+    assert_eq!(error["path"], "$.logic.flow.nodes[3].message", "{error}");
+    assert!(error["line"].as_u64().is_some_and(|line| line >= 1));
+    assert_eq!(error["column"], 21, "{error}");
+}

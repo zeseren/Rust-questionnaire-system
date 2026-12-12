@@ -164,3 +164,78 @@ fn inspection_still_returns_scanned_bindings_after_later_syntax_error() {
     assert!(inspection.error.is_none(), "合法文本不应报错");
     assert_eq!(inspection.bindings.len(), 1);
 }
+
+/// 结束节点文案解析区分空串与缺省并精确定位超长与空字符错误
+#[test]
+fn end_message_parsing_distinguishes_empty_from_omitted_and_locates_invalid_messages() {
+    use crate::flow::{FlowNode, FlowOutcome};
+    use crate::logic_text::format_logic_text;
+
+    let questions = [Question {
+        id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
+        title: "文本".into(),
+        required: false,
+        kind: QuestionKind::Text { max_length: 10 },
+    }];
+    let header = concat!(
+        "dsl 1 semantics 1;\n",
+        "bind question q1 = \"00000000-0000-4000-8000-000000000001\";\n",
+        "bind node p1 = \"00000000-0000-4000-8000-000000001001\";\n",
+        "bind node finish = \"00000000-0000-4000-8000-000000001002\";\n",
+        "entry p1;\n",
+        "page p1 [q1] -> finish;\n",
+    );
+
+    // 缺省文案与显式空串在 AST 与格式化文本中严格区分。
+    let omitted =
+        parse_logic_text(&format!("{header}end finish = screen_out;\n"), &questions).unwrap();
+    let empty = parse_logic_text(
+        &format!("{header}end finish = screen_out \"\";\n"),
+        &questions,
+    )
+    .unwrap();
+    assert_ne!(omitted, empty);
+    match &omitted.flow.as_ref().unwrap().nodes[1] {
+        FlowNode::End {
+            outcome, message, ..
+        } => {
+            assert_eq!(*outcome, FlowOutcome::ScreenOut);
+            assert_eq!(*message, None);
+        }
+        _ => panic!("第二节点必须是结束节点"),
+    }
+    match &empty.flow.as_ref().unwrap().nodes[1] {
+        FlowNode::End {
+            outcome, message, ..
+        } => {
+            assert_eq!(*outcome, FlowOutcome::ScreenOut);
+            assert_eq!(message.as_deref(), Some(""));
+        }
+        _ => panic!("第二节点必须是结束节点"),
+    }
+    let formatted_omitted = format_logic_text(&omitted, &questions).unwrap();
+    assert!(formatted_omitted.ends_with("end finish = screen_out;\n"));
+    let formatted_empty = format_logic_text(&empty, &questions).unwrap();
+    assert!(formatted_empty.ends_with("end finish = screen_out \"\";\n"));
+    assert_eq!(
+        parse_logic_text(&formatted_empty, &questions).unwrap(),
+        empty
+    );
+
+    // 1001 字符精准定位到第 7 行字符串起始引号列（列 25）。
+    let overlong = format!(
+        "{header}end finish = screen_out \"{}\";\n",
+        "超".repeat(1_001)
+    );
+    let error = parse_logic_text(&overlong, &questions).unwrap_err();
+    assert_eq!(error.error.code, LogicErrorCode::LimitExceeded);
+    assert_eq!(error.error.path, "$.logic.flow.nodes[1].message");
+    assert_eq!((error.line, error.column), (7, 25));
+
+    // 含 \u0000 精准定位到字符串起始引号列。
+    let nul = format!("{header}end finish = complete \"含\\u0000空字符\";\n");
+    let error = parse_logic_text(&nul, &questions).unwrap_err();
+    assert_eq!(error.error.code, LogicErrorCode::InvalidSyntax);
+    assert_eq!(error.error.path, "$.logic.flow.nodes[1].message");
+    assert_eq!((error.line, error.column), (7, 23));
+}

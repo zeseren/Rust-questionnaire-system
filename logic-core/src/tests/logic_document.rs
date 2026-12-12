@@ -325,6 +325,7 @@ fn resigning_identity_rewrites_alias_keys_with_entities() {
         nodes: vec![FlowNode::End {
             id: 旧节点,
             outcome: FlowOutcome::Complete,
+            message: None,
         }],
     });
     logic.aliases = BTreeMap::from([
