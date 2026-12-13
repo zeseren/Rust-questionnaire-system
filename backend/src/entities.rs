@@ -224,6 +224,7 @@ pub(crate) mod response {
         #[sea_orm(column_type = "JsonBinary")]
         pub question_states: Json,
         pub channel: Option<String>,
+        pub duration_ms: Option<i64>,
         pub submitted_at: DateTimeUtc,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -63,6 +63,7 @@ CREATE TABLE responses (
     outcome text NOT NULL CHECK (outcome IN ('complete', 'screen_out')),
     question_states jsonb NOT NULL CHECK (jsonb_typeof(question_states) = 'object'),
     channel varchar(32) CHECK (channel IS NULL OR (char_length(btrim(channel)) > 0 AND channel !~ '[[:cntrl:]]')),
+    duration_ms bigint CHECK (duration_ms IS NULL OR (duration_ms >= 0 AND duration_ms <= 604800000)),
     submitted_at timestamptz NOT NULL,
     FOREIGN KEY (survey_id, version_id) REFERENCES versions(survey_id, id),
     UNIQUE (survey_id, scope, key_hash),
@@ -76,6 +77,7 @@ CREATE INDEX responses_version_time ON responses(survey_id, version_id, submitte
 CREATE INDEX responses_version_outcome_time ON responses(survey_id, version_id, outcome, submitted_at, id);
 CREATE INDEX responses_version_channel_time ON responses(survey_id, version_id, channel, submitted_at, id)
     WHERE channel IS NOT NULL;
+CREATE INDEX responses_version_duration_time ON responses(survey_id, version_id, duration_ms, submitted_at, id);
 
 CREATE TABLE audits (
     id uuid PRIMARY KEY,

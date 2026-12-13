@@ -12,11 +12,14 @@ use crate::{
     entities::Outcome,
     error::AppResult,
     reports::{
-        ChannelCount, ChannelFilter, DIRECT_CHANNEL_FILTER, QuestionStatistics,
-        QuestionStatisticsData, ReportFilter, SnapshotRow, TimeRange, encode_csv_header,
-        encode_csv_rows, formula_safe, resolve_version_id, summarize_report, update_mean,
+        ChannelCount, ChannelFilter, CrossTabQuery, CrossTabResponse, DIRECT_CHANNEL_FILTER,
+        DurationSummary, MAX_MIN_DURATION_SECONDS, QuestionStatistics, QuestionStatisticsData,
+        ReportFilter, SnapshotRow, TimeRange, encode_cross_tab_csv, encode_csv_header,
+        encode_csv_rows, formula_safe, parse_min_duration_ms, resolve_version_id, summarize_report,
+        update_mean,
     },
-    tests::support::error_json,
+    stats_math::{CrossTabSample, compute_cross_tab},
+    tests::support::{error_json, send_raw_http, test_state},
 };
 
 fn 时刻(文本: &str) -> DateTime<Utc> {
@@ -32,6 +35,7 @@ fn 过滤(from: Option<&str>, to: Option<&str>) -> ReportFilter {
         to: to.map(str::to_owned),
         channel: None,
         outcome: None,
+        min_duration_seconds: None,
     }
 }
 
@@ -176,6 +180,7 @@ fn 完成行(
         question_states,
         outcome: Outcome::Complete,
         channel: None,
+        duration_ms: None,
     }
 }
 
@@ -750,49 +755,55 @@ fn csv_without_logic_covers_all_six_question_kinds_and_escapes_formula_headers_a
 
     let (表头, 记录) = 解析_csv(&字节);
     assert_eq!(
-        表头.iter().take(6).collect::<Vec<_>>(),
+        表头.iter().take(7).collect::<Vec<_>>(),
         vec![
             "receipt_id",
             "outcome",
             "channel",
+            "duration_ms",
             "version_id",
             "version_number",
             "submitted_at (Asia/Shanghai +08:00)",
         ]
     );
-    assert_eq!(表头.len(), 12, "六道题且无状态列，另加 outcome 与 channel");
-    assert_eq!(&表头[6], format!("多选 [{}]", 多选.id).as_str());
     assert_eq!(
-        &表头[7],
+        表头.len(),
+        13,
+        "六道题且无状态列，另加 outcome、channel 与 duration_ms"
+    );
+    assert_eq!(&表头[7], format!("多选 [{}]", 多选.id).as_str());
+    assert_eq!(
+        &表头[8],
         format!("'=SUM(A1) [{}]", 文本.id).as_str(),
         "题目标题表头含公式前缀时同样转义"
     );
-    assert_eq!(&表头[8], format!("单选 [{}]", 单选.id).as_str());
-    assert_eq!(&表头[11], format!("评分 [{}]", 评分.id).as_str());
+    assert_eq!(&表头[9], format!("单选 [{}]", 单选.id).as_str());
+    assert_eq!(&表头[12], format!("评分 [{}]", 评分.id).as_str());
 
     assert_eq!(记录.len(), 2);
     assert_eq!(&记录[0][1], "complete", "每行带流程终点");
     assert_eq!(&记录[0][2], "", "无渠道直达留空");
-    assert_eq!(&记录[0][3], 版本.to_string().as_str());
-    assert_eq!(&记录[0][4], "3");
-    assert_eq!(&记录[0][5], "2026-10-20T08:00:00+08:00");
+    assert_eq!(&记录[0][3], "", "未上报耗时留空");
+    assert_eq!(&记录[0][4], 版本.to_string().as_str());
+    assert_eq!(&记录[0][5], "3");
+    assert_eq!(&记录[0][6], "2026-10-20T08:00:00+08:00");
     assert_eq!(
-        &记录[0][6],
+        &记录[0][7],
         serde_json::to_string(&多选值)
             .expect("数组可序列化")
             .as_str(),
         "多选保持 JSON 数组"
     );
-    assert_eq!(&记录[0][7], "普通文本");
+    assert_eq!(&记录[0][8], "普通文本");
     assert_eq!(
-        &记录[0][8],
+        &记录[0][9],
         单甲.id.to_string().as_str(),
         "单选导出选项 UUID 字符串"
     );
-    assert_eq!(&记录[0][9], "第一行\n第二行", "多行文本保留原文与换行");
-    assert_eq!(&记录[0][10], "4.5", "数字题导出 JSON 数字文本");
-    assert_eq!(&记录[0][11], "5", "评分题导出整数文本");
-    for 单元格 in 记录[1].iter().skip(6) {
+    assert_eq!(&记录[0][10], "第一行\n第二行", "多行文本保留原文与换行");
+    assert_eq!(&记录[0][11], "4.5", "数字题导出 JSON 数字文本");
+    assert_eq!(&记录[0][12], "5", "评分题导出整数文本");
+    for 单元格 in 记录[1].iter().skip(7) {
         assert_eq!(单元格, "", "缺失答案留空单元格");
     }
 }
@@ -838,31 +849,31 @@ fn csv_with_logic_includes_state_columns_and_multiple_choice_keeps_json_array() 
     let (表头, 记录) = 解析_csv(&字节);
     assert_eq!(
         表头.len(),
-        10,
-        "两道题各带一个状态列，另加 outcome 与 channel"
+        11,
+        "两道题各带一个状态列，另加 outcome、channel 与 duration_ms"
     );
-    assert_eq!(&表头[6], format!("多选 [{}]", 多选.id).as_str());
-    assert_eq!(&表头[7], format!("状态 [{}]", 多选.id).as_str());
-    assert_eq!(&表头[8], format!("'=SUM(A1) [{}]", 文本.id).as_str());
-    assert_eq!(&表头[9], format!("状态 [{}]", 文本.id).as_str());
+    assert_eq!(&表头[7], format!("多选 [{}]", 多选.id).as_str());
+    assert_eq!(&表头[8], format!("状态 [{}]", 多选.id).as_str());
+    assert_eq!(&表头[9], format!("'=SUM(A1) [{}]", 文本.id).as_str());
+    assert_eq!(&表头[10], format!("状态 [{}]", 文本.id).as_str());
 
     assert_eq!(记录.len(), 2);
     assert_eq!(&记录[0][1], "complete");
     assert_eq!(&记录[1][1], "screen_out", "筛选结束同样导出并标注");
     assert_eq!(
-        &记录[0][6],
+        &记录[0][7],
         serde_json::to_string(&多选值)
             .expect("数组可序列化")
             .as_str(),
         "多选保持 JSON 数组，不用逗号拼接"
     );
-    assert_eq!(&记录[0][7], "已答");
-    assert_eq!(&记录[0][8], "'=cmd", "单元格公式前缀必须转义");
-    assert_eq!(&记录[0][9], "已答");
-    assert_eq!(&记录[1][6], "");
-    assert_eq!(&记录[1][7], "适用未答");
-    assert_eq!(&记录[1][8], "");
-    assert_eq!(&记录[1][9], "规则跳过");
+    assert_eq!(&记录[0][8], "已答");
+    assert_eq!(&记录[0][9], "'=cmd", "单元格公式前缀必须转义");
+    assert_eq!(&记录[0][10], "已答");
+    assert_eq!(&记录[1][7], "");
+    assert_eq!(&记录[1][8], "适用未答");
+    assert_eq!(&记录[1][9], "");
+    assert_eq!(&记录[1][10], "规则跳过");
 }
 
 /// 导出把表头与行批次分开且批次不带重复表头
@@ -873,8 +884,10 @@ fn export_splits_header_from_row_batches_and_batches_omit_duplicate_header() {
         String::from_utf8(encode_csv_header(&文档).expect("表头编码成功")).expect("表头是 UTF-8");
     assert_eq!(表头.lines().count(), 1, "表头只有一行");
     assert!(
-        表头.starts_with("receipt_id,outcome,channel,version_id,version_number,submitted_at"),
-        "固定前缀列必须包含 outcome 与 channel：{表头}"
+        表头.starts_with(
+            "receipt_id,outcome,channel,duration_ms,version_id,version_number,submitted_at"
+        ),
+        "固定前缀列必须包含 outcome、channel 与 duration_ms：{表头}"
     );
 
     let rows = vec![单题行(
@@ -1062,4 +1075,213 @@ fn csv_export_includes_channel_column_and_protects_formula_injection() {
     assert_eq!(&记录[0][2], "poster");
     assert_eq!(&记录[1][2], "'=CMD()", "渠道列同样必须防电子表格公式注入");
     assert_eq!(&记录[2][2], "");
+}
+
+/// 最短填答耗时阈值校验与毫秒换算拦截超限值
+#[tokio::test]
+async fn min_duration_seconds_filter_validates_bounds_and_converts_to_ms() {
+    assert_eq!(parse_min_duration_ms(None).expect("省略不过滤"), None);
+    assert_eq!(parse_min_duration_ms(Some(0)).expect("0 秒不过滤"), None);
+    assert_eq!(
+        parse_min_duration_ms(Some(15)).expect("15 秒合法"),
+        Some(15_000)
+    );
+    assert_eq!(
+        parse_min_duration_ms(Some(MAX_MIN_DURATION_SECONDS)).expect("上限 86400 秒合法"),
+        Some(86_400_000)
+    );
+
+    let err = parse_min_duration_ms(Some(MAX_MIN_DURATION_SECONDS + 1))
+        .expect_err("超过 86400 秒必须拒绝");
+    let (status, _, body) = error_json(err).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "validation_failed");
+
+    let row_id = Uuid::now_v7();
+    let col_id = Uuid::now_v7();
+    let parsed: CrossTabQuery = serde_json::from_value(json!({
+        "min_duration_seconds": 30,
+        "channel": "wechat",
+        "row_question_id": row_id,
+        "col_question_id": col_id
+    }))
+    .expect("交叉分析查询参数必须解析");
+    assert_eq!(parsed.filter.min_duration_seconds, Some(30));
+    assert_eq!(parsed.filter.channel.as_deref(), Some("wechat"));
+    assert_eq!(parsed.row_question_id, row_id);
+    assert_eq!(parsed.col_question_id, col_id);
+}
+
+/// 耗时摘要只统计有效完成样本的非空耗时并正确计算中位数与均值
+#[test]
+fn duration_summary_counts_complete_non_null_durations_and_exports_csv_column() {
+    let (题, 甲, _) = 单选题目();
+    let 文档 = 单题文档(题.clone());
+    let 时间 = 时刻("2026-10-20T00:00:00Z");
+
+    let 空 = summarize_report(&文档, &[]).expect("空统计成功");
+    assert_eq!(
+        空.duration_summary,
+        DurationSummary {
+            count: 0,
+            mean_ms: None,
+            median_ms: None,
+            min_ms: None,
+            max_ms: None,
+        }
+    );
+
+    // 4 份 complete 中 3 份有耗时 [10000, 30000, 50000]，1 份 None；另有 1 份 screen_out (500ms) 不计入耗时摘要
+    let rows = vec![
+        SnapshotRow {
+            duration_ms: Some(50_000),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            duration_ms: Some(10_000),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            duration_ms: Some(30_000),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            duration_ms: None,
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            outcome: Outcome::ScreenOut,
+            duration_ms: Some(500),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+    ];
+    let 统计 = summarize_report(&文档, &rows).expect("统计成功");
+    assert_eq!(
+        统计.duration_summary,
+        DurationSummary {
+            count: 3,
+            mean_ms: Some(30_000.0),
+            median_ms: Some(30_000.0),
+            min_ms: Some(10_000),
+            max_ms: Some(50_000),
+        }
+    );
+
+    // 偶数个非空耗时 -> 中位数取中间两项平均
+    let even_rows = vec![
+        SnapshotRow {
+            duration_ms: Some(10_000),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            duration_ms: Some(25_000),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+    ];
+    let 偶统计 = summarize_report(&文档, &even_rows).expect("偶数样本统计成功");
+    assert_eq!(偶统计.duration_summary.median_ms, Some(17_500.0));
+
+    // CSV 第 4 列（索引 3）为 duration_ms
+    let 字节 = encode_csv(&文档, Uuid::new_v4(), 1, &rows).expect("导出成功");
+    let (表头, 记录) = 解析_csv(&字节);
+    assert_eq!(&表头[3], "duration_ms");
+    assert_eq!(&记录[0][3], "50000");
+    assert_eq!(&记录[3][3], "");
+    assert_eq!(&记录[4][3], "500");
+}
+
+/// 交叉分析_csv_导出覆盖三态说明列联表分组均值卡方摘要并防护公式注入
+#[test]
+fn cross_tab_csv_export_encodes_all_sections_and_protects_formula_cells() {
+    let g1 = 选项("=MALICIOUS()");
+    let g2 = 选项("普通组");
+    let row_q = 题目(
+        Uuid::new_v4(),
+        "+分组题",
+        QuestionKind::SingleChoice {
+            options: vec![g1.clone(), g2.clone()],
+        },
+    );
+    let col_q = 题目(
+        Uuid::new_v4(),
+        "满意度评分",
+        QuestionKind::Rating {
+            min: 1,
+            max: 2,
+            min_label: "低".to_owned(),
+            max_label: "高".to_owned(),
+        },
+    );
+    let vg1 = json!(g1.id);
+    let vg2 = json!(g2.id);
+    let s1 = json!(1);
+    let s2 = json!(2);
+    let mut samples = Vec::new();
+    for _ in 0..10 {
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&vg1),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&s2),
+        });
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&vg2),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&s1),
+        });
+    }
+    samples.push(CrossTabSample {
+        row_state: Some(AnswerState::Skipped),
+        row_answer: None,
+        col_state: Some(AnswerState::Answered),
+        col_answer: Some(&s1),
+    });
+
+    let computed = compute_cross_tab(&row_q, &col_q, &samples).expect("计算成功");
+    let range = TimeRange::parse(&过滤(None, None)).expect("空时间合法");
+    let resp = CrossTabResponse {
+        selection: range.selection(Uuid::now_v7(), 2),
+        sample_summary: computed.sample_summary,
+        row_question: computed.row_question,
+        col_question: computed.col_question,
+        columns: computed.columns,
+        rows: computed.rows,
+        column_totals: computed.column_totals,
+        chi_square: computed.chi_square,
+        chi_square_note: computed.chi_square_note,
+    };
+
+    let bytes = encode_cross_tab_csv(&resp, &ChannelFilter::Named("@evil".to_owned()), Some(15))
+        .expect("交叉表 CSV 编码成功");
+    assert!(bytes.windows(2).any(|w| w == b"\r\n"), "必须使用 CRLF");
+    let text = String::from_utf8(bytes).expect("UTF-8 编码");
+    assert!(text.contains("样本三态与过滤说明"));
+    assert!(text.contains("列联频次与行/列占比"));
+    assert!(text.contains("分组数值统计"));
+    assert!(text.contains("Pearson 卡方独立性检验摘要"));
+    assert!(text.contains(">= 15 秒"));
+    assert!(text.contains("'@evil"), "渠道名公式前缀必须转义");
+    assert!(text.contains("'+分组题"), "题干公式前缀必须转义");
+    assert!(text.contains("'=MALICIOUS()"), "选项公式前缀必须转义");
+    assert!(text.contains("规则跳过剔除数 (excluded_skipped_count),1"));
+}
+
+/// 开放文档包含阶段二双题交叉分析与导出路由
+#[tokio::test]
+async fn openapi_includes_cross_tab_json_and_csv_routes() {
+    let app = crate::router(test_state());
+    let req = "GET /api/openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (status, _, doc) = send_raw_http(app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let paths = doc["paths"].as_object().expect("paths 必须是对象");
+    for path in [
+        "/api/surveys/{id}/cross-tab",
+        "/api/surveys/{id}/cross-tab.csv",
+    ] {
+        let item = paths
+            .get(path)
+            .unwrap_or_else(|| panic!("OpenAPI 缺少路由：{path}"));
+        assert!(item.get("get").is_some(), "{path} 必须声明 GET");
+    }
 }

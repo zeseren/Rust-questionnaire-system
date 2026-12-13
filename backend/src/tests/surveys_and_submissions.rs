@@ -16,10 +16,10 @@ use crate::{
     repository::{SurveyMetaRow, ensure_collecting, remaining_responses},
     security,
     submissions::{
-        PublicSurveyMeta, account_changed, ensure_expected_account, ensure_open,
-        idempotency_conflict, next_quota_state, privacy_notice, replay_receipt,
+        MAX_DURATION_MS, PublicSurveyMeta, SubmitRequest, account_changed, ensure_expected_account,
+        ensure_open, idempotency_conflict, next_quota_state, privacy_notice, replay_receipt,
         resolve_end_message, submission_payload_hash, submission_scope, validate_channel,
-        validate_idempotency_key, verify_access_code_header,
+        validate_duration_ms, validate_idempotency_key, verify_access_code_header,
     },
     surveys::{
         CollectionAction, CollectionSettings, SurveyFilters, ensure_editable,
@@ -688,40 +688,50 @@ async fn idempotency_key_accepts_uuidv4_and_uuidv7() {
     }
 }
 
-/// 载荷摘要只取决于版本渠道与规范化答案
+/// 载荷摘要只取决于版本渠道填答耗时与规范化答案
 #[test]
 fn payload_digest_depends_only_on_version_and_normalized_answers() {
     let 版本 = Uuid::new_v4();
     let 题目 = Uuid::new_v4();
     let mut 答案 = BTreeMap::new();
     答案.insert(题目, json!("选项甲"));
-    let 摘要 = submission_payload_hash(版本, &答案, None).expect("摘要成功");
+    let 摘要 = submission_payload_hash(版本, &答案, None, None).expect("摘要成功");
     assert_eq!(摘要.len(), 64, "SHA-256 十六进制");
     assert_eq!(
-        submission_payload_hash(版本, &答案, None).expect("摘要可重算"),
+        submission_payload_hash(版本, &答案, None, None).expect("摘要可重算"),
         摘要,
         "相同输入必须得到同一摘要"
     );
     assert_ne!(
-        submission_payload_hash(Uuid::new_v4(), &答案, None).expect("摘要成功"),
+        submission_payload_hash(Uuid::new_v4(), &答案, None, None).expect("摘要成功"),
         摘要,
         "版本是载荷的一部分"
     );
     assert_ne!(
-        submission_payload_hash(版本, &答案, Some("wechat")).expect("摘要成功"),
+        submission_payload_hash(版本, &答案, Some("wechat"), None).expect("摘要成功"),
         摘要,
         "渠道是载荷的一部分"
+    );
+    assert_ne!(
+        submission_payload_hash(版本, &答案, None, Some(15_000)).expect("摘要成功"),
+        摘要,
+        "填答耗时是载荷的一部分"
+    );
+    assert_ne!(
+        submission_payload_hash(版本, &答案, None, Some(15_000)).expect("摘要成功"),
+        submission_payload_hash(版本, &答案, None, Some(16_000)).expect("摘要成功"),
+        "不同填答耗时必须产生不同摘要"
     );
 
     let mut 其他答案 = 答案.clone();
     其他答案.insert(题目, json!("选项乙"));
     assert_ne!(
-        submission_payload_hash(版本, &其他答案, None).expect("摘要成功"),
+        submission_payload_hash(版本, &其他答案, None, None).expect("摘要成功"),
         摘要,
         "答案变化必须改变摘要"
     );
     assert_ne!(
-        submission_payload_hash(版本, &BTreeMap::new(), None).expect("摘要成功"),
+        submission_payload_hash(版本, &BTreeMap::new(), None, None).expect("摘要成功"),
         摘要,
         "空答案与有答案是不同载荷"
     );
@@ -1053,4 +1063,43 @@ fn resolve_end_message_prefers_node_message_then_thank_you_then_defaults() {
         "感谢您的参与，根据您的回答本次调查已结束",
         "screen_out 不复用问卷级 thank_you，无节点文案时使用默认甄别文案"
     );
+}
+
+/// 填答耗时边界校验拒绝负数与超过七天的数值并支持反序列化
+#[tokio::test]
+async fn duration_ms_validation_enforces_bounds_and_deserializes_optionally() {
+    for 合法 in [None, Some(0), Some(1), Some(42_500), Some(MAX_DURATION_MS)] {
+        validate_duration_ms(合法).expect("合法耗时必须通过");
+    }
+    for (说明, 非法) in [
+        ("负一毫秒", -1),
+        ("最小整数", i64::MIN),
+        ("超过七天一毫秒", MAX_DURATION_MS + 1),
+        ("最大整数", i64::MAX),
+    ] {
+        let error = validate_duration_ms(Some(非法)).expect_err("越界耗时必须拒绝");
+        let (状态, 码, 消息) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY, "{说明}");
+        assert_eq!(码, "validation_failed", "{说明}");
+        assert_eq!(消息, "填答耗时超出合法范围", "{说明}");
+    }
+
+    let vid = Uuid::now_v7();
+    let key = Uuid::new_v4();
+    let 省略: SubmitRequest = serde_json::from_value(json!({
+        "version_id": vid,
+        "idempotency_key": key,
+        "answers": []
+    }))
+    .expect("省略 duration_ms 必须合法");
+    assert_eq!(省略.duration_ms, None);
+
+    let 带耗时: SubmitRequest = serde_json::from_value(json!({
+        "version_id": vid,
+        "idempotency_key": key,
+        "answers": [],
+        "duration_ms": 12_345
+    }))
+    .expect("带 duration_ms 必须合法");
+    assert_eq!(带耗时.duration_ms, Some(12_345));
 }

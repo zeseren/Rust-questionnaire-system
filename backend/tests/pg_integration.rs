@@ -609,5 +609,81 @@ async fn real_postgresql_concurrent_quota_prevents_oversubscription() {
         "包含控制字符的 channel 必须被 CHECK 拒绝"
     );
 
+    // 验证 duration_ms 约束（0..=604800000）与废卷过滤查询口径
+    for 非法耗时 in [-1_i64, 604_800_001_i64] {
+        let 越界 = 执行(
+            &db,
+            r#"INSERT INTO responses
+               (id, survey_id, version_id, respondent_id, scope, key_hash, payload_hash,
+                answers, outcome, question_states, duration_ms, submitted_at)
+               VALUES ($1, $2, $3, NULL, 'anonymous', $4, $5, '{}'::jsonb, 'complete', '{}'::jsonb, $6, $7)"#,
+            vec![
+                Uuid::now_v7().into(),
+                问卷.into(),
+                version_id.into(),
+                Uuid::new_v4().to_string().into(),
+                Uuid::new_v4().to_string().into(),
+                非法耗时.into(),
+                Utc::now().into(),
+            ],
+        )
+        .await;
+        assert!(
+            越界.is_err(),
+            "越界 duration_ms={非法耗时} 必须被 CHECK 拒绝"
+        );
+    }
+
+    let 耗时问卷 = 创建问卷(
+        &db,
+        发布者,
+        "耗时过滤测试",
+        "collecting",
+        Some("anonymous"),
+        None,
+    )
+    .await;
+    let 耗时版本 = 读取当前版本(&db, 耗时问卷).await;
+    for 耗时 in [
+        None,
+        Some(0_i64),
+        Some(4_999_i64),
+        Some(5_000_i64),
+        Some(604_800_000_i64),
+    ] {
+        执行(
+            &db,
+            r#"INSERT INTO responses
+               (id, survey_id, version_id, respondent_id, scope, key_hash, payload_hash,
+                answers, outcome, question_states, duration_ms, submitted_at)
+               VALUES ($1, $2, $3, NULL, 'anonymous', $4, $5, '{}'::jsonb, 'complete', '{}'::jsonb, $6, $7)"#,
+            vec![
+                Uuid::now_v7().into(),
+                耗时问卷.into(),
+                耗时版本.into(),
+                Uuid::new_v4().to_string().into(),
+                Uuid::new_v4().to_string().into(),
+                耗时.into(),
+                Utc::now().into(),
+            ],
+        )
+        .await
+        .expect("合法 duration_ms 必须插入成功");
+    }
+    let 保留数 = 读取整数(
+        &db,
+        "SELECT count(*)::bigint AS value FROM responses WHERE survey_id = $1 AND version_id = $2 AND duration_ms >= $3",
+        vec![耗时问卷.into(), 耗时版本.into(), 5_000_i64.into()],
+    )
+    .await;
+    assert_eq!(保留数, 2, "duration_ms >= 5000 应排除 NULL 与过快样本");
+    let 剔除数 = 读取整数(
+        &db,
+        "SELECT count(*)::bigint AS value FROM responses WHERE survey_id = $1 AND version_id = $2 AND (duration_ms IS NULL OR duration_ms < $3)",
+        vec![耗时问卷.into(), 耗时版本.into(), 5_000_i64.into()],
+    )
+    .await;
+    assert_eq!(剔除数, 3, "被排除的废卷应精确包含 NULL 与 < 5000 的样本");
+
     db.close().await.expect("关闭测试连接失败");
 }

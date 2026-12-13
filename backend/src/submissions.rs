@@ -89,6 +89,9 @@ pub(crate) struct SubmitRequest {
     /// 可选轻量分发渠道标签（1..=32 个非控制字符，首尾无空白）。
     #[serde(default)]
     pub channel: Option<String>,
+    /// 可选填答耗时（毫秒，0..=604_800_000，即最多 7 天）。
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
 }
 
 /// 新提交与重试都只返回状态、回执、流程终点与最终展示结束语，不回传答案、账号或提交秘密。
@@ -121,6 +124,7 @@ struct NormalizedPayload<'a> {
     version_id: Uuid,
     answers: &'a BTreeMap<Uuid, Value>,
     channel: Option<&'a str>,
+    duration_ms: Option<i64>,
 }
 
 pub(crate) fn router() -> OpenApiRouter<AppState> {
@@ -362,6 +366,7 @@ async fn submit_response(
 ) -> AppResult<(StatusCode, SubmissionReceipt)> {
     validate_idempotency_key(request.idempotency_key)?;
     validate_channel(request.channel.as_deref())?;
+    validate_duration_ms(request.duration_ms)?;
     // 只保存秘密的 SHA-256；UUID 的文本大小写、连字符格式不会改变其身份。
     let key_hash = auth::hash_secret_bytes(request.idempotency_key.as_bytes());
     let locked = lock_public_survey(state, headers, id).await?;
@@ -414,6 +419,7 @@ async fn submit_response(
         request.version_id,
         &evaluated.answers,
         request.channel.as_deref(),
+        request.duration_ms,
     )?;
     if let Some(previous) = previous {
         let receipt = replay_receipt(previous, &payload_hash, message)?;
@@ -444,6 +450,7 @@ async fn submit_response(
         outcome: Set(outcome),
         question_states: Set(serde_json::to_value(evaluated.question_states)?),
         channel: Set(request.channel),
+        duration_ms: Set(request.duration_ms),
         submitted_at: Set(submitted_at),
     })
     .exec_without_returning(&locked.tx)
@@ -582,6 +589,20 @@ pub(crate) fn invalid_access_code() -> AppError {
         "invalid_access_code",
         "访问口令错误或未提供",
     )
+}
+
+/// 填答耗时上限：最多 7 天（毫秒）。
+pub(crate) const MAX_DURATION_MS: i64 = 604_800_000;
+
+/// 填答耗时边界校验：可选，非空时必须在 `0..=604_800_000` 毫秒范围内。
+pub(crate) fn validate_duration_ms(duration_ms: Option<i64>) -> AppResult<()> {
+    let Some(ms) = duration_ms else {
+        return Ok(());
+    };
+    if !(0..=MAX_DURATION_MS).contains(&ms) {
+        return Err(AppError::validation("填答耗时超出合法范围"));
+    }
+    Ok(())
 }
 
 /// 渠道标签边界校验：1..=32 个 Unicode 标量值、首尾无空白、无控制字符。
@@ -775,18 +796,20 @@ impl std::io::Write for HashWriter {
     }
 }
 
-/// 规范化载荷的稳定摘要：同一版本、渠道与规范化答案必然得到同一哈希。
+/// 规范化载荷的稳定摘要：同一版本、渠道、填答耗时与规范化答案必然得到同一哈希。
 ///
 /// 直接流式写入 SHA-256，避免先把整份载荷序列化成中间字节缓冲。
 pub(crate) fn submission_payload_hash(
     version_id: Uuid,
     answers: &BTreeMap<Uuid, Value>,
     channel: Option<&str>,
+    duration_ms: Option<i64>,
 ) -> AppResult<String> {
     let payload = NormalizedPayload {
         version_id,
         answers,
         channel,
+        duration_ms,
     };
     let mut hasher = HashWriter(Sha256::new());
     serde_json::to_writer(&mut hasher, &payload)?;

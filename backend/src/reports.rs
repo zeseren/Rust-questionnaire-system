@@ -36,6 +36,10 @@ use crate::{
     error::{AppError, AppResult, ErrorResponse},
     http::{ApiPath, ApiQuery, Page, Pagination},
     repository,
+    stats_math::{
+        CrossTabChiSquare, CrossTabColumn, CrossTabColumnTotal, CrossTabQuestionMeta, CrossTabRow,
+        CrossTabSample, CrossTabSampleSummary, compute_cross_tab, validate_cross_tab_questions,
+    },
 };
 
 // 本系统记录当代提交时间；上海使用 UTC+08:00，不依赖服务器操作系统的本地时区。
@@ -44,13 +48,16 @@ const SHANGHAI_OFFSET: FixedOffset =
 const TIMEZONE: &str = "Asia/Shanghai (+08:00)";
 /// 导出每批读取的行数；批次之间用 `(submitted_at, id)` 键集推进。
 const EXPORT_BATCH_ROWS: u64 = 500;
+/// 最短填答耗时过滤阈值上限：最多 24 小时（86400 秒）。
+pub(crate) const MAX_MIN_DURATION_SECONDS: u32 = 86_400;
 /// 筛选无渠道直达样本（`channel IS NULL`）的查询保留字。
 pub(crate) const DIRECT_CHANNEL_FILTER: &str = "__direct__";
 /// CSV 固定前缀列；题目列按发布版本追加。
-const CSV_HEADER: [&str; 6] = [
+const CSV_HEADER: [&str; 7] = [
     "receipt_id",
     "outcome",
     "channel",
+    "duration_ms",
     "version_id",
     "version_number",
     "submitted_at (Asia/Shanghai +08:00)",
@@ -70,6 +77,8 @@ pub(crate) struct ReportFilter {
     pub(crate) channel: Option<String>,
     /// 按流程终点筛选（`complete` / `screen_out`）；仅用于答卷列表与导出，不影响统计概览。
     pub(crate) outcome: Option<Outcome>,
+    /// 最短填答耗时过滤阈值（秒，0..=86_400）；大于 0 时排除未上报耗时或耗时不足的样本。
+    pub(crate) min_duration_seconds: Option<u32>,
 }
 
 /// 答卷列表与文本答案分页共用版本、时间范围与分页参数。
@@ -81,8 +90,19 @@ struct ResponseListQuery {
     pagination: Pagination,
 }
 
+/// 双题交叉分析查询参数：复用报表筛选条件并指定行题与列题。
+#[derive(Debug, Deserialize, ToSchema)]
+pub(crate) struct CrossTabQuery {
+    #[serde(flatten)]
+    pub(crate) filter: ReportFilter,
+    /// 分组行题 UUID（自变量）。
+    pub(crate) row_question_id: Uuid,
+    /// 统计列题 UUID（因变量）。
+    pub(crate) col_question_id: Uuid,
+}
+
 /// 发布版本及本次报表实际使用的时间范围。
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub(crate) struct ReportSelection {
     pub(crate) version_id: Uuid,
     pub(crate) version_number: i32,
@@ -100,6 +120,8 @@ struct ResponseSummary {
     /// `complete` 为正常完成；`screen_out` 为筛选结束，同样计入总数但不计入各题分母。
     outcome: Outcome,
     channel: Option<String>,
+    /// 填答耗时（毫秒）；未上报时为 null。
+    duration_ms: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -128,6 +150,18 @@ struct ResponseDetail {
     outcome: Outcome,
     /// 可选轻量分发渠道标签。
     channel: Option<String>,
+    /// 填答耗时（毫秒）；未上报时为 null。
+    duration_ms: Option<i64>,
+}
+
+/// 过滤后有效完成样本的填答耗时摘要（毫秒，仅统计非空 `duration_ms`）。
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub(crate) struct DurationSummary {
+    pub(crate) count: u64,
+    pub(crate) mean_ms: Option<f64>,
+    pub(crate) median_ms: Option<f64>,
+    pub(crate) min_ms: Option<i64>,
+    pub(crate) max_ms: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -233,11 +267,30 @@ struct StatisticsResponse {
     completion_rate: Option<f64>,
     /// 甄别淘汰率 `screen_out_count / total_count`；无提交时为 null。
     screen_out_rate: Option<f64>,
+    /// 同版本、同时间与渠道范围内，因未达到 `min_duration_seconds` 被排除的正式提交份数。
+    excluded_fast_count: u64,
+    /// 过滤后有效完成样本的填答耗时摘要。
+    duration_summary: DurationSummary,
     /// 按上海自然日统计全部正式提交及完成/甄别双序列。
     trend: Vec<DailyCount>,
     /// 按渠道维度聚合的样本分布（按总提交数降序）。
     channels: Vec<ChannelCount>,
     questions: Vec<QuestionStatistics>,
+}
+
+/// 双题交叉列联分析与 Pearson 卡方独立性检验响应。
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub(crate) struct CrossTabResponse {
+    #[serde(flatten)]
+    pub(crate) selection: ReportSelection,
+    pub(crate) sample_summary: CrossTabSampleSummary,
+    pub(crate) row_question: CrossTabQuestionMeta,
+    pub(crate) col_question: CrossTabQuestionMeta,
+    pub(crate) columns: Vec<CrossTabColumn>,
+    pub(crate) rows: Vec<CrossTabRow>,
+    pub(crate) column_totals: Vec<CrossTabColumnTotal>,
+    pub(crate) chi_square: Option<CrossTabChiSquare>,
+    pub(crate) chi_square_note: Option<String>,
 }
 
 pub(crate) fn router() -> OpenApiRouter<AppState> {
@@ -247,6 +300,8 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(question_responses))
         .routes(routes!(statistics))
         .routes(routes!(export_csv))
+        .routes(routes!(cross_tab))
+        .routes(routes!(cross_tab_csv))
 }
 
 /// 分页查看本人问卷答卷
@@ -280,10 +335,18 @@ async fn list_responses(
 ) -> AppResult<Json<ResponsePage>> {
     let bounds = query.pagination.bounds()?;
     let range = TimeRange::parse(&query.filter)?;
+    let min_duration_ms = parse_min_duration_ms(query.filter.min_duration_seconds)?;
     let channel = ChannelFilter::parse(query.filter.channel.as_deref());
     let (version_id, version_number) =
         selected_version_meta(&state.db, user.id, id, query.filter.version_id).await?;
-    let responses = filtered_responses(id, version_id, &range, &channel, query.filter.outcome);
+    let responses = filtered_responses(
+        id,
+        version_id,
+        &range,
+        &channel,
+        query.filter.outcome,
+        min_duration_ms,
+    );
     let total = responses.clone().count(&state.db).await?;
     let rows = responses
         .select_only()
@@ -292,6 +355,7 @@ async fn list_responses(
             response::Column::SubmittedAt,
             response::Column::Outcome,
             response::Column::Channel,
+            response::Column::DurationMs,
         ])
         .order_by_asc(response::Column::SubmittedAt)
         .order_by_asc(response::Column::Id)
@@ -309,6 +373,7 @@ async fn list_responses(
                     submitted_at: row.submitted_at.with_timezone(&SHANGHAI_OFFSET),
                     outcome: row.outcome,
                     channel: row.channel,
+                    duration_ms: row.duration_ms,
                 })
                 .collect(),
             total,
@@ -354,6 +419,7 @@ async fn response_detail(
             response::Column::QuestionStates,
             response::Column::Outcome,
             response::Column::Channel,
+            response::Column::DurationMs,
         ])
         .into_model::<ResponseContent>()
         .one(&state.db)
@@ -374,6 +440,7 @@ async fn response_detail(
         question_states: serde_json::from_value(row.question_states)?,
         outcome: row.outcome,
         channel: row.channel,
+        duration_ms: row.duration_ms,
     }))
 }
 
@@ -409,6 +476,7 @@ async fn question_responses(
 ) -> AppResult<Json<Page<TextResponse>>> {
     let bounds = query.pagination.bounds()?;
     let range = TimeRange::parse(&query.filter)?;
+    let min_duration_ms = parse_min_duration_ms(query.filter.min_duration_seconds)?;
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, query.filter.version_id)?;
     let version = repository::load_version(&state.db, &state.versions, id, version_id)
@@ -435,10 +503,18 @@ async fn question_responses(
     // JSONB 存在性过滤与分页都交给 PostgreSQL；只投影当前页需要的三列。
     let question_key = question_id.to_string();
     let channel = ChannelFilter::parse(query.filter.channel.as_deref());
-    let responses =
-        filtered_responses(id, version_id, &range, &channel, Some(Outcome::Complete)).filter(
-            Expr::cust_with_values("\"responses\".\"answers\" ? $1", [question_key.clone()]),
-        );
+    let responses = filtered_responses(
+        id,
+        version_id,
+        &range,
+        &channel,
+        Some(Outcome::Complete),
+        min_duration_ms,
+    )
+    .filter(Expr::cust_with_values(
+        "\"responses\".\"answers\" ? $1",
+        [question_key.clone()],
+    ));
     let total = responses.clone().count(&state.db).await?;
     let rows = responses
         .select_only()
@@ -502,6 +578,7 @@ async fn statistics(
     ApiQuery(filter): ApiQuery<ReportFilter>,
 ) -> AppResult<Json<StatisticsResponse>> {
     let range = TimeRange::parse(&filter)?;
+    let min_duration_ms = parse_min_duration_ms(filter.min_duration_seconds)?;
     let channel = ChannelFilter::parse(filter.channel.as_deref());
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, filter.version_id)?;
@@ -510,7 +587,19 @@ async fn statistics(
     let version = repository::load_version(&state.db, &state.versions, id, version_id)
         .await?
         .ok_or_else(AppError::not_found)?;
-    let stored = filtered_responses(id, version_id, &range, &channel, None)
+    let excluded_fast_count = if let Some(min_ms) = min_duration_ms {
+        filtered_responses(id, version_id, &range, &channel, None, None)
+            .filter(
+                Condition::any()
+                    .add(response::Column::DurationMs.is_null())
+                    .add(response::Column::DurationMs.lt(min_ms)),
+            )
+            .count(&state.db)
+            .await?
+    } else {
+        0
+    };
+    let stored = filtered_responses(id, version_id, &range, &channel, None, min_duration_ms)
         .select_only()
         .columns(STORED_COLUMNS)
         .order_by_asc(response::Column::SubmittedAt)
@@ -534,6 +623,8 @@ async fn statistics(
         screen_out_count: summary.screen_out_count,
         completion_rate: summary.completion_rate,
         screen_out_rate: summary.screen_out_rate,
+        excluded_fast_count,
+        duration_summary: summary.duration_summary,
         trend: summary.trend,
         channels: summary.channels,
         questions: summary.questions,
@@ -570,6 +661,7 @@ async fn export_csv(
     ApiQuery(filter): ApiQuery<ReportFilter>,
 ) -> AppResult<Response> {
     let range = TimeRange::parse(&filter)?;
+    let min_duration_ms = parse_min_duration_ms(filter.min_duration_seconds)?;
     let channel = ChannelFilter::parse(filter.channel.as_deref());
     let outcome = filter.outcome;
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
@@ -593,6 +685,7 @@ async fn export_csv(
             &range,
             &channel,
             outcome,
+            min_duration_ms,
             cursor,
             EXPORT_BATCH_ROWS,
         )
@@ -626,6 +719,201 @@ async fn export_csv(
     );
     // no-store / nosniff 由 security::guard 统一添加，这里不重复维护。
     Ok(response)
+}
+
+/// 双题交叉列联分析与 Pearson 卡方独立性检验
+///
+/// 仅统计选定版本下 `outcome = complete` 且满足时间、渠道与最短耗时过滤条件的样本。
+/// 任一题被规则跳过的样本计入 `excluded_skipped_count` 且绝不混入未答或列联表分母。
+/// 只读查询不加行锁，列联聚合与卡方检验在阻塞线程池中执行。
+#[utoipa::path(
+    get, path = "/api/surveys/{id}/cross-tab", tag = "答卷与报表",
+    params(
+        ("id" = Uuid, Path, description = "本人问卷 UUID"),
+        ReportFilter,
+        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选或跨度 <= 20 的评分题）"),
+        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、跨度 <= 20 的评分题或数字题）")
+    ),
+    responses(
+        (status = 200, description = "双题交叉列联表、分组数值统计与卡方检验结果", body = CrossTabResponse),
+        (status = 400, description = "路径或查询参数格式错误", body = ErrorResponse),
+        (status = 401, description = "未登录或账号不可用", body = ErrorResponse),
+        (status = 404, description = "问卷、版本或题目不可访问", body = ErrorResponse),
+        (status = 409, description = "问卷尚无发布版本，code=not_published", body = ErrorResponse),
+        (status = 422, description = "题型不支持、同一题自身交叉或筛选参数无效", body = ErrorResponse),
+        (status = 500, description = "服务内部错误", body = ErrorResponse)
+    ),
+    security(("cookieAuth" = []))
+)]
+async fn cross_tab(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<CrossTabQuery>,
+) -> AppResult<Json<CrossTabResponse>> {
+    let (response, _) = load_cross_tab(&state, user.id, id, &query).await?;
+    Ok(Json(response))
+}
+
+/// 导出双题交叉列联分析 UTF-8 BOM CSV
+///
+/// 复用与 `GET /api/surveys/{id}/cross-tab` 完全一致的筛选与统计口径，
+/// 依次输出样本三态与过滤说明、列联频次与行/列占比、分组数值均值（若适用）及 Pearson 卡方摘要，
+/// 所有单元格均执行公式注入防护。
+#[utoipa::path(
+    get, path = "/api/surveys/{id}/cross-tab.csv", tag = "答卷与报表",
+    params(
+        ("id" = Uuid, Path, description = "本人问卷 UUID"),
+        ReportFilter,
+        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选或跨度 <= 20 的评分题）"),
+        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、跨度 <= 20 的评分题或数字题）")
+    ),
+    responses(
+        (status = 200, description = "UTF-8 BOM CSV；所有单元格均防护公式注入", body = String,
+            content_type = "text/csv; charset=utf-8",
+            headers(("Content-Disposition" = String, description = "attachment，文件名只使用问卷和版本 UUID"))),
+        (status = 400, description = "路径或查询参数格式错误", body = ErrorResponse),
+        (status = 401, description = "未登录或账号不可用", body = ErrorResponse),
+        (status = 404, description = "问卷、版本或题目不可访问", body = ErrorResponse),
+        (status = 409, description = "问卷尚无发布版本，code=not_published", body = ErrorResponse),
+        (status = 422, description = "题型不支持、同一题自身交叉或筛选参数无效", body = ErrorResponse),
+        (status = 500, description = "服务内部错误", body = ErrorResponse)
+    ),
+    security(("cookieAuth" = []))
+)]
+async fn cross_tab_csv(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<CrossTabQuery>,
+) -> AppResult<Response> {
+    let (result, channel) = load_cross_tab(&state, user.id, id, &query).await?;
+    let version_id = result.selection.version_id;
+    let min_duration_seconds = query.filter.min_duration_seconds;
+    let mut bytes = b"\xEF\xBB\xBF".to_vec();
+    let encoded = tokio::task::spawn_blocking(move || {
+        encode_cross_tab_csv(&result, &channel, min_duration_seconds)
+    })
+    .await
+    .map_err(|error| AppError::internal(error))??;
+    bytes.extend_from_slice(&encoded);
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"crosstab-{id}-{version_id}.csv\""
+        ))
+        .map_err(|error| AppError::internal(error))?,
+    );
+    Ok(response)
+}
+
+async fn load_cross_tab(
+    state: &AppState,
+    owner_id: Uuid,
+    survey_id: Uuid,
+    query: &CrossTabQuery,
+) -> AppResult<(CrossTabResponse, ChannelFilter)> {
+    let range = TimeRange::parse(&query.filter)?;
+    let min_duration_ms = parse_min_duration_ms(query.filter.min_duration_seconds)?;
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
+    let survey = repository::owned_survey_meta(&state.db, owner_id, survey_id).await?;
+    let version_id = resolve_version_id(survey.current_version_id, query.filter.version_id)?;
+    let version = repository::load_version(&state.db, &state.versions, survey_id, version_id)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    // 查答卷之前先校验两题归属与题型，非法请求快速返回 404/422。
+    let _ = validate_cross_tab_questions(
+        &version.prepared.document().questions,
+        query.row_question_id,
+        query.col_question_id,
+    )?;
+    // 交叉分析只统计有效完成样本，只投影 answers 与 question_states 两列。
+    let stored = filtered_responses(
+        survey_id,
+        version_id,
+        &range,
+        &channel,
+        Some(Outcome::Complete),
+        min_duration_ms,
+    )
+    .select_only()
+    .columns([response::Column::Answers, response::Column::QuestionStates])
+    .into_model::<CrossTabStoredRow>()
+    .all(&state.db)
+    .await?;
+    let document = version.prepared.document_arc();
+    let row_question_id = query.row_question_id;
+    let col_question_id = query.col_question_id;
+    let computed = tokio::task::spawn_blocking(move || {
+        let (row_q, col_q) =
+            validate_cross_tab_questions(&document.questions, row_question_id, col_question_id)?;
+        let row_key = row_question_id.to_string();
+        let col_key = col_question_id.to_string();
+        let mut samples = Vec::with_capacity(stored.len());
+        for item in &stored {
+            let answers = item.answers.as_object().ok_or_else(invalid_stored_answer)?;
+            let states = item
+                .question_states
+                .as_object()
+                .ok_or_else(invalid_stored_answer)?;
+            samples.push(CrossTabSample {
+                row_state: parse_stored_answer_state(states, &row_key)?,
+                row_answer: answers.get(&row_key),
+                col_state: parse_stored_answer_state(states, &col_key)?,
+                col_answer: answers.get(&col_key),
+            });
+        }
+        compute_cross_tab(row_q, col_q, &samples)
+    })
+    .await
+    .map_err(|error| AppError::internal(error))??;
+
+    let response = CrossTabResponse {
+        selection: range.selection(version_id, version.number),
+        sample_summary: computed.sample_summary,
+        row_question: computed.row_question,
+        col_question: computed.col_question,
+        columns: computed.columns,
+        rows: computed.rows,
+        column_totals: computed.column_totals,
+        chi_square: computed.chi_square,
+        chi_square_note: computed.chi_square_note,
+    };
+    Ok((response, channel))
+}
+
+fn parse_stored_answer_state(
+    states: &serde_json::Map<String, Value>,
+    question_key: &str,
+) -> AppResult<Option<AnswerState>> {
+    let Some(value) = states.get(question_key) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid_stored_answer());
+    };
+    match text {
+        "answered" => Ok(Some(AnswerState::Answered)),
+        "unanswered" => Ok(Some(AnswerState::Unanswered)),
+        "skipped" => Ok(Some(AnswerState::Skipped)),
+        _ => Err(invalid_stored_answer()),
+    }
+}
+
+/// 校验并换算最短填答耗时阈值（秒 -> 毫秒）；`None` 或 `Some(0)` 表示不启用过滤。
+pub(crate) fn parse_min_duration_ms(min_duration_seconds: Option<u32>) -> AppResult<Option<i64>> {
+    match min_duration_seconds {
+        None | Some(0) => Ok(None),
+        Some(seconds) if seconds <= MAX_MIN_DURATION_SECONDS => {
+            Ok(Some(i64::from(seconds) * 1_000))
+        }
+        Some(_) => Err(AppError::validation("最短填答耗时阈值须在 0—86400 秒之间")),
+    }
 }
 
 pub(crate) struct TimeRange {
@@ -714,6 +1002,7 @@ struct ResponseHead {
     submitted_at: DateTime<Utc>,
     outcome: Outcome,
     channel: Option<String>,
+    duration_ms: Option<i64>,
 }
 
 #[derive(FromQueryResult)]
@@ -725,6 +1014,7 @@ struct ResponseContent {
     question_states: Value,
     outcome: Outcome,
     channel: Option<String>,
+    duration_ms: Option<i64>,
 }
 
 #[derive(FromQueryResult)]
@@ -732,6 +1022,13 @@ struct TextRow {
     id: Uuid,
     submitted_at: DateTime<Utc>,
     answers: Value,
+}
+
+/// 交叉分析专用的最小列投影：仅读取答案与三态两列。
+#[derive(FromQueryResult)]
+struct CrossTabStoredRow {
+    answers: Value,
+    question_states: Value,
 }
 
 /// 导出与统计共用的持久化行投影；不携带填写者身份或幂等哈希。
@@ -743,16 +1040,18 @@ struct StoredResponseRow {
     question_states: Value,
     outcome: Outcome,
     channel: Option<String>,
+    duration_ms: Option<i64>,
 }
 
 /// 与 `StoredResponseRow` 字段同序的列投影。
-const STORED_COLUMNS: [response::Column; 6] = [
+const STORED_COLUMNS: [response::Column; 7] = [
     response::Column::Id,
     response::Column::SubmittedAt,
     response::Column::Answers,
     response::Column::QuestionStates,
     response::Column::Outcome,
     response::Column::Channel,
+    response::Column::DurationMs,
 ];
 
 fn filtered_responses(
@@ -761,6 +1060,7 @@ fn filtered_responses(
     range: &TimeRange,
     channel: &ChannelFilter,
     outcome: Option<Outcome>,
+    min_duration_ms: Option<i64>,
 ) -> Select<response::Entity> {
     let mut query = response::Entity::find()
         .filter(response::Column::SurveyId.eq(survey_id))
@@ -783,6 +1083,10 @@ fn filtered_responses(
     if let Some(outcome) = outcome {
         query = query.filter(response::Column::Outcome.eq(outcome));
     }
+    if let Some(min_ms) = min_duration_ms {
+        // SQL `duration_ms >= min_ms` 自动排除 NULL 与过快提交的样本。
+        query = query.filter(response::Column::DurationMs.gte(min_ms));
+    }
     query
 }
 
@@ -795,12 +1099,20 @@ async fn fetch_export_batch(
     range: &TimeRange,
     channel: &ChannelFilter,
     outcome: Option<Outcome>,
+    min_duration_ms: Option<i64>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u64,
 ) -> AppResult<Vec<StoredResponseRow>> {
-    let mut query = filtered_responses(survey_id, version_id, range, channel, outcome)
-        .select_only()
-        .columns(STORED_COLUMNS);
+    let mut query = filtered_responses(
+        survey_id,
+        version_id,
+        range,
+        channel,
+        outcome,
+        min_duration_ms,
+    )
+    .select_only()
+    .columns(STORED_COLUMNS);
     if let Some((submitted_at, id)) = after {
         query = query.filter(
             Condition::any()
@@ -821,7 +1133,7 @@ async fn fetch_export_batch(
         .await?)
 }
 
-/// 已解码的一条答卷：答案、持久化三态、流程终点与分发渠道。
+/// 已解码的一条答卷：答案、持久化三态、流程终点、分发渠道与填答耗时。
 pub(crate) struct SnapshotRow {
     pub(crate) receipt_id: Uuid,
     pub(crate) submitted_at: DateTime<Utc>,
@@ -829,6 +1141,7 @@ pub(crate) struct SnapshotRow {
     pub(crate) question_states: BTreeMap<Uuid, AnswerState>,
     pub(crate) outcome: Outcome,
     pub(crate) channel: Option<String>,
+    pub(crate) duration_ms: Option<i64>,
 }
 
 fn snapshot_row(stored: StoredResponseRow) -> AppResult<SnapshotRow> {
@@ -839,6 +1152,7 @@ fn snapshot_row(stored: StoredResponseRow) -> AppResult<SnapshotRow> {
         question_states: serde_json::from_value(stored.question_states)?,
         outcome: stored.outcome,
         channel: stored.channel,
+        duration_ms: stored.duration_ms,
     })
 }
 
@@ -846,13 +1160,14 @@ fn decode_rows(stored: Vec<StoredResponseRow>) -> AppResult<Vec<SnapshotRow>> {
     stored.into_iter().map(snapshot_row).collect()
 }
 
-/// 统计响应的固定部分：总数、完成/甄别率、分日双序列趋势、渠道聚合与逐题统计。
+/// 统计响应的固定部分：总数、完成/甄别率、耗时摘要、分日双序列趋势、渠道聚合与逐题统计。
 pub(crate) struct ReportStatistics {
     pub(crate) total_count: u64,
     pub(crate) complete_count: u64,
     pub(crate) screen_out_count: u64,
     pub(crate) completion_rate: Option<f64>,
     pub(crate) screen_out_rate: Option<f64>,
+    pub(crate) duration_summary: DurationSummary,
     pub(crate) trend: Vec<DailyCount>,
     pub(crate) channels: Vec<ChannelCount>,
     pub(crate) questions: Vec<QuestionStatistics>,
@@ -917,6 +1232,7 @@ pub(crate) fn summarize_report(
             .cmp(&left.total_count)
             .then_with(|| left.channel.cmp(&right.channel))
     });
+    let duration_summary = summarize_duration(&complete);
     let questions = document
         .questions
         .iter()
@@ -928,6 +1244,7 @@ pub(crate) fn summarize_report(
         screen_out_count,
         completion_rate,
         screen_out_rate,
+        duration_summary,
         trend: dates
             .into_iter()
             .map(|(date, (complete_count, screen_out_count))| DailyCount {
@@ -940,6 +1257,36 @@ pub(crate) fn summarize_report(
         channels,
         questions,
     })
+}
+
+/// 汇总过滤后有效完成样本的填答耗时（仅统计非空 `duration_ms`）。
+pub(crate) fn summarize_duration(rows: &[&SnapshotRow]) -> DurationSummary {
+    let mut durations: Vec<i64> = rows.iter().filter_map(|row| row.duration_ms).collect();
+    let n = durations.len();
+    if n == 0 {
+        return DurationSummary {
+            count: 0,
+            mean_ms: None,
+            median_ms: None,
+            min_ms: None,
+            max_ms: None,
+        };
+    }
+    durations.sort_unstable();
+    let sum: i128 = durations.iter().map(|&ms| i128::from(ms)).sum();
+    let mean_ms = Some(sum as f64 / n as f64);
+    let median_ms = Some(if n % 2 == 1 {
+        durations[n / 2] as f64
+    } else {
+        (durations[n / 2 - 1] as f64 + durations[n / 2] as f64) / 2.0
+    });
+    DurationSummary {
+        count: n as u64,
+        mean_ms,
+        median_ms,
+        min_ms: Some(durations[0]),
+        max_ms: Some(durations[n - 1]),
+    }
 }
 
 /// 各题只统计 `outcome = complete` 的样本；筛选结束不计入任何题目分母。
@@ -1179,6 +1526,7 @@ pub(crate) fn encode_csv_rows(
     let version_number = version_number.to_string();
     let with_states = document.logic.is_some();
     let mut id_buf = Uuid::encode_buffer();
+    let mut duration_buf = String::with_capacity(16);
     let mut json_buf: Vec<u8> = Vec::with_capacity(128);
     for row in rows {
         write_cell(
@@ -1187,6 +1535,11 @@ pub(crate) fn encode_csv_rows(
         )?;
         write_cell(&mut writer, outcome_text(row.outcome))?;
         write_cell(&mut writer, row.channel.as_deref().unwrap_or(""))?;
+        duration_buf.clear();
+        if let Some(ms) = row.duration_ms {
+            write!(&mut duration_buf, "{ms}").map_err(|error| AppError::internal(error))?;
+        }
+        write_cell(&mut writer, &duration_buf)?;
         write_cell(&mut writer, &version_id)?;
         write_cell(&mut writer, &version_number)?;
         let timestamp = row
@@ -1220,6 +1573,226 @@ pub(crate) fn encode_csv_rows(
             .write_record(std::iter::empty::<&[u8]>())
             .map_err(|error| AppError::internal(error))?;
     }
+    finish_writer(writer)
+}
+
+fn flexible_csv_writer() -> csv::Writer<Vec<u8>> {
+    csv::WriterBuilder::new()
+        .flexible(true)
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::with_capacity(4 << 10))
+}
+
+fn write_csv_row(writer: &mut csv::Writer<Vec<u8>>, cells: &[&str]) -> AppResult<()> {
+    for cell in cells {
+        write_cell(writer, cell)?;
+    }
+    writer
+        .write_record(std::iter::empty::<&[u8]>())
+        .map_err(|error| AppError::internal(error))
+}
+
+fn format_opt_percent(value: Option<f64>) -> String {
+    value.map_or_else(String::new, |ratio| format!("{:.2}%", ratio * 100.0))
+}
+
+fn format_opt_f64(value: Option<f64>, decimals: usize) -> String {
+    value.map_or_else(String::new, |v| format!("{v:.decimals$}"))
+}
+
+/// 将双题交叉分析结果编码为多段 UTF-8 CSV（不含 BOM；响应入口统一前置 BOM）。
+///
+/// 依次包含：样本三态与过滤说明、列联频次与行/列占比、分组数值均值（若适用）与 Pearson 卡方检验摘要；
+/// 所有单元格均经 `formula_safe` 防护电子表格公式注入。
+pub(crate) fn encode_cross_tab_csv(
+    result: &CrossTabResponse,
+    channel: &ChannelFilter,
+    min_duration_seconds: Option<u32>,
+) -> AppResult<Vec<u8>> {
+    let mut writer = flexible_csv_writer();
+
+    // 1. 样本三态与过滤说明表
+    write_csv_row(&mut writer, &["样本三态与过滤说明"])?;
+    let version_text = format!(
+        "v{} ({})",
+        result.selection.version_number, result.selection.version_id
+    );
+    write_csv_row(&mut writer, &["发布版本", &version_text])?;
+    write_csv_row(&mut writer, &["展示时区", result.selection.timezone])?;
+    let time_range_text = match (result.selection.from, result.selection.to) {
+        (None, None) => "全部时间".to_owned(),
+        (Some(from), None) => format!("{} 起", from.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
+        (None, Some(to)) => format!("{} 之前", to.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
+        (Some(from), Some(to)) => format!(
+            "{} ~ {}",
+            from.to_rfc3339_opts(SecondsFormat::AutoSi, false),
+            to.to_rfc3339_opts(SecondsFormat::AutoSi, false)
+        ),
+    };
+    write_csv_row(&mut writer, &["时间范围", &time_range_text])?;
+    let channel_text = match channel {
+        ChannelFilter::All => "全部渠道",
+        ChannelFilter::Direct => "无渠道直达",
+        ChannelFilter::Named(name) => name.as_str(),
+    };
+    write_csv_row(&mut writer, &["渠道筛选", channel_text])?;
+    let duration_filter_text = match min_duration_seconds {
+        Some(seconds) if seconds > 0 => format!(">= {seconds} 秒"),
+        _ => "不限制".to_owned(),
+    };
+    write_csv_row(&mut writer, &["最短填答耗时过滤", &duration_filter_text])?;
+    let row_title = format!(
+        "{} [{}]",
+        result.row_question.title, result.row_question.question_id
+    );
+    let col_title = format!(
+        "{} [{}]",
+        result.col_question.title, result.col_question.question_id
+    );
+    write_csv_row(&mut writer, &["分组行题", &row_title])?;
+    write_csv_row(&mut writer, &["统计列题", &col_title])?;
+
+    let summary = &result.sample_summary;
+    write_csv_row(
+        &mut writer,
+        &[
+            "有效完成样本数 (complete_count)",
+            &summary.complete_count.to_string(),
+        ],
+    )?;
+    write_csv_row(
+        &mut writer,
+        &[
+            "规则跳过剔除数 (excluded_skipped_count)",
+            &summary.excluded_skipped_count.to_string(),
+        ],
+    )?;
+    write_csv_row(
+        &mut writer,
+        &[
+            "双题均适用样本数 (both_applicable_count)",
+            &summary.both_applicable_count.to_string(),
+        ],
+    )?;
+    write_csv_row(
+        &mut writer,
+        &[
+            "任一题未答样本数 (unanswered_either_count)",
+            &summary.unanswered_either_count.to_string(),
+        ],
+    )?;
+    write_csv_row(
+        &mut writer,
+        &[
+            "双题均已答样本数 (joint_answered_count)",
+            &summary.joint_answered_count.to_string(),
+        ],
+    )?;
+
+    // 2. 列联频次与行/列占比表（列题含离散分类桶时输出）
+    if !result.columns.is_empty() {
+        write_csv_row(&mut writer, &[""])?;
+        write_csv_row(&mut writer, &["列联频次与行/列占比"])?;
+        let mut headers = Vec::with_capacity(2 + result.columns.len() * 5);
+        headers.push("行选项".to_owned());
+        headers.push("行有效样本数".to_owned());
+        for col in &result.columns {
+            headers.push(format!("{} (频次)", col.label));
+            headers.push(format!("{} (行占比)", col.label));
+            headers.push(format!("{} (列占比)", col.label));
+            headers.push(format!("{} (总占比)", col.label));
+            headers.push(format!("{} (期望频数)", col.label));
+        }
+        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        write_csv_row(&mut writer, &header_refs)?;
+
+        for row in &result.rows {
+            let mut fields = Vec::with_capacity(2 + row.cells.len() * 5);
+            fields.push(row.label.clone());
+            fields.push(row.row_answered_count.to_string());
+            for cell in &row.cells {
+                fields.push(cell.count.to_string());
+                fields.push(format_opt_percent(cell.row_proportion));
+                fields.push(format_opt_percent(cell.col_proportion));
+                fields.push(format_opt_percent(cell.total_proportion));
+                fields.push(format_opt_f64(cell.expected_count, 4));
+            }
+            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            write_csv_row(&mut writer, &refs)?;
+        }
+
+        let mut total_fields = Vec::with_capacity(2 + result.column_totals.len() * 5);
+        total_fields.push("列合计".to_owned());
+        total_fields.push(summary.joint_answered_count.to_string());
+        for col_total in &result.column_totals {
+            total_fields.push(col_total.count.to_string());
+            total_fields.push(String::new());
+            total_fields.push(String::new());
+            total_fields.push(format_opt_percent(col_total.proportion));
+            total_fields.push(String::new());
+        }
+        let total_refs: Vec<&str> = total_fields.iter().map(String::as_str).collect();
+        write_csv_row(&mut writer, &total_refs)?;
+    }
+
+    // 3. 分组数值均值表（数字题与评分列题适用）
+    if result.rows.iter().any(|row| row.numeric_summary.is_some()) {
+        write_csv_row(&mut writer, &[""])?;
+        write_csv_row(&mut writer, &["分组数值统计"])?;
+        write_csv_row(
+            &mut writer,
+            &[
+                "行选项",
+                "有效样本数",
+                "均值",
+                "样本标准差",
+                "中位数",
+                "最小值",
+                "最大值",
+            ],
+        )?;
+        for row in &result.rows {
+            if let Some(num) = &row.numeric_summary {
+                let count = num.count.to_string();
+                let mean = format_opt_f64(num.mean, 4);
+                let std_dev = format_opt_f64(num.std_dev, 4);
+                let median = format_opt_f64(num.median, 4);
+                let min = format_opt_f64(num.min, 4);
+                let max = format_opt_f64(num.max, 4);
+                write_csv_row(
+                    &mut writer,
+                    &[&row.label, &count, &mean, &std_dev, &median, &min, &max],
+                )?;
+            }
+        }
+    }
+
+    // 4. Pearson 卡方检验摘要
+    write_csv_row(&mut writer, &[""])?;
+    write_csv_row(&mut writer, &["Pearson 卡方独立性检验摘要"])?;
+    if let Some(chi) = &result.chi_square {
+        let value = format!("{:.6}", chi.value);
+        let df = chi.degrees_of_freedom.to_string();
+        let p_value = format!("{:.6}", chi.p_value);
+        let cramers_v = format_opt_f64(chi.cramers_v, 6);
+        let min_expected = format!("{:.4}", chi.min_expected);
+        let low_ratio = format!("{:.2}%", chi.low_expected_ratio * 100.0);
+        let warning = chi.warning.as_deref().unwrap_or("满足 Cochran 近似条件");
+        write_csv_row(&mut writer, &["卡方统计量 (chi2)", &value])?;
+        write_csv_row(&mut writer, &["自由度 (df)", &df])?;
+        write_csv_row(&mut writer, &["显著性水平 (p_value)", &p_value])?;
+        write_csv_row(&mut writer, &["效应量 (Cramer's V)", &cramers_v])?;
+        write_csv_row(&mut writer, &["最小期望频数", &min_expected])?;
+        write_csv_row(&mut writer, &["期望频数 < 5 占比", &low_ratio])?;
+        write_csv_row(&mut writer, &["Cochran 近似提示", warning])?;
+    } else {
+        write_csv_row(&mut writer, &["检验状态", "不适用或未计算"])?;
+        write_csv_row(
+            &mut writer,
+            &["说明", result.chi_square_note.as_deref().unwrap_or("")],
+        )?;
+    }
+
     finish_writer(writer)
 }
 

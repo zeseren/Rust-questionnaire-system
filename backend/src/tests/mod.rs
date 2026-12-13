@@ -7,7 +7,8 @@
 //! | `security_and_router` | CSRF、固定窗口限流、路由与统一响应头 |
 //! | `auth_and_admin` | 账号凭据、Cookie 解析与管理员治理校验 |
 //! | `surveys_and_submissions` | 状态机、回收资格与公开提交契约 |
-//! | `reports` | 时间范围、持久化三态、统计聚合与分批 CSV |
+//! | `reports` | 时间范围、持久化三态、统计聚合、耗时过滤与 CSV |
+//! | `stats_math` | 双题交叉列联表、三态剔除、分组数值与 Pearson 卡方精度 |
 //!
 //! 所有用例纯内存运行，不需要 PostgreSQL；需要协议层行为时用 `support::send_raw_http`
 //! 走真实的 TCP 与 `axum::serve`。
@@ -17,5 +18,6 @@ mod config;
 mod error_and_http;
 mod reports;
 mod security_and_router;
+mod stats_math;
 mod support;
 mod surveys_and_submissions;

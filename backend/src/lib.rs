@@ -11,6 +11,7 @@ mod migration;
 mod reports;
 mod repository;
 mod security;
+mod stats_math;
 mod submissions;
 mod surveys;
 #[cfg(test)]
