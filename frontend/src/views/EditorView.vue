@@ -53,6 +53,8 @@ import SurveyTemplatePicker from '../components/SurveyTemplatePicker.vue'
 import { createSurveyTemplate } from '../survey-templates'
 import type { SurveyTemplateId } from '../survey-templates'
 import { editorDisabledKey } from '../editor-context'
+import { documentDiagnostic, editorDraftKey, pipingCandidates } from '../editor-logic'
+import type { PipingCandidate } from '../editor-logic'
 import '../editor.css'
 import { LogicError } from '../logic'
 const route = useRoute()
@@ -174,6 +176,74 @@ const changed = computed(
 )
 const locked = computed(() => busy.value || survey.value?.status === 'archived')
 provide(editorDisabledKey, locked)
+provide(editorDraftKey, draft)
+
+const thankYouInput = ref<HTMLInputElement>()
+const thankYouPipingPicker = ref<HTMLElement>()
+const thankYouMenuOpen = ref(false)
+
+/** 实时文档级动态插值诊断；题目设计区展示落在题干、说明或结束语上的 Piping 错误。 */
+const docDiagnostic = computed(() => (draft.value ? documentDiagnostic(draft.value) : null))
+const questionWorkspaceDiagnostic = computed(() =>
+  docDiagnostic.value?.workspace === 'questions' ? docDiagnostic.value : null,
+)
+const thankYouPipingOptions = computed<PipingCandidate[]>(() =>
+  draft.value ? pipingCandidates(draft.value, { kind: 'thank_you' }) : [],
+)
+const thankYouError = computed(() =>
+  questionWorkspaceDiagnostic.value?.target === 'survey-thank-you'
+    ? questionWorkspaceDiagnostic.value.message
+    : '',
+)
+
+function questionPipingOptions(questionId: string): PipingCandidate[] {
+  return draft.value ? pipingCandidates(draft.value, { kind: 'question', questionId }) : []
+}
+
+function questionError(questionId: string): string | undefined {
+  if (fieldError.value?.id === questionId) return fieldError.value.message
+  if (questionWorkspaceDiagnostic.value?.target === `question-${questionId}`)
+    return questionWorkspaceDiagnostic.value.message
+  return undefined
+}
+
+async function locateDiagnosticTarget(target: string) {
+  await nextTick()
+  const el = document.getElementById(target)
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  el?.focus()
+}
+
+async function insertThankYouPiping(candidate: PipingCandidate) {
+  if (!draft.value) return
+  const input = thankYouInput.value
+  const current = draft.value.thank_you
+  const start = input?.selectionStart ?? current.length
+  const end = input?.selectionEnd ?? start
+  draft.value.thank_you = `${current.slice(0, start)}${candidate.snippet}${current.slice(end)}`
+  thankYouMenuOpen.value = false
+  await nextTick()
+  if (thankYouInput.value) {
+    const caret = start + candidate.snippet.length
+    thankYouInput.value.focus()
+    thankYouInput.value.setSelectionRange(caret, caret)
+  }
+}
+
+function closeThankYouMenuOutside(event: PointerEvent) {
+  if (!thankYouMenuOpen.value) return
+  if (
+    thankYouPipingPicker.value &&
+    event.target instanceof Node &&
+    !thankYouPipingPicker.value.contains(event.target)
+  ) {
+    thankYouMenuOpen.value = false
+  }
+}
+
+function closeThankYouMenuOnEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape' && thankYouMenuOpen.value) thankYouMenuOpen.value = false
+}
 async function handleError(reason: unknown) {
   error.value = message(reason)
   if (reason instanceof ApiError) {
@@ -186,10 +256,16 @@ async function handleError(reason: unknown) {
     }
   }
   if (reason instanceof LogicError) {
-    error.value = `${reason.message}（${reason.path}）`
-    workspace.value = 'logic'
-    await nextTick()
-    await logicEditor.value?.locate()
+    const diag = docDiagnostic.value
+    error.value = diag ? `${diag.message}（${diag.path}）` : `${reason.message}（${reason.path}）`
+    if (diag?.workspace === 'questions') {
+      workspace.value = 'questions'
+      await locateDiagnosticTarget(diag.target)
+    } else {
+      workspace.value = 'logic'
+      await nextTick()
+      await logicEditor.value?.locate()
+    }
   }
 }
 /** 集中回写服务端返回的问卷详情；回收设置响应不重置本地草稿。 */
@@ -499,10 +575,14 @@ onBeforeRouteLeave(() => !changed.value || window.confirm('还有未保存的修
 onMounted(() => {
   load()
   window.addEventListener('beforeunload', leave)
+  document.addEventListener('pointerdown', closeThankYouMenuOutside)
+  document.addEventListener('keydown', closeThankYouMenuOnEscape)
 })
 onBeforeUnmount(() => {
   clearTimeout(compareTimer)
   window.removeEventListener('beforeunload', leave)
+  document.removeEventListener('pointerdown', closeThankYouMenuOutside)
+  document.removeEventListener('keydown', closeThankYouMenuOnEscape)
 })
 </script>
 <template>
@@ -652,6 +732,19 @@ onBeforeUnmount(() => {
       >
         <fieldset :disabled="locked">
           <div v-show="workspace === 'questions'" id="question-design">
+            <div v-if="questionWorkspaceDiagnostic" class="editor-piping-banner" role="alert">
+              <div class="grow">
+                <strong>{{ questionWorkspaceDiagnostic.message }}</strong>
+                <span class="hint">{{ questionWorkspaceDiagnostic.path }}</span>
+              </div>
+              <button
+                type="button"
+                class="button"
+                @click="locateDiagnosticTarget(questionWorkspaceDiagnostic.target)"
+              >
+                定位问题
+              </button>
+            </div>
             <section class="panel form-stack">
               <div class="actions between">
                 <h2>问卷信息</h2>
@@ -674,10 +767,52 @@ onBeforeUnmount(() => {
                 <span class="hint">发布前必填，填写者将在作答前看到这段说明。</span>
                 <textarea v-model="draft.purpose" placeholder="为什么收集这些信息？将如何使用？" />
               </label>
-              <label class="field">
-                提交结束语
-                <input v-model="draft.thank_you" placeholder="感谢你的认真回答。" />
-              </label>
+              <div class="field">
+                <div class="field-head">
+                  <label for="survey-thank-you">提交结束语</label>
+                  <div ref="thankYouPipingPicker" class="piping-picker">
+                    <button
+                      type="button"
+                      class="piping-trigger"
+                      :disabled="locked"
+                      :aria-expanded="thankYouMenuOpen"
+                      aria-haspopup="menu"
+                      @click="thankYouMenuOpen = !thankYouMenuOpen"
+                    >
+                      ＋ 插入引用
+                      <code>&#123;&#123;…&#125;&#125;</code>
+                    </button>
+                    <div v-if="thankYouMenuOpen" class="piping-menu" role="menu">
+                      <template v-if="thankYouPipingOptions.length">
+                        <button
+                          v-for="item in thankYouPipingOptions"
+                          :key="`${item.category}-${item.id}`"
+                          type="button"
+                          class="piping-menu-item"
+                          role="menuitem"
+                          @click="insertThankYouPiping(item)"
+                        >
+                          <span class="piping-menu-top">
+                            <code>{{ item.snippet }}</code>
+                            <span v-if="item.needsFallback" class="piping-fallback-tag">
+                              跨分支 · 自动兜底
+                            </span>
+                          </span>
+                          <span class="piping-menu-label">{{ item.label }}</span>
+                        </button>
+                      </template>
+                      <p v-else class="piping-menu-empty">暂无可引用的题目或计算变量。</p>
+                    </div>
+                  </div>
+                </div>
+                <input
+                  id="survey-thank-you"
+                  ref="thankYouInput"
+                  v-model="draft.thank_you"
+                  placeholder="感谢你的认真回答，可用 {{q1}} 引用答卷内容。"
+                />
+                <p v-if="thankYouError" class="field-error" role="alert">{{ thankYouError }}</p>
+              </div>
             </section>
             <QuestionEditor
               v-for="(question, index) in draft.questions"
@@ -687,7 +822,8 @@ onBeforeUnmount(() => {
               :total="draft.questions.length"
               :disabled="locked"
               :has-rule="!!draft.logic?.rules.some((rule) => rule.question_id === question.id)"
-              :error="fieldError?.id === question.id ? fieldError.message : undefined"
+              :piping-options="questionPipingOptions(question.id)"
+              :error="questionError(question.id)"
               @update:model-value="draft.questions[index] = $event"
               @move="move(index, $event)"
               @duplicate="draft.questions.splice(index + 1, 0, duplicateQuestion(question, draft))"

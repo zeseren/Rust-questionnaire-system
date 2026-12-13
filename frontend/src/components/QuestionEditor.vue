@@ -3,25 +3,106 @@
 <!-- [主提交通道在哪] 题目卡片内不设主按钮；保存与发布统一由编辑器顶部固定栏承担，卡片内「设置规则」为次级操作。 -->
 <!-- 题型配置按契约编辑，服务器负责草稿容量和发布规则的最终校验。 -->
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { newQuestion, TEXT_ANSWER_LIMITS } from '../documents'
+import type { PipingCandidate } from '../editor-logic'
 import { questionNames } from '../format'
 import { newId } from '../uuid'
 import type { Choice, Question } from '../types'
 import Icon from './Icon.vue'
 const question = defineModel<Question>({ required: true })
-defineProps<{
+const props = defineProps<{
   index: number
   total: number
   disabled?: boolean
   error?: string
   hasRule?: boolean
+  pipingOptions?: readonly PipingCandidate[]
 }>()
 defineEmits<{ move: [direction: number]; duplicate: []; remove: []; rule: [] }>()
 /** 数字输入的本地草稿：允许暂时为空或只有负号，不立即回写模型。 */
 const drafts = ref<Record<string, string>>({})
 /** 最近一次单选/多选选项，切到文本或数字题后仍可在切回时恢复。 */
 const lastOptions = ref<Choice[]>([])
+const descriptionOpen = ref(Boolean(question.value.description))
+const openPipingMenu = ref<'title' | 'description' | null>(null)
+const titleInput = ref<HTMLInputElement>()
+const descriptionInput = ref<HTMLTextAreaElement>()
+const cardRef = ref<HTMLElement>()
+
+watch(
+  () => question.value.description,
+  (value) => {
+    if (value) descriptionOpen.value = true
+  },
+)
+
+function closePipingMenu() {
+  openPipingMenu.value = null
+}
+
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!openPipingMenu.value) return
+  if (cardRef.value && event.target instanceof Node && !cardRef.value.contains(event.target)) {
+    openPipingMenu.value = null
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && openPipingMenu.value) openPipingMenu.value = null
+}
+
+onMounted(() => {
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+  document.addEventListener('keydown', handleDocumentKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
+})
+
+function togglePipingMenu(field: 'title' | 'description') {
+  openPipingMenu.value = openPipingMenu.value === field ? null : field
+}
+
+function updateDescription(value: string) {
+  if (value === '') delete question.value.description
+  else question.value.description = value
+}
+
+function toggleDescription() {
+  if (descriptionOpen.value && !question.value.description) {
+    descriptionOpen.value = false
+    if (openPipingMenu.value === 'description') openPipingMenu.value = null
+    return
+  }
+  descriptionOpen.value = true
+  void nextTick(() => descriptionInput.value?.focus())
+}
+
+async function insertPiping(field: 'title' | 'description', candidate: PipingCandidate) {
+  const input = field === 'title' ? titleInput.value : descriptionInput.value
+  const current = field === 'title' ? question.value.title : (question.value.description ?? '')
+  const start = input?.selectionStart ?? current.length
+  const end = input?.selectionEnd ?? start
+  const nextText = `${current.slice(0, start)}${candidate.snippet}${current.slice(end)}`
+  if (field === 'title') {
+    question.value.title = nextText
+  } else {
+    descriptionOpen.value = true
+    updateDescription(nextText)
+  }
+  closePipingMenu()
+  await nextTick()
+  const caret = start + candidate.snippet.length
+  const target = field === 'title' ? titleInput.value : descriptionInput.value
+  if (target) {
+    target.focus()
+    target.setSelectionRange(caret, caret)
+  }
+}
+
 function isQuestionType(value: string): value is Question['type'] {
   return Object.hasOwn(questionNames, value)
 }
@@ -33,6 +114,7 @@ function changeType(event: Event) {
   const next = newQuestion(value)
   next.id = before.id
   next.title = before.title
+  if (before.description) next.description = before.description
   next.required = before.required
   // 只有当前题型确实带选项时才覆盖缓存，避免空列表冲掉已有选项。
   if ('options' in before && before.options.length)
@@ -139,6 +221,7 @@ function commitNumeric(field: NumericField, event: Event) {
 <template>
   <article
     :id="`question-${question.id}`"
+    ref="cardRef"
     class="panel question-editor"
     :class="{ 'panel-error': error }"
     tabindex="-1"
@@ -194,10 +277,110 @@ function commitNumeric(field: NumericField, event: Event) {
           <Icon name="trash" />
         </button>
       </div>
-      <label class="field">
-        题目标题
-        <input v-model="question.title" placeholder="输入你想问的问题" />
-      </label>
+      <div class="field">
+        <div class="field-head">
+          <label :for="`question-title-${question.id}`">题目标题</label>
+          <div class="piping-picker">
+            <button
+              type="button"
+              class="piping-trigger"
+              :disabled="disabled"
+              :aria-expanded="openPipingMenu === 'title'"
+              aria-haspopup="menu"
+              @click="togglePipingMenu('title')"
+            >
+              ＋ 插入引用
+              <code>&#123;&#123;…&#125;&#125;</code>
+            </button>
+            <div v-if="openPipingMenu === 'title'" class="piping-menu" role="menu">
+              <template v-if="props.pipingOptions?.length">
+                <button
+                  v-for="item in props.pipingOptions"
+                  :key="`${item.category}-${item.id}`"
+                  type="button"
+                  class="piping-menu-item"
+                  role="menuitem"
+                  @click="insertPiping('title', item)"
+                >
+                  <span class="piping-menu-top">
+                    <code>{{ item.snippet }}</code>
+                    <span v-if="item.needsFallback" class="piping-fallback-tag">
+                      跨分支 · 自动兜底
+                    </span>
+                  </span>
+                  <span class="piping-menu-label">{{ item.label }}</span>
+                </button>
+              </template>
+              <p v-else class="piping-menu-empty">暂无可引用的前置题目或计算变量。</p>
+            </div>
+          </div>
+        </div>
+        <input
+          :id="`question-title-${question.id}`"
+          ref="titleInput"
+          v-model="question.title"
+          placeholder="输入你想问的问题，可用 {{q1}} 引用前题答案"
+        />
+      </div>
+      <div class="form-stack">
+        <button
+          v-if="!descriptionOpen || !question.description"
+          type="button"
+          class="text-button question-desc-toggle"
+          :disabled="disabled"
+          @click="toggleDescription"
+        >
+          {{ descriptionOpen ? '收起题目补充说明' : '＋ 添加题目补充说明（可选）' }}
+        </button>
+        <div v-if="descriptionOpen" class="field question-desc-box">
+          <div class="field-head">
+            <label :for="`question-desc-${question.id}`">题目补充说明（可选，最多 1000 字）</label>
+            <div class="piping-picker">
+              <button
+                type="button"
+                class="piping-trigger"
+                :disabled="disabled"
+                :aria-expanded="openPipingMenu === 'description'"
+                aria-haspopup="menu"
+                @click="togglePipingMenu('description')"
+              >
+                ＋ 插入引用
+                <code>&#123;&#123;…&#125;&#125;</code>
+              </button>
+              <div v-if="openPipingMenu === 'description'" class="piping-menu" role="menu">
+                <template v-if="props.pipingOptions?.length">
+                  <button
+                    v-for="item in props.pipingOptions"
+                    :key="`${item.category}-${item.id}`"
+                    type="button"
+                    class="piping-menu-item"
+                    role="menuitem"
+                    @click="insertPiping('description', item)"
+                  >
+                    <span class="piping-menu-top">
+                      <code>{{ item.snippet }}</code>
+                      <span v-if="item.needsFallback" class="piping-fallback-tag">
+                        跨分支 · 自动兜底
+                      </span>
+                    </span>
+                    <span class="piping-menu-label">{{ item.label }}</span>
+                  </button>
+                </template>
+                <p v-else class="piping-menu-empty">暂无可引用的前置题目或计算变量。</p>
+              </div>
+            </div>
+          </div>
+          <textarea
+            :id="`question-desc-${question.id}`"
+            ref="descriptionInput"
+            :value="question.description ?? ''"
+            rows="2"
+            maxlength="1000"
+            placeholder="补充背景说明或填写提示，支持使用 {{alias}} 动态带入前题答案"
+            @input="updateDescription(($event.target as HTMLTextAreaElement).value)"
+          />
+        </div>
+      </div>
       <p v-if="error" class="field-error" role="alert">{{ error }}</p>
       <div v-if="'options' in question" class="option-editor">
         <div v-for="(option, optionIndex) in question.options" :key="option.id" class="option-row">

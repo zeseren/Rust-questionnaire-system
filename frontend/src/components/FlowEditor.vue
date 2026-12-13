@@ -1,9 +1,12 @@
-<!-- [入口在哪] 规则与跳题工作区的「页面流程」分类内，从概览或节点卡片直接进入编辑。 -->
+<!-- [入口在哪] 规则与跳题工作区的「页面流程」分类内，从 DAG 拓扑图或紧凑列表直接定位并进入节点编辑。 -->
 <!-- [用户在第 1 步后悔了怎么删/退] 顶部右侧常驻低饱和「移除页面流程」幽灵按钮可整体退回单页；每个节点右侧的「删除节点」悬停变红并二次确认，随时可撤销单点改动。 -->
 <!-- [主提交通道在哪] 流程编辑不设主按钮，修改即时写回；顶部唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
 <!-- 页面顺序和出口由作者显式配置，结构变化后保留失效引用供定位修复。 -->
 <script setup lang="ts">
-import { computed, nextTick } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import type { Ref } from 'vue'
+import { editorDraftKey, flowErrorNodeIds, pipingCandidates } from '../editor-logic'
+import type { PipingCandidate } from '../editor-logic'
 import {
   assignablePageIds,
   assignQuestion,
@@ -14,14 +17,79 @@ import {
   questionLabel,
 } from '../flow-tools'
 import { newId } from '../uuid'
-import type { ComputedVariable, FlowBranch, FlowDefinition, FlowNode, Question } from '../types'
+import type {
+  ComputedVariable,
+  FlowBranch,
+  FlowDefinition,
+  FlowNode,
+  Question,
+  SurveyDocument,
+} from '../types'
 import ConditionBuilder from './ConditionBuilder.vue'
+import FlowDagGraph from './FlowDagGraph.vue'
 import FlowTarget from './FlowTarget.vue'
 import FlowOverview from './FlowOverview.vue'
 import SearchSelect from './SearchSelect.vue'
 import Icon from './Icon.vue'
 const flow = defineModel<FlowDefinition | null | undefined>({ required: true })
 const props = defineProps<{ questions: Question[]; variables: ComputedVariable[] }>()
+const injectedDraft = inject<Ref<SurveyDocument | null>>(editorDraftKey, ref(null))
+const overviewMode = ref<'dag' | 'list'>('dag')
+const openEndPipingNodeId = ref<string | null>(null)
+const endMessageInputs = new Map<string, HTMLTextAreaElement>()
+const rootRef = ref<HTMLElement>()
+
+const errorNodeIds = computed(() =>
+  flow.value
+    ? flowErrorNodeIds(flow.value, props.questions, props.variables, injectedDraft.value?.logic)
+    : new Set<string>(),
+)
+
+const flowAliases = computed(() => injectedDraft.value?.logic?.aliases)
+
+const pipingSource = computed<Pick<SurveyDocument, 'questions' | 'logic'>>(() => ({
+  questions: props.questions,
+  logic: injectedDraft.value?.logic
+    ? { ...injectedDraft.value.logic, flow: flow.value, variables: props.variables }
+    : {
+        dsl_version: 1,
+        semantics_version: 1,
+        variables: props.variables,
+        rules: [],
+        flow: flow.value,
+      },
+}))
+
+function endPipingOptions(nodeId: string): PipingCandidate[] {
+  return pipingCandidates(pipingSource.value, { kind: 'end', nodeId })
+}
+
+function setEndMessageRef(nodeId: string, el: unknown) {
+  if (el instanceof HTMLTextAreaElement) endMessageInputs.set(nodeId, el)
+  else endMessageInputs.delete(nodeId)
+}
+
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!openEndPipingNodeId.value) return
+  if (rootRef.value && event.target instanceof Node && !rootRef.value.contains(event.target)) {
+    openEndPipingNodeId.value = null
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && openEndPipingNodeId.value) openEndPipingNodeId.value = null
+}
+
+onMounted(() => {
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+  document.addEventListener('keydown', handleDocumentKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
+})
+
 function start(perQuestion = false) {
   if (!props.questions.length) return
   const end = newId()
@@ -46,7 +114,9 @@ function start(perQuestion = false) {
 }
 async function locate(id: string) {
   await nextTick()
-  document.getElementById(`logic-node-${id}`)?.focus()
+  const target = document.getElementById(`logic-node-${id}`)
+  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  target?.focus({ preventScroll: true })
 }
 function addNode(index: number, type: FlowNode['type']) {
   if (!flow.value) return
@@ -130,9 +200,30 @@ function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: strin
   if (value === '') delete node.message
   else node.message = value
 }
+async function insertEndPiping(
+  node: Extract<FlowNode, { type: 'end' }>,
+  candidate: PipingCandidate,
+) {
+  const textarea = endMessageInputs.get(node.id)
+  const current = node.message ?? ''
+  const startPos = textarea?.selectionStart ?? current.length
+  const endPos = textarea?.selectionEnd ?? startPos
+  updateEndMessage(
+    node,
+    `${current.slice(0, startPos)}${candidate.snippet}${current.slice(endPos)}`,
+  )
+  openEndPipingNodeId.value = null
+  await nextTick()
+  const nextInput = endMessageInputs.get(node.id)
+  if (nextInput) {
+    const caret = startPos + candidate.snippet.length
+    nextInput.focus()
+    nextInput.setSelectionRange(caret, caret)
+  }
+}
 </script>
 <template>
-  <div class="form-stack">
+  <div ref="rootRef" class="form-stack">
     <div class="actions between">
       <div>
         <h3>页面流程</h3>
@@ -156,8 +247,40 @@ function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: strin
       </div>
     </div>
     <template v-else>
-      <FlowOverview :flow="flow" :questions="questions" @select="locate" />
-      <p class="hint">点击概览定位节点。出口只能前往后续节点；多个出口可指向同一页面实现汇合。</p>
+      <div class="flow-overview-bar">
+        <p class="hint">
+          点击图中或列表节点平滑定位对应配置；出口只能前往后续节点，多路出口可汇合至同一页。
+        </p>
+        <div class="view-control" role="group" aria-label="流程概览视图">
+          <button
+            type="button"
+            class="button"
+            :aria-pressed="overviewMode === 'dag'"
+            @click="overviewMode = 'dag'"
+          >
+            DAG 拓扑图
+          </button>
+          <button
+            type="button"
+            class="button"
+            :aria-pressed="overviewMode === 'list'"
+            @click="overviewMode = 'list'"
+          >
+            紧凑列表
+          </button>
+        </div>
+      </div>
+      <FlowDagGraph
+        v-if="overviewMode === 'dag'"
+        :flow="flow"
+        :questions="questions"
+        :error-node-ids="errorNodeIds"
+        :aliases="flowAliases"
+        direction="LR"
+        title="DAG 跳题拓扑图"
+        @select="locate"
+      />
+      <FlowOverview v-else :flow="flow" :questions="questions" @select="locate" />
       <label class="field">
         入口页面
         <SearchSelect
@@ -325,9 +448,46 @@ function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: strin
           <p v-if="node.outcome === 'screen_out'" class="hint">
             筛选结束同样返回回执并计入总收卷，但不计入各题统计与分母。
           </p>
-          <label class="field">
-            自定义结束语（可选）
+          <div class="field">
+            <div class="field-head">
+              <label :for="`end-message-${node.id}`">自定义结束语（可选）</label>
+              <div class="piping-picker">
+                <button
+                  type="button"
+                  class="piping-trigger"
+                  :aria-expanded="openEndPipingNodeId === node.id"
+                  aria-haspopup="menu"
+                  @click="openEndPipingNodeId = openEndPipingNodeId === node.id ? null : node.id"
+                >
+                  ＋ 插入引用
+                  <code>&#123;&#123;…&#125;&#125;</code>
+                </button>
+                <div v-if="openEndPipingNodeId === node.id" class="piping-menu" role="menu">
+                  <template v-if="endPipingOptions(node.id).length">
+                    <button
+                      v-for="item in endPipingOptions(node.id)"
+                      :key="`${item.category}-${item.id}`"
+                      type="button"
+                      class="piping-menu-item"
+                      role="menuitem"
+                      @click="insertEndPiping(node, item)"
+                    >
+                      <span class="piping-menu-top">
+                        <code>{{ item.snippet }}</code>
+                        <span v-if="item.needsFallback" class="piping-fallback-tag">
+                          跨分支 · 自动兜底
+                        </span>
+                      </span>
+                      <span class="piping-menu-label">{{ item.label }}</span>
+                    </button>
+                  </template>
+                  <p v-else class="piping-menu-empty">暂无可引用的题目或计算变量。</p>
+                </div>
+              </div>
+            </div>
             <textarea
+              :id="`end-message-${node.id}`"
+              :ref="(el) => setEndMessageRef(node.id, el)"
               :value="node.message ?? ''"
               rows="2"
               maxlength="1000"
@@ -338,11 +498,13 @@ function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: strin
               "
               @input="updateEndMessage(node, ($event.target as HTMLTextAreaElement).value)"
             />
-          </label>
+          </div>
           <p class="hint">
             留空时自动回退到{{
               node.outcome === 'screen_out' ? '系统默认甄别说明' : '问卷提交结束语'
-            }}（最多 1000 字）。
+            }}（最多 1000 字），支持使用
+            <code>&#123;&#123;alias&#125;&#125;</code>
+            引用答卷内容。
           </p>
         </template>
         <div v-if="node.type !== 'end'" class="node-insert actions">

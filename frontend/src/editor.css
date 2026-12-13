@@ -1231,3 +1231,563 @@
     outline-offset: -2px;
   }
 }
+
+/* 阶段二：分层 DAG 跳题流程图画布、动态插值（Piping）辅助与试填实时追踪侧栏 */
+.flow-dag-shell {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+.flow-dag-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+.flow-dag-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.flow-dag-title {
+  font-family: var(--font-serif);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.flow-dag-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.flow-dag-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.flow-dag-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.dag-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dag-legend-item i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+.dag-legend-item.is-visited i {
+  background: var(--jade);
+}
+.dag-legend-item.is-current i {
+  background: var(--accent);
+}
+.dag-legend-item.is-predicted i {
+  background: var(--indigo);
+}
+.dag-legend-item.is-skipped i {
+  background: transparent;
+  border: 1.5px dashed var(--text-muted);
+}
+.dag-legend-item.is-error i {
+  background: var(--rose);
+}
+.flow-dag-zoom .button {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.flow-dag-stage {
+  position: relative;
+  padding: 10px;
+  overflow: auto;
+  max-height: 440px;
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, rgba(135, 129, 119, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(135, 129, 119, 0.08) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.flow-dag-shell.is-compact .flow-dag-stage {
+  max-height: 62vh;
+  padding: 8px;
+}
+.flow-dag-svg {
+  display: block;
+  margin: 0 auto;
+}
+.flow-dag-svg.is-fit {
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+}
+.flow-dag-empty {
+  padding: 24px;
+  text-align: center;
+}
+.dag-marker-path {
+  fill: var(--text-muted);
+}
+.dag-marker-path.is-visited {
+  fill: var(--jade);
+}
+.dag-marker-path.is-current {
+  fill: var(--accent);
+}
+.dag-marker-path.is-predicted {
+  fill: var(--indigo);
+}
+.dag-marker-path.is-skipped {
+  fill: var(--border-strong);
+}
+.dag-marker-path.is-error {
+  fill: var(--rose);
+}
+.dag-edge > path {
+  stroke: var(--border-strong);
+  stroke-width: 1.75;
+  transition:
+    stroke 160ms ease,
+    opacity 160ms ease;
+}
+.dag-edge.kind-when > path {
+  stroke: var(--indigo);
+}
+.dag-edge.kind-else > path {
+  stroke: var(--text-muted);
+  stroke-dasharray: 5 3;
+}
+.dag-edge.status-visited > path {
+  stroke: var(--jade);
+  stroke-width: 2.3;
+  stroke-dasharray: none;
+}
+.dag-edge.status-predicted > path {
+  stroke: var(--indigo);
+  stroke-width: 2.2;
+}
+.dag-edge.status-skipped {
+  opacity: 0.34;
+}
+.dag-edge.status-skipped > path {
+  stroke: var(--text-muted);
+  stroke-dasharray: 4 4;
+}
+.dag-edge.status-error > path {
+  stroke: var(--rose);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+.dag-edge-pill {
+  fill: var(--bg-surface);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+.dag-edge.status-visited .dag-edge-pill {
+  fill: var(--jade-soft);
+  stroke: var(--jade-border);
+}
+.dag-edge.status-predicted .dag-edge-pill {
+  fill: var(--indigo-soft);
+  stroke: var(--indigo-border);
+}
+.dag-edge.status-error .dag-edge-pill {
+  fill: var(--rose-soft);
+  stroke: var(--rose);
+}
+.dag-edge-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--text-secondary);
+}
+.dag-edge.status-visited .dag-edge-label {
+  fill: var(--jade);
+}
+.dag-edge.status-predicted .dag-edge-label {
+  fill: var(--indigo);
+}
+.dag-edge.status-error .dag-edge-label {
+  fill: var(--rose);
+}
+
+.dag-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 160ms ease;
+}
+.dag-node:focus-visible .dag-node-card {
+  stroke: var(--border-focus);
+  stroke-width: 2.5;
+}
+.dag-node-halo {
+  fill: none;
+  stroke: var(--indigo);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+.dag-node-card {
+  fill: var(--bg-surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.4;
+  transition:
+    fill 160ms ease,
+    stroke 160ms ease,
+    stroke-width 160ms ease;
+}
+.dag-node:hover .dag-node-card {
+  stroke: var(--accent);
+}
+.dag-node.type-branch .dag-node-card {
+  fill: color-mix(in srgb, var(--indigo-soft) 55%, var(--bg-surface));
+  stroke: var(--indigo-border);
+}
+.dag-branch-bar {
+  fill: var(--indigo);
+}
+.dag-node.type-end.outcome-complete .dag-node-card {
+  fill: var(--jade-soft);
+  stroke: var(--jade-border);
+}
+.dag-node.type-end.outcome-screen_out .dag-node-card {
+  fill: var(--amber-soft);
+  stroke: var(--amber-border);
+}
+.dag-node.status-visited .dag-node-card {
+  fill: var(--jade-soft);
+  stroke: var(--jade);
+  stroke-width: 1.9;
+}
+.dag-node.status-current .dag-node-card {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 2.4;
+}
+.dag-node.status-predicted .dag-node-card {
+  fill: var(--indigo-soft);
+  stroke: var(--indigo);
+  stroke-width: 1.9;
+}
+.dag-node.status-skipped {
+  opacity: 0.42;
+}
+.dag-node.status-skipped .dag-node-card {
+  stroke-dasharray: 5 3;
+}
+.dag-node.status-error .dag-node-card {
+  fill: var(--rose-soft);
+  stroke: var(--rose);
+  stroke-width: 2;
+}
+.dag-error-inner-frame {
+  fill: none;
+  stroke: var(--rose);
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+.dag-error-dot {
+  fill: var(--rose);
+}
+.dag-error-mark {
+  fill: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+.dag-node-title {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--text-primary);
+}
+.dag-node-sub {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  fill: var(--text-secondary);
+}
+.dag-node-alias {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  fill: var(--text-muted);
+}
+.dag-q-pill {
+  fill: var(--bg-subtle);
+  stroke: var(--border-strong);
+  stroke-width: 0.9;
+}
+.dag-q-pill-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--text-primary);
+}
+.dag-status-pill.is-entry {
+  fill: var(--accent-soft);
+  stroke: var(--accent-border);
+  stroke-width: 1;
+}
+.dag-status-pill-text.is-entry {
+  fill: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+.dag-status-pill.is-current {
+  fill: var(--accent);
+}
+.dag-status-pill-text.is-current {
+  fill: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+.dag-status-pill.is-visited {
+  fill: var(--jade);
+}
+.dag-status-pill-text.is-visited {
+  fill: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+.dag-status-pill.is-complete {
+  fill: var(--bg-surface);
+  stroke: var(--jade-border);
+  stroke-width: 1;
+}
+.dag-status-pill-text.is-complete {
+  fill: var(--jade);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+.dag-status-pill.is-screen-out {
+  fill: var(--bg-surface);
+  stroke: var(--amber-border);
+  stroke-width: 1;
+}
+.dag-status-pill-text.is-screen-out {
+  fill: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* 流程编辑器概览切换栏 */
+.flow-overview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* DSL 控制台下方的实时流程拓扑折叠窗 */
+.dsl-topology-drawer {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  padding: 12px 16px 14px;
+}
+.dsl-topology-drawer .flow-dag-shell {
+  box-shadow: none;
+}
+.dsl-toolbar .text-button[aria-expanded='true'] {
+  color: #ede9df;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* 试填预览桌面视口与右侧实时路径追踪器并排布局 */
+.preview-stage.has-tracker {
+  display: grid;
+  grid-template-columns: minmax(0, 720px) minmax(290px, 380px);
+  gap: 24px;
+  align-items: start;
+  justify-content: center;
+}
+.preview-stage.has-tracker .preview-paper {
+  margin: 0;
+  width: 100%;
+}
+.preview-tracker {
+  position: sticky;
+  top: 132px;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.preview-tracker-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.preview-tracker-summary strong {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+/* 动态插值（Piping）编纂辅助：标签栏、插入菜单与题目补充说明折叠区 */
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.piping-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.piping-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  min-height: 26px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--indigo);
+  background: var(--indigo-soft);
+  border: 1px solid var(--indigo-border);
+  border-radius: var(--radius-xs);
+}
+.piping-trigger:hover:not(:disabled) {
+  border-color: var(--indigo);
+  background: color-mix(in srgb, var(--indigo-soft) 72%, var(--bg-surface));
+}
+.piping-trigger code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.piping-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  width: min(320px, 82vw);
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-float);
+  display: grid;
+  gap: 2px;
+}
+.piping-menu-item {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  background: transparent;
+}
+.piping-menu-item:hover {
+  background: var(--indigo-soft);
+}
+.piping-menu-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.piping-menu-top code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--indigo);
+}
+.piping-fallback-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+}
+.piping-menu-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.piping-menu-empty {
+  padding: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.question-desc-toggle {
+  justify-self: start;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.question-desc-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.editor-piping-banner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+  font-size: 13px;
+}
+.editor-piping-banner strong {
+  display: block;
+}
+.editor-piping-banner .hint {
+  color: var(--amber);
+  opacity: 0.9;
+}
+
+@media (max-width: 1080px) {
+  .preview-stage.has-tracker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .preview-stage.has-tracker .preview-paper {
+    margin: 0 auto;
+  }
+  .preview-tracker {
+    position: static;
+    max-width: 720px;
+    margin: 0 auto;
+    width: 100%;
+  }
+}

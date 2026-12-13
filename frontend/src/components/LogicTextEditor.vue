@@ -1,16 +1,23 @@
-<!-- [入口在哪] 规则与跳题工作区顶部切换到「文本 DSL」即进入，左侧编辑、右侧引用速查。 -->
+<!-- [入口在哪] 规则与跳题工作区顶部切换到「文本 DSL」即进入，左侧编辑、右侧引用速查、下方可展开实时流程拓扑。 -->
 <!-- [用户在第 1 步后悔了怎么删/退] 底部固定栏最左侧常驻低饱和「恢复当前规则文本」幽灵按钮（悬停变红并二次确认），随时丢弃未应用的文本。 -->
 <!-- [主提交通道在哪] 底部固定栏右侧「应用文本规则」是面板内次级提交（class="button"），全局唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
 <!-- 错误或尚未应用的文本不覆盖草稿；工作区切换保留缓冲区并阻止误保存。 -->
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import type { DocumentLogic, Question } from '../types'
+import type { DocumentLogic, FlowDefinition, Question } from '../types'
 import { downloadBlob, message } from '../api'
 import { encode } from '../json'
 import { LogicError, LogicTextError } from '../logic'
 import { formatLogicText, inspectLogicText, parseLogicText } from '../wasm/index'
 import type { LogicTextInspection } from '../wasm/index'
-import { textBindingLabel, textErrorOffset } from '../logic-text-tools'
+import {
+  activeDslNodeId,
+  dslNodeOffset,
+  findDslNodeSpans,
+  textBindingLabel,
+  textErrorOffset,
+} from '../logic-text-tools'
+import FlowDagGraph from './FlowDagGraph.vue'
 import Icon from './Icon.vue'
 const DslCodeEditor = defineAsyncComponent(() => import('./DslCodeEditor.vue'))
 const logic = defineModel<DocumentLogic>({ required: true })
@@ -25,6 +32,10 @@ const checked = ref(false)
 const importError = ref('')
 const query = ref('')
 const cursor = ref({ line: 1, column: 1 })
+const showTopology = ref(true)
+/** 最近一次通过解析的流程快照与别名，键入中途出错时仍保留拓扑供定位与标红。 */
+const previewFlow = shallowRef<FlowDefinition | null>(logic.value.flow ?? null)
+const previewAliases = shallowRef<Record<string, string>>(logic.value.aliases ?? {})
 let timer: ReturnType<typeof setTimeout> | undefined
 const questionSignature = computed(() =>
   encode(
@@ -60,6 +71,16 @@ const validation = computed(() => {
     path: error.path,
   }
 })
+const nodeSpans = computed(() => findDslNodeSpans(text.value, inspection.value?.bindings ?? []))
+const activeNodeId = computed(() => activeDslNodeId(nodeSpans.value, cursor.value.line))
+const dslErrorNodeIds = computed(() => {
+  const path = inspection.value?.error?.path
+  const flow = previewFlow.value
+  if (!path || !flow) return []
+  const match = /nodes\[(\d+)\]/.exec(path)
+  const nodeId = match ? flow.nodes[Number(match[1])]?.id : undefined
+  return nodeId ? [nodeId] : []
+})
 watch(pending, (value) => emit('pending', value), { immediate: true, flush: 'sync' })
 
 /** 巡检只解析一次：绑定与诊断同时取回，错误保留在结果里而不是抛出。 */
@@ -70,7 +91,17 @@ function inspect() {
   }
   checked.value = true
   try {
-    inspection.value = inspectLogicText(text.value, props.questions)
+    const result = inspectLogicText(text.value, props.questions)
+    inspection.value = result
+    if (!result.error) {
+      try {
+        const parsed = parseLogicText(text.value, props.questions)
+        previewFlow.value = parsed.flow ?? null
+        previewAliases.value = parsed.aliases ?? {}
+      } catch {
+        // 保留上一次有效拓扑
+      }
+    }
   } catch (reason) {
     if (reason instanceof LogicError) {
       inspection.value = { bindings: [], error: reason, line: null, column: null }
@@ -108,6 +139,8 @@ function synchronize() {
 function generate() {
   try {
     text.value = formatLogicText(logic.value, props.questions)
+    previewFlow.value = logic.value.flow ?? null
+    previewAliases.value = logic.value.aliases ?? {}
     synchronize()
     importError.value = ''
     inspect()
@@ -134,6 +167,8 @@ function apply() {
   const result = check()
   if (!result) return false
   logic.value = result
+  previewFlow.value = result.flow ?? null
+  previewAliases.value = result.aliases ?? {}
   synchronize()
   importError.value = ''
   return true
@@ -171,6 +206,15 @@ async function importText(event: Event) {
 function updateCursor(line: number, column: number) {
   cursor.value = { line, column }
 }
+function focusDslNode(nodeId: string) {
+  const offset = dslNodeOffset(
+    nodeSpans.value,
+    text.value,
+    inspection.value?.bindings ?? [],
+    nodeId,
+  )
+  if (offset !== null) source.value?.focus(offset)
+}
 defineExpose({ apply, discard })
 generate()
 onBeforeUnmount(() => {
@@ -187,6 +231,16 @@ onBeforeUnmount(() => {
         <span class="hint">DSL 1</span>
       </div>
       <div class="actions">
+        <button
+          v-if="previewFlow"
+          type="button"
+          class="text-button"
+          :aria-expanded="showTopology"
+          @click="showTopology = !showTopology"
+        >
+          <Icon name="grid" />
+          {{ showTopology ? '收起实时流程拓扑' : '展开实时流程拓扑' }}
+        </button>
         <button type="button" class="text-button" :disabled="disabled" @click="fileInput?.click()">
           导入文本
         </button>
@@ -277,6 +331,18 @@ onBeforeUnmount(() => {
           </p>
         </details>
       </aside>
+    </div>
+    <div v-if="previewFlow && showTopology" class="dsl-topology-drawer">
+      <FlowDagGraph
+        :flow="previewFlow"
+        :questions="questions"
+        :active-node-id="activeNodeId"
+        :error-node-ids="dslErrorNodeIds"
+        :aliases="previewAliases"
+        direction="LR"
+        title="实时流程拓扑（点击节点跳转对应语句）"
+        @select="focusDslNode"
+      />
     </div>
     <div v-if="validation" class="dsl-diagnostic" role="status">
       <div class="grow">
