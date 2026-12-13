@@ -599,9 +599,14 @@ async function openReceipt(receipt: string) {
     </template>
     <template v-else-if="tab === 'crosstab'">
       <ErrorNotice :message="statistics.error.value" retry @retry="statistics.refresh" />
-      <LoadingState v-if="statistics.loading.value && !statistics.data.value" />
+      <LoadingState
+        v-if="
+          statistics.loading.value &&
+          (!statistics.data.value || statistics.data.value.version_id !== selection.version_id)
+        "
+      />
       <CrossTabPanel
-        v-if="statistics.data.value"
+        v-if="statistics.data.value && statistics.data.value.version_id === selection.version_id"
         ref="crossTabPanel"
         :survey-id="id"
         :selection="selection"

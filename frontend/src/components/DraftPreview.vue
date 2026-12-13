@@ -99,6 +99,7 @@ onMounted(syncSnapshotDeferred)
       <div
         class="preview-paper"
         :class="{ 'preview-mobile': mobile }"
+        @click="syncSnapshotDeferred"
         @focusout.capture="syncSnapshotDeferred"
       >
         <section class="panel public-survey-header">

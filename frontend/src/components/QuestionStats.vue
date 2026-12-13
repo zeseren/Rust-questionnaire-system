@@ -15,7 +15,10 @@ const props = defineProps<{
   question: QuestionStatistics
   index: number
   surveyId: string
-  selection: Pick<ReportSelection, 'version_id' | 'from' | 'to'> & { channel?: string | null }
+  selection: Pick<ReportSelection, 'version_id' | 'from' | 'to'> & {
+    channel?: string | null
+    min_duration_seconds?: number | null
+  }
 }>()
 defineEmits<{ receipt: [id: string] }>()
 const page = ref(1)

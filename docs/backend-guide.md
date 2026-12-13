@@ -19,10 +19,10 @@
 | `backend/src/entities.rs`、`repository.rs` | 持久化与锁序 | 6 张表的 SeaORM Entity 定义；归属查询、`SurveyMetaRow` 元数据投影、剩余名额与回收资格校验、行锁助手 |
 | `backend/src/migration.rs`、`schema.sql` | 迁移与 DDL | 唯一权威 PostgreSQL 建表 DDL（服务启动时自动执行 `Migrator::up` 与结构指纹校验） |
 | `backend/src/surveys.rs` | 发布者生命周期 | 创建问卷、乐观锁草稿保存、预览、整卷复制、幂等发布、回收设置（`mode`/`open_at`/`deadline`/`max_responses`/`access_code` 三态更新）、关闭/恢复（含满额拦截）/归档与删除 |
-| `backend/src/submissions.rs` | 公开填写与提交 | 免口令元信息（`GET /api/public/surveys/{id}/meta`，附 `server_now` 与剩余名额）、公开题面读取（`open_at` 与 `X-Survey-Access-Code` 核验）；`FOR UPDATE` 排他行锁防超发、路径重建、渠道落库、满额自动关闭与节点结束语回执（`POST .../responses`） |
-| `backend/src/reports.rs` | 报表与导出 | 按版本、`[from, to)` 时间区间、渠道（含 `__direct__` 直达筛）与 `outcome` 筛选的答卷分页、单份详情、完成/甄别率与双序列趋势/渠道聚合统计、防公式注入 CSV 导出（含 `channel` 列） |
+| `backend/src/submissions.rs` | 公开填写与提交 | 免口令元信息（`GET /api/public/surveys/{id}/meta`，附 `server_now` 与剩余名额）、公开题面读取（`open_at` 与 `X-Survey-Access-Code` 核验）；`FOR UPDATE` 排他行锁防超发、路径重建、渠道与填答耗时（`duration_ms`）落库、满额自动关闭与经 Piping 插值的节点结束语回执（`POST .../responses`） |
+| `backend/src/reports.rs`、`stats_math.rs` | 报表、交叉分析与导出 | 按版本、`[from, to)` 时间区间、渠道（含 `__direct__` 直达筛）、最短耗时废卷过滤（`min_duration_seconds`）与 `outcome` 筛选的答卷分页、单份详情、完成/甄别率与耗时摘要统计、零外部依赖双题交叉列联表与 Pearson χ²/Cramér's V 引擎（`cross-tab` / `cross-tab.csv`）、防公式注入 CSV 导出（含 `channel` 与 `duration_ms` 列） |
 | `backend/src/admin.rs` | 平台治理 | 管理员分页查看用户/问卷/审计日志，同事务执行账号禁用/启用与问卷下架/恢复并记录原因 |
-| `logic-core/src/*` | `questionnaire-logic` | 纯领域核心（`domain.rs`、`identity.rs`、`logic.rs`、`logic_document.rs`、`flow.rs`、`logic_text.rs`）；由 `backend/src/lib.rs` 通过 `pub use questionnaire_logic::domain;` 聚合再导出 |
+| `logic-core/src/*` | `questionnaire-logic` | 纯领域核心（`domain.rs`、`identity.rs`、`logic.rs`、`logic_document.rs`、`flow.rs`、`piping.rs`、`logic_text.rs`）；由 `backend/src/lib.rs` 通过 `pub use questionnaire_logic::domain;` 聚合再导出 |
 | `logic-core/tests/`、`logic-wasm/tests/`、`backend/src/tests/` | 测试分层 | 领域契约集成测试、WASM JSON 信封边界测试与后端模块化单元/HTTP 边界测试；全部纯内存运行 |
 
 ---
@@ -119,7 +119,7 @@ $Stats | Select-Object version_number, total_count, timezone
 | `sessions` | `id_hash` (SHA-256 PK)、`user_id` (FK → `users`，级联删除)、`expires_at` |
 | `surveys` | `id` (UUID PK)、`owner_id` (FK → `users`)、`status` (`unpublished`/`collecting`/`closed`/`archived`)、`mode` (`anonymous`/`login_once`)、`open_at`（定时开放，约束 `open_at < deadline`）、`deadline`、`max_responses`（`1..=1000000`）、`complete_count`（已收 `complete` 样本物化计数）、`access_code_hash`（64 位 SHA-256 摘要）、`taken_down`、`draft` (JSONB)、`revision` (乐观锁版本号)、`current_version_id` |
 | `versions` | `id` (UUID PK)、`survey_id` (FK → `surveys`)、`number` (递增版本号，`(survey_id, number)` 唯一)、不可变快照 `document` (JSONB)、`published_at`；与 `surveys(id, current_version_id)` 构成复合外键 |
-| `responses` | `id` (回执 UUID PK)、`survey_id`、`version_id`（复合外键 → `versions(survey_id, id)`）、`respondent_id`（部分唯一索引 `responses_once_per_account(survey_id, respondent_id) WHERE respondent_id IS NOT NULL`）、`scope`、`key_hash`（`UNIQUE (survey_id, scope, key_hash)`）、`payload_hash`、`answers` (JSONB)、`outcome`（`complete`/`screen_out`）、`question_states` (JSONB 三态)、`channel`（`varchar(32)`，非空白且无控制字符，配部分索引 `responses_version_channel_time`）、`submitted_at` |
+| `responses` | `id` (回执 UUID PK)、`survey_id`、`version_id`（复合外键 → `versions(survey_id, id)`）、`respondent_id`（部分唯一索引 `responses_once_per_account(survey_id, respondent_id) WHERE respondent_id IS NOT NULL`）、`scope`、`key_hash`（`UNIQUE (survey_id, scope, key_hash)`）、`payload_hash`、`answers` (JSONB)、`outcome`（`complete`/`screen_out`）、`question_states` (JSONB 三态)、`channel`（`varchar(32)`，非空白且无控制字符，配部分索引 `responses_version_channel_time`）、`duration_ms`（`bigint`，`0..=604800000` 即最多 7 天，配索引 `responses_version_duration_time`）、`submitted_at` |
 | `audits` | `id` (UUID PK)、`actor_id`、`action` (`disable_user`/`enable_user`/`take_down`/`restore_survey`)、`target_id`、`reason` (1–500 字符)、`created_at` |
 
 ### 3.2 草稿 `revision` 与发布版本 `version`
@@ -140,11 +140,11 @@ $Stats | Select-Object version_number, total_count, timezone
 
 `POST /api/public/surveys/{id}/responses` 按以下顺序处理：
 
-1. 先在边界校验 `idempotency_key` 必须为标准随机 UUIDv4 或时间有序 UUIDv7、以及可选 `channel` 为 `1..=32` 个非控制 Unicode 字符且首尾无空白（违例返回 `422`）。
+1. 先在边界校验 `idempotency_key` 必须为标准随机 UUIDv4 或时间有序 UUIDv7、可选 `channel` 为 `1..=32` 个非控制 Unicode 字符且首尾无空白、可选 `duration_ms` 位于 `0..=604_800_000` 毫秒区间（违例均返回 `422`）。
 2. 开启事务并对 `surveys` 元数据行加 `FOR UPDATE` 排他锁后，由真实 Cookie 得到认证身份：登录限次模式解析出 `respondent_id`，匿名模式绝不解析 Cookie；浏览器声明的 `X-Expected-Account` 只在认证之后做条件校验——存在该头时，其值必须是合法 UUID 且与真实 `respondent_id` 完全一致，否则返回 `409 account_changed`，不查询回执、不写入任何答卷数据。
 3. 计算幂等作用域 `scope`（匿名模式固定为 `"anonymous"`，登录限次模式为认证后的填写者用户 UUID）与 `key_hash = SHA256(idempotency_key)`，查询 `(survey_id, scope, key_hash)` 是否已有历史记录。
 4. **仅当无历史记录（首次新提交）时**：校验发布者未禁用、回收可用（未下架、`collecting`、未过 `deadline`、未达 `max_responses`）、已到 `open_at`（否则 `409 not_yet_open`）；若启用门禁口令，常量时间核验 `X-Survey-Access-Code`（失败先消费 `(盲化 IP, survey_id)` 每分钟 20 次的 `access_codes` 限流桶再返回 `403 invalid_access_code`）；校验 `login_once` 唯一资格与 `version_id == current_version_id`（不一致返回 `409 version_changed`）。已有历史记录且 `version_id` 一致的重放跳过口令、开放时间、截止、满额与关闭拦截。
-5. 使用目标版本的不可变 `PublishedVersion` 执行 `evaluate_submission`，得到规范化答案、三态 `question_states`、`outcome` 与节点结束语 `end_message`（按「节点自定义文案 > 问卷 `thank_you`（仅 `complete`）> 系统默认文案」解析为 `SubmissionReceipt.message`），将 `(version_id, answers, channel)` 流式计算 `payload_hash`。
+5. 使用目标版本的不可变 `PublishedVersion` 执行 `evaluate_submission`，得到规范化答案、三态 `question_states`、`outcome` 与经 Piping 插值求值后的结束语 `end_message`（按「节点自定义文案 > 问卷 `thank_you`（仅 `complete`）> 系统默认文案」解析为 `SubmissionReceipt.message`），将 `(version_id, answers, channel, duration_ms)` 流式计算 `payload_hash`。
 6. 若命中历史记录且 `payload_hash` 一致，返回 `200 OK` 与原 `receipt_id`、`outcome` 与 `message`；若 `payload_hash` 不同，返回 `409 idempotency_conflict`；若为首次提交，先执行 `INSERT INTO responses`，成功且 `outcome == Complete` 时同事务更新 `surveys.complete_count`（并在达 `max_responses` 时置 `status = 'closed'`），提交事务返回 `201 Created`。
 
 ### 3.5 结构指纹与启动期校验
@@ -171,21 +171,30 @@ $Stats | Select-Object version_number, total_count, timezone
 - **文本与空白**：长度按 Unicode 标量值（`str::chars().count()`）统计；空白判定遵循 Unicode `White_Space`（`U+0085` 为空白，`U+FEFF` 为非空白内容）；全面拒绝含 `U+0000` (NUL) 的字符串。
 - **数值语义**：统一使用有限 `f64`（IEEE 754 binary64），拒绝 `NaN` 与 `Infinity`；`1` 与 `1.0`、`-0.0` 与 `0.0` 归一为同一数值 `0.0`；评分题分值同时受 `i32` 与题面闭区间 `[min, max]` 约束。
 
-### 4.2 分版本三态统计与渠道口径
+### 4.2 分版本三态统计、渠道与耗时废卷过滤口径
 
-统计（`GET /api/surveys/{id}/statistics`）与导出一次只针对单个发布版本（默认当前版本）、左闭右开时间区间 `[from, to)`（RFC3339，精度至微秒；展示时区固定为 `Asia/Shanghai` `+08:00`）与可选渠道筛选 `channel`（传 `__direct__` 匹配 `channel IS NULL` 的无渠道直达样本）；答卷分页列表与 CSV 导出额外支持按 `outcome`（`complete` / `screen_out`）筛选，统计概览忽略 `outcome` 以保持完整完成/甄别漏斗：
+统计（`GET /api/surveys/{id}/statistics`）、双题交叉分析（`GET /api/surveys/{id}/cross-tab`）、文本回答分页、答卷列表与导出共用同一 `ReportFilter`：单个发布版本（默认当前版本）、左闭右开时间区间 `[from, to)`（RFC3339，精度至微秒；展示时区固定为 `Asia/Shanghai` `+08:00`）、可选渠道筛选 `channel`（传 `__direct__` 匹配 `channel IS NULL`）以及可选最短填答耗时过滤 `min_duration_seconds`（`0..=86_400` 秒，超限返回 `422`；大于 `0` 时按 SQL `duration_ms >= min_duration_seconds * 1000` 自动排除 `duration_ms IS NULL` 与过快样本）。答卷分页列表与 CSV 导出额外支持按 `outcome`（`complete` / `screen_out`）筛选，统计概览忽略 `outcome` 以保持完整完成/甄别漏斗：
 
-- **完成/甄别漏斗与分日双序列**：`total_count = complete_count + screen_out_count`；`completion_rate` 与 `screen_out_rate` 在 `total_count == 0` 时为 `null`；`trend`（`DailyCount`）按上海自然日同时返回 `count`、`complete_count` 与 `screen_out_count`；`channels`（`ChannelCount`）按总提交数降序返回各渠道（含 `channel: null` 直达）的构成。
+- **完成/甄别漏斗、废卷计数与耗时摘要**：`total_count = complete_count + screen_out_count`；`completion_rate` 与 `screen_out_rate` 在 `total_count == 0` 时为 `null`；`excluded_fast_count` 统计同版本、同时间与渠道范围内因未达到 `min_duration_seconds` 被排除的正式提交数；`duration_summary` 针对过滤后 `complete` 样本中的非空 `duration_ms` 返回 `{ count, mean_ms, median_ms, min_ms, max_ms }`；`trend`（`DailyCount`）按上海自然日同时返回 `count`、`complete_count` 与 `screen_out_count`；`channels`（`ChannelCount`）按总提交数降序返回各渠道（含 `channel: null` 直达）的构成。
 - **三态恒等式**：直接读取提交时持久化的 `question_states`（不重算规则）：
   - `answered`（已答）、`unanswered`（路径内适用但未答）、`skipped`（被显示规则或分支跳过）。
   - 各题仅统计 `outcome = complete` 样本，恒满足：`applicable_count = answered_count + unanswered_count`，且 `complete_count = applicable_count + skipped_count`。
 - **分母与空值**：选择题选项 `proportion = count / answered_count`（当 `answered_count == 0` 时返回 `null`）；数字题与评分题的均值/最值仅对 `answered` 样本计算（含合法 `0` 值，无有效回答时返回 `null`）。
 
-### 4.3 CSV 导出与电子表格公式注入防护
+### 4.3 双题交叉列联分析与 Pearson 卡方独立性检验（`backend/src/stats_math.rs`）
 
-- 文件以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`channel`、`version_id`、`version_number`、`submitted_at (Asia/Shanghai +08:00)`，其中 `outcome` 是流程终点（`complete` / `screen_out`）、`channel` 为分发渠道标签（直达留空），随后为每道题的 `标题 [题目 UUID]`（有规则版本在每题后紧跟 `状态 [题目 UUID]` 列，取值为 `已答` / `适用未答` / `规则跳过`）。
-- 多选题答案在单个单元格内编码为 JSON 字符串数组（如 `["uuid1","uuid2"]`）。
-- **公式防护（`formula_safe`）**：任何单元格（含表头与 `channel` 列）若以 `=`、`+`、`-`、`@` 开头，或在前导空白/控制字符后出现上述字符，导出时自动在字段最前方前置单引号 `'`，防止 Excel / WPS 将用户文本作为公式执行。
+`GET /api/surveys/{id}/cross-tab` 与 `GET /api/surveys/{id}/cross-tab.csv` 复用 `ReportFilter` 并新增必填 `row_question_id` 与 `col_question_id`，在无锁只读查询后通过 `tokio::task::spawn_blocking` 执行纯 Rust 零外部依赖统计计算：
+
+- **题型边界**：两题须属于同一发布版本且互不相同；行题支持 `single_choice`、`multiple_choice` 与跨度 `max - min <= 20` 的 `rating`；列题额外支持 `number`（仅输出分组数值统计，不生成列联分类桶）；文本题或同题自身交叉返回 `422`。
+- **三态剔除恒等式**：仅纳入过滤后的 `outcome = complete` 样本；任一题 `question_states == skipped` 一律计入 `excluded_skipped_count` 并彻底排除，严格满足 `complete_count == excluded_skipped_count + both_applicable_count` 与 `both_applicable_count == unanswered_either_count + joint_answered_count`。
+- **列联与分组数值统计**：输出单元格 `count`、`row_proportion`、`col_proportion`、`total_proportion` 及互斥场景下的 `expected_count`；当列题为 `number` 或 `rating` 时，按行组通过 Welford 在线算法输出 `count`、`mean`、样本标准差 `std_dev`（分母 `n - 1`）、`median`、`min`、`max`。
+- **Pearson χ²、精确 p 值与 Cochran 提醒**：仅当两题均为互斥分类（非 `multiple_choice`、非 `number`）且剔除零边缘行列后有效规模 $\ge 2 \times 2$ 时计算卡方；通过 Lanczos `ln_gamma`（$g=7, n=9$）配合分段正则化上不完全伽马函数 $Q(df/2, \chi^2/2)$（$x < a + 1$ 走幂级数 $1 - P$，$x \ge a + 1$ 走改进 Lentz 连分式）计算精确上尾 $p$ 值及 Cramér's $V$；当最小期望频数 $< 1$ 或超过 $20\%$ 单元格期望频数 $< 5$ 时输出 Cochran 中文警告；含多选题、数字列题或有效行列不足时返回 `chi_square = null` 并附中文 `chi_square_note`。
+
+### 4.4 CSV 导出与电子表格公式注入防护
+
+- **答卷导出（`export.csv`）**：以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`channel`、`duration_ms`、`version_id`、`version_number`、`submitted_at (Asia/Shanghai +08:00)`，随后为每道题的 `标题 [题目 UUID]`（有规则版本紧跟 `状态 [题目 UUID]` 列）。多选题答案编码为单个单元格内的 JSON 字符串数组。
+- **交叉表导出（`cross-tab.csv`）**：同样以 UTF-8 BOM 开头，依次输出「样本三态与过滤说明」「列联频次与行/列/总占比与期望频数」「分组数值统计（若适用）」「Pearson 卡方检验摘要」四段。
+- **公式防护（`formula_safe`）**：答卷与交叉表 CSV 的所有单元格（含表头、选项与 `channel`）若在去除前导空白、控制字符或不可见格式符后以 `=`、`+`、`-`、`@` 开头，自动前置单引号 `'` 防护电子表格公式注入。
 
 ---
 
@@ -206,8 +215,9 @@ $Stats | Select-Object version_number, total_count, timezone
 | 问卷 | `POST` | `/api/surveys/{id}/copy`、`/api/surveys/{id}/publish` | 复制为全新草稿 / 发布指定 `revision` 为不可变版本 |
 | 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 三态增量更新 `mode`、`open_at`、`deadline`、`max_responses` 与 `access_code`（仅存摘要） |
 | 问卷 | `POST` | `/api/surveys/{id}/close`、`.../resume`、`.../archive` | 关闭回收 / 显式恢复回收（校验未到期且未满额）/ 不可撤销归档 |
-| 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、支持 `channel`/`outcome` 筛选的答卷分页、含原版本题面与渠道的答卷详情 |
-| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/趋势/渠道/逐题统计、文本题分页回答、含 `channel` 列的 UTF-8 CSV 导出 |
+| 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、支持 `channel`/`min_duration_seconds`/`outcome` 筛选的答卷分页、含原版本题面/渠道/耗时的答卷详情 |
+| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/耗时摘要/趋势/渠道/逐题统计、支持废卷过滤的文本题分页回答、含 `channel` 与 `duration_ms` 列的 UTF-8 CSV 导出 |
+| 报表 | `GET` | `/api/surveys/{id}/cross-tab`、`.../cross-tab.csv` | 双题交叉列联表、分组数值统计、Pearson χ²/Cramér's V 独立性检验（JSON）及 UTF-8 BOM 防公式注入 CSV 导出 |
 | 公开 | `GET` / `POST` | `/api/public/surveys/{id}/meta`、`/api/public/surveys/{id}`、`.../responses` | 免口令元信息与 `server_now` / 校验开放时间与 `X-Survey-Access-Code` 后读取题面 / 防超发幂等提交 |
 | 治理 | `GET` / `PATCH` | `/api/admin/users`、`/api/admin/users/{id}` | 用户分页列表 / 禁用或启用账号（必填 `reason`） |
 | 治理 | `GET` / `PATCH` | `/api/admin/surveys`、`/api/admin/surveys/{id}` | 问卷治理列表、查看已发布题面 / 下架或恢复问卷（必填 `reason`） |
@@ -238,7 +248,7 @@ $Stats | Select-Object version_number, total_count, timezone
 
 | 目标 / 文件 | 覆盖内容 |
 | --- | --- |
-| `logic-core/src/tests/{identity,domain,logic,logic_document,flow,logic_text}.rs` | 模块内部不变量：身份严格解析、表达式类型检查与三值求值、变量拓扑排序、流程状态机、文本 DSL 词法与格式化 |
+| `logic-core/src/tests/{identity,domain,logic,logic_document,flow,piping,logic_text}.rs` | 模块内部不变量：身份严格解析、表达式类型检查与三值求值、变量拓扑排序、流程状态机、动态文本插值与支配校验、文本 DSL 词法与格式化 |
 | `logic-core/tests/domain.rs` | 文档与答案的草稿/发布校验、容量边界与题目级错误定位 |
 | `logic-core/tests/logic.rs` | 与 `fixtures/survey-logic/expressions.json` 共读的单表达式语义 |
 | `logic-core/tests/flow.rs` | 与 `fixtures/survey-logic/flows.json` 共读的前向流程、改答清理与路径重建 |
@@ -248,9 +258,10 @@ $Stats | Select-Object version_number, total_count, timezone
 | `backend/src/tests/error_and_http.rs` | `AppError` 信封、状态码映射、抽取器与分页参数 |
 | `backend/src/tests/security_and_router.rs` | CSRF/Origin 守卫、固定窗口限流、安全响应头与路由合并 |
 | `backend/src/tests/auth_and_admin.rs` | 纯策略与 DTO 边界：用户名/密码规则、Argon2id 哈希验证、Session Cookie 解析与生成、管理员角色与治理原因校验 |
-| `backend/src/tests/surveys_and_submissions.rs` | 纯策略与契约：有效状态计算、实体枚举与 `schema.sql` 对齐、回收资格优先级、定时开放/满额/口令校验、乐观锁与状态转移矩阵、模式冻结、UUIDv4/UUIDv7 幂等键、渠道校验与提交载荷哈希 |
-| `backend/src/tests/reports.rs` | 三态统计恒等式、完成/甄别率、双序列趋势、渠道聚合与 `__direct__` 筛选、时间区间筛选与 CSV（含 `channel` 列）公式注入防护 |
-| `backend/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 集成测试：自动迁移、字面标题筛选、`login_once` + `screen_out` 唯一约束及高并发抢名额零超发（`max_responses` 与满额自动关闭） |
+| `backend/src/tests/surveys_and_submissions.rs` | 纯策略与契约：有效状态计算、实体枚举与 `schema.sql` 对齐、回收资格优先级、定时开放/满额/口令校验、乐观锁与状态转移矩阵、模式冻结、UUIDv4/UUIDv7 幂等键、渠道与耗时（`duration_ms`）校验及提交载荷哈希 |
+| `backend/src/tests/stats_math.rs` | 纯数学交叉分析单元测试：教材卡方真值表（误差 `< 1e-9`）、Cochran 低期望预警边界、三态跳过剔除恒等式、零边缘行列剔除、Welford 分组数值统计与多选/数字题禁卡方说明 |
+| `backend/src/tests/reports.rs` | 三态统计恒等式、完成/甄别率、`min_duration_seconds` 废卷过滤与耗时摘要、双序列趋势、渠道聚合与 `__direct__` 筛选、交叉表 JSON/CSV/OpenAPI 边界及防公式注入 CSV（含 `channel` 与 `duration_ms` 列） |
+| `backend/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 集成测试：自动迁移、字面标题筛选、`duration_ms` 约束与持久化、`login_once` + `screen_out` 唯一约束及高并发抢名额零超发（`max_responses` 与满额自动关闭） |
 
 编写约定：单元测试只验证本模块不变量，跨模块语义放进 `logic-core/tests/` 的契约集成测试，服务端真实 HTTP 路由与中间件行为在 `backend/src/tests/` 断言，避免同一路径被多层重复覆盖。
 

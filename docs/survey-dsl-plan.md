@@ -15,11 +15,12 @@ logic-core/src/
 ├── logic.rs            表达式 AST、静态类型推导、三值逻辑求值与单表达式预算
 ├── logic_document.rs   CompilationContext、计算变量拓扑排序、题目规则与 ID 重写
 ├── flow.rs             前向页面流程编译、支配节点合流分析、FlowSession 与 FlowEvaluator
+├── piping.rs           动态文本插值（Piping）模板解析、别名绑定、合流支配校验与纯文本求值
 └── logic_text.rs/.pest 词法预检、pest Pratt 优先级解析、别名绑定与确定性格式化
 ```
 
 - **后端接入**：`backend/src/lib.rs` 通过 `pub use questionnaire_logic::domain;` 直接调用原生 Rust 函数。
-- **前端接入**：`logic-wasm/` 使用泛型 `Envelope<T>` 将结果单遍序列化为 JSON 字符串信封 `{"ok": …}` 或 `{"error": …}`，编译为 `frontend/src/wasm/pkg/` 入库产物，由 `frontend/src/wasm/index.ts` 封装为 `parseLogicText`、`inspectLogicText`、`formatLogicText`、`compileDocumentLogic` 与 `FlowSession`。
+- **前端接入**：`logic-wasm/` 使用泛型 `Envelope<T>` 将结果单遍序列化为 JSON 字符串信封 `{"ok": …}` 或 `{"error": …}`，编译为 `frontend/src/wasm/pkg/` 入库产物，由 `frontend/src/wasm/index.ts` 封装为 `parseLogicText`、`inspectLogicText`、`formatLogicText`、`compileDocumentLogic`、`compileDocument` 与 `FlowSession`。
 - **双端契约回归**：`fixtures/survey-logic/` 下的 6 份 JSON 样例（`expressions.json`、`documents.json`、`flows.json`、`submissions.json`、`texts.json`、`input-contracts.json`）由 `cargo test --locked --workspace` 全部读取核对；前端 `pnpm run test:regression` 的契约层读取其中 `flows.json`、`input-contracts.json` 与 `texts.json` 三份。
 
 ---
@@ -118,12 +119,12 @@ logic-core/src/
 ### 4.2 会话事件与服务端路径重建
 
 - **交互式会话（`FlowSession`）**：
-  - `change(question_id, value)`：仅允许修改当前页可见题；就地更新输入后从入口重算有效路径，自动清理不再适用分支上的输入并记录在快照 `cleared` 中。
-  - `next`：校验当前页可见题的必填与 `validate` 约束，通过后沿有效边推进至下一非空可见页或 `end` 节点，并记录访问历史 `history`；抵达 `end` 节点时，快照 `FlowSnapshot.end_message` 透传该节点的自定义结束语（未配置时为 `null`）。
+  - `change(question_id, value)`：仅允许修改当前页可见题；就地更新输入后从入口重算有效路径，自动清理不再适用分支上的输入并记录在快照 `cleared` 中，并即时刷新含动态插值模板的稀疏映射 `rendered_titles` 与 `rendered_descriptions`。
+  - `next`：校验当前页可见题的必填与 `validate` 约束，通过后沿有效边推进至下一非空可见页或 `end` 节点，并记录访问历史 `history`；抵达 `end` 节点时，快照 `FlowSnapshot.end_message` 透传节点原始自定义结束语，同时 `rendered_end_message` 输出经动态插值求值后的最终结束语（含回退到 `Document.thank_you` 的结果）。
   - `previous`：沿 `history` 回退至上一实际访问页面。
 - **服务端提交重建（`FlowEvaluator`）**：
-  - 服务端不信任客户端上传的路径或历史，仅接收 `{ version_id, idempotency_key, answers, channel? }`。
-  - 从入口按历史版本规则逐步推进：拒绝任何隐藏题或未途经分支题目的答案（即使为 `null`），仅将已校验通过的路径内答案纳入上下文，最终生成规范化 `answers`、覆盖全卷题目的三态表 `question_states`（`answered` / `unanswered` / `skipped`）、流程终点 `outcome` 以及命中终点的自定义文案 `EvaluatedResponse.end_message`（供 `SubmissionReceipt.message` 按「节点结束语 > 问卷 `thank_you` > 默认文案」解析）。
+  - 服务端不信任客户端上传的路径或历史，仅接收 `{ version_id, idempotency_key, answers, channel?, duration_ms? }`。
+  - 从入口按历史版本规则逐步推进：拒绝任何隐藏题或未途经分支题目的答案（即使为 `null`），仅将已校验通过的路径内答案纳入上下文，最终生成规范化 `answers`、覆盖全卷题目的三态表 `question_states`（`answered` / `unanswered` / `skipped`）、流程终点 `outcome` 以及经 Piping 插值求值后的终点文案 `EvaluatedResponse.end_message`（供 `SubmissionReceipt.message` 按「节点结束语 > 问卷 `thank_you` > 默认文案」解析）。
 
 ---
 
@@ -164,3 +165,51 @@ end finish = complete "感谢完成本次调研！";
 - **条件选择**：三元条件必须显式闭合：`if 条件 then 真值 else 假值 end`，缺少 `end` 报语法错误。
 - **内置函数**：`call` 只接受内置函数名。`matches(文本, "正则")` 的第二个参数必须是字符串字面量；`round(x)` / `round(x, 2)`、`floor(...)`、`ceil(...)` 的 `digits` 必须是非负整数字面量（省略即 0），JSON 始终写出 `digits`。变量与选项在表达式位置直接裸写别名。
 - **确定性格式化（`format_logic_text`）**：唯一实现在 `logic-core/src/logic_text.rs`。别名优先取 `logic.aliases` 中该 ID 的值，否则按位置生成默认名 `q{n}`、`q{n}_o{m}`、`v{n}`、`n{n}`；默认名与已占用别名冲突时追加 `_2`、`_3`… 直到不冲突（已删除实体的别名忽略）。`variable` / `option` 写裸别名；`if` 写 `if c then a else b end`；`all` / `any` 仍写函数形式；`matches` / `round` / `floor` / `ceil` 写回对应函数，`digits` 为 0 时省略第二参数；`end` 节点在 `message` 为 `None` 时输出 `end n = outcome;`，为 `Some(msg)` 时以标准 JSON 转义双引号字面量输出 `end n = outcome "...";`。保留数字常量原文，严格满足往返等价 `parse(format(parse(t))) == parse(t)`。
+
+---
+
+## 6. 题目补充说明与动态文本插值（Piping）
+
+### 6.1 题目补充说明（`Question.description`）
+
+`Question` 支持可选的补充说明字段 `description: String`：
+
+- 草稿与发布均按 Unicode 标量值校验上限（最多 `1000` 字符，禁止 `\0`）。
+- 序列化采用 `#[serde(default, skip_serializing_if = "String::is_empty")]`，空说明不输出到 JSON，保持无说明文档的紧凑表达。
+
+### 6.2 模板语法与别名解析（`logic-core/src/piping.rs`）
+
+支持在四类文案中嵌入动态文本插值：题目标题（`$.questions[i].title`）、题目补充说明（`$.questions[i].description`）、流程结束节点自定义文案（`$.logic.flow.nodes[i].message`）与问卷级结束语（`$.thank_you`）：
+
+- **字面量与转义**：普通文本原样保留；`\{{` 转义为字面量 `{{`，不触发插值解析。
+- **占位符语法**：
+  - `{{ alias }}`：引用前置题目答案或计算变量，缺失时输出空串 `""`。
+  - `{{ alias | "默认文案" }}`：缺失值时回退到双引号 JSON 字符串字面量（禁止 `\0`），并在跨分支合流处视为显式兜底而放行。
+  - 未闭合 `{{`、空占位符 `{{ }}`、非法标识符或非法兜底字符串字面量在编译期报 `InvalidSyntax`（附上述精确字段路径）。
+- **别名解析复用**：通过 `logic_text::resolve_document_aliases(logic, questions)` 统一解析别名表（同时兼容 `logic.aliases` 自定义别名与默认位置名 `q1..qN`、`v1..vN`；未配置 `logic` 的普通问卷同样支持 `q1..qN`）。占位符仅允许引用**题目**或**计算变量**；引用选项、流程节点或未知名称一律报 `InvalidReference`。
+- **复制问卷稳定性**：`Document::renew_ids` 重写全部配置 UUID 并同步更新 `logic.aliases` 的键；默认位置名与自定义别名文本本身不变，因此插值模板无需任何正则改写即可在复制后精确指向新实体。
+
+### 6.3 静态前向引用与合流支配安全校验
+
+1. **严格前向引用（`ForwardReference`）**：
+   - 位于第 $k$ 道题 `title` 或 `description` 中的占位符，若直接引用下标 $\ge k$ 的题目，或引用了依赖下标 $\ge k$ 题目的计算变量（展开传递 `question_dependencies`），编译期立即报 `ForwardReference`（携带 `question_id = Some(question.id)`）。
+2. **合流支配集检查（`UnavailableDependency`）**：
+   - 当文档配置了 `flow` 且占位符**未提供** `| "默认文案"` 兜底时：
+     - 引用题目 `q_dep` 要求其所在页面属于当前插值位置的必经支配集 `dominators[node_idx]`；
+     - 引用计算变量 `v` 要求其经 `required_reads` 展开后的全部必读依赖题所在页面均属于 `dominators[node_idx]`（已在变量内经 `coalesce(...)` 兜底的依赖不在 `required_reads` 中，自动放行）；
+     - 问卷级 `Document.thank_you` 对所有未配置专属非空文案的 `Complete` 终点生效，其有效支配集取这些 `Complete` 终点的支配集交集。
+   - 违例在编译期拒绝并报 `UnavailableDependency`，避免跨分支合流读取未途经分支数据。显式提供 `| "默认文案"` 时等同于空值兜底，安全放行。
+
+### 6.4 运行时纯文本格式化与稀疏快照契约
+
+- **纯文本格式化语义**（仅输出普通文本，前端一律经 Vue `{{ }}` 转义渲染，**严禁 `v-html`**）：
+  - `SingleChoice` / `LogicValue::Choice(opt_id)`：输出对应选项的显示文字 `Choice.label`（绝不输出原始 UUID）。
+  - `MultipleChoice` / `LogicValue::Choices(opt_ids)`：按问卷选项显示顺序以中文顿号 `"、"` 拼接各选中项 `label`。
+  - `Number` / `Rating` / `LogicValue::Number(n)`：先执行 `canonical_zero(n)`，整数不带 `.0`，小数保持标准十进制表示。
+  - `Text` / `Textarea` / `LogicValue::Text(s)`：原样输出纯文本 `s`。
+  - `LogicValue::Boolean(b)`：`true` 输出 `"是"`，`false` 输出 `"否"`。
+  - `LogicValue::Missing`：有兜底时输出 `fallback`，否则输出空串 `""`。
+- **稀疏快照与零开销**：
+  - 无任何 `{{` 的文档编译为 `CompiledPiping::default()`，运行期零分配。
+  - `FlowSnapshot` 仅对当前可见且含模板的题目写入 `rendered_titles` 与 `rendered_descriptions`（稀疏 `BTreeMap<Uuid, String>`，无模板文档恒为空对象 `{}`）；抵达终点时产出 `rendered_end_message: Option<String>`（优先渲染节点自定义文案，其次渲染 `Document.thank_you`）。
+  - 服务端 `FlowEvaluator` 产出的 `EvaluatedResponse.end_message` 直接返回插值求值后的最终结束语，供 `SubmissionReceipt.message` 透传给受访端回执页。
