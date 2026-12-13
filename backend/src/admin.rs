@@ -154,6 +154,8 @@ pub(crate) struct SurveyRow {
     pub(crate) status: SurveyStatus,
     pub(crate) taken_down: bool,
     pub(crate) deadline: Option<DateTime<Utc>>,
+    pub(crate) max_responses: Option<i32>,
+    pub(crate) complete_count: i32,
     pub(crate) current_version_id: Option<Uuid>,
 }
 
@@ -170,7 +172,9 @@ pub(crate) struct SurveyItem {
 impl SurveyItem {
     pub(crate) fn from_row(row: SurveyRow, now: DateTime<Utc>) -> Self {
         Self {
-            status: row.status.effective(row.deadline, now),
+            status: row
+                .status
+                .effective(row.deadline, row.max_responses, row.complete_count, now),
             id: row.id,
             owner_id: row.owner_id,
             title: row.title,
@@ -191,6 +195,8 @@ fn governance_query() -> Select<survey::Entity> {
             survey::Column::Status,
             survey::Column::TakenDown,
             survey::Column::Deadline,
+            survey::Column::MaxResponses,
+            survey::Column::CompleteCount,
             survey::Column::CurrentVersionId,
         ])
         .column_as(repository::title_column(), "title")

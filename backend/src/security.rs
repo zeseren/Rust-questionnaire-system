@@ -8,8 +8,8 @@ use crate::{
     error::{AppError, AppResult},
 };
 use axum::{
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -28,12 +28,16 @@ use uuid::Uuid;
 const WINDOW: Duration = Duration::from_secs(60);
 /// 单桶映射的条目上限；超过后先淘汰过期窗口，仍超出时淘汰最早开始的那个窗口，避免内存无界增长。
 const MAX_TRACKED_BUCKETS: usize = 10_000;
+/// 访问口令核验按（客户端 IP 摘要，问卷 ID）分桶的每分钟上限。
+pub(crate) const ACCESS_CODE_ATTEMPTS_PER_MINUTE: u32 = 20;
 
 pub(crate) struct Limits {
     /// 认证入口按客户端 IP 分桶。
     pub(crate) auth: Mutex<HashMap<[u8; 32], Window>>,
     /// 公开提交按（客户端 IP 摘要，问卷 ID）分桶，避免一个热门问卷挤占其它问卷配额。
     pub(crate) submissions: Mutex<HashMap<([u8; 32], Uuid), Window>>,
+    /// 访问口令核验按（客户端 IP 摘要，问卷 ID）分桶，限制对单份问卷口令的暴力尝试。
+    pub(crate) access_codes: Mutex<HashMap<([u8; 32], Uuid), Window>>,
     salt: Mutex<Salt>,
 }
 
@@ -53,6 +57,7 @@ impl Limits {
         Self {
             auth: Mutex::new(HashMap::new()),
             submissions: Mutex::new(HashMap::new()),
+            access_codes: Mutex::new(HashMap::new()),
             salt: Mutex::new(Salt {
                 // 首次使用时才取随机源；`Limits::new` 因此保持不可失败。
                 bytes: [0; 32],
@@ -75,6 +80,10 @@ impl Limits {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
             self.submissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.access_codes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
@@ -103,13 +112,39 @@ fn bucket_key(salt: &[u8; 32], client: Option<IpAddr>) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// 供业务 handler 获取已按 `TRUST_PROXY` 归一化的客户端地址（仅用于内存盲化限流）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientIp(pub(crate) Option<IpAddr>);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+        Ok(Self(client_ip_from_headers(
+            &parts.headers,
+            peer,
+            state.config.trust_proxy,
+        )))
+    }
+}
+
 /// 只在本实例确实位于可信反向代理之后时读取转发头，否则客户端可伪造 IP 绕过限流。
 /// `X-Forwarded-For` 只看最后一条头的最后一项：追加式代理把自己的地址写在那里，
 /// 其余位置（含客户端自带的同名头）都可能是可伪造内容。
-fn client_ip(request: &Request, trust_proxy: bool) -> Option<IpAddr> {
+fn client_ip_from_headers(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    trust_proxy: bool,
+) -> Option<IpAddr> {
     if trust_proxy {
-        let forwarded = request
-            .headers()
+        let forwarded = headers
             .get_all("x-forwarded-for")
             .iter()
             .next_back()
@@ -125,8 +160,7 @@ fn client_ip(request: &Request, trust_proxy: bool) -> Option<IpAddr> {
             return forwarded;
         }
         // 最右项无法解析时不再向左回退，否则等于信任客户端可写的部分；改走 X-Real-IP 或对端地址。
-        let real = request
-            .headers()
+        let real = headers
             .get("x-real-ip")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<IpAddr>().ok());
@@ -134,10 +168,67 @@ fn client_ip(request: &Request, trust_proxy: bool) -> Option<IpAddr> {
             return real;
         }
     }
-    request
+    peer
+}
+
+fn client_ip(request: &Request, trust_proxy: bool) -> Option<IpAddr> {
+    let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0.ip())
+        .map(|info| info.0.ip());
+    client_ip_from_headers(request.headers(), peer, trust_proxy)
+}
+
+/// 按（盲化客户端 IP，问卷 ID）对访问口令核验执行 20 次/分钟固定窗口限流。
+pub(crate) fn admit_access_code(
+    limits: &Limits,
+    client: Option<IpAddr>,
+    survey_id: Uuid,
+) -> AppResult<()> {
+    admit_access_code_at(limits, client, survey_id, Instant::now())
+}
+
+pub(crate) fn admit_access_code_at(
+    limits: &Limits,
+    client: Option<IpAddr>,
+    survey_id: Uuid,
+    now: Instant,
+) -> AppResult<()> {
+    let salt = limits.daily_salt()?;
+    admit_bucket(
+        &limits.access_codes,
+        MAX_TRACKED_BUCKETS,
+        (bucket_key(&salt, client), survey_id),
+        ACCESS_CODE_ATTEMPTS_PER_MINUTE,
+        now,
+    )
+}
+
+/// 访问口令按问卷 ID 加域计算 SHA-256 十六进制摘要；不同问卷即使口令相同也无相同摘要。
+pub(crate) fn hash_access_code(survey_id: Uuid, code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(survey_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(code.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// 常量时间核对明文访问口令与库内 SHA-256 十六进制摘要。
+pub(crate) fn verify_access_code(survey_id: Uuid, provided: &str, expected_hash: &str) -> bool {
+    let computed = hash_access_code(survey_id, provided);
+    constant_time_eq(computed.as_bytes(), expected_hash.as_bytes())
+}
+
+/// 常量时间字节切片比较，避免门禁口令核验暴露时序差异。
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn admit(window: &mut Window, maximum: u32, now: Instant) -> AppResult<()> {

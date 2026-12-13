@@ -13,15 +13,18 @@ use crate::{
     domain::Document,
     entities::{AuditAction, FillingMode, Outcome, SurveyStatus, UserRole},
     error::AppError,
-    repository::{SurveyMetaRow, ensure_collecting},
+    repository::{SurveyMetaRow, ensure_collecting, remaining_responses},
+    security,
     submissions::{
-        PublicSurveyMeta, account_changed, ensure_expected_account, idempotency_conflict,
-        privacy_notice, replay_receipt, submission_payload_hash, submission_scope,
-        validate_idempotency_key,
+        PublicSurveyMeta, account_changed, ensure_expected_account, ensure_open,
+        idempotency_conflict, next_quota_state, privacy_notice, replay_receipt,
+        resolve_end_message, submission_payload_hash, submission_scope, validate_channel,
+        validate_idempotency_key, verify_access_code_header,
     },
     surveys::{
         CollectionAction, CollectionSettings, SurveyFilters, ensure_editable,
-        ensure_future_deadline, ensure_revision, next_collection_status, survey_detail,
+        ensure_future_deadline, ensure_quota_remaining, ensure_revision, next_collection_status,
+        survey_detail, validate_access_code, validate_collection_window, validate_max_responses,
         validate_mode_change,
     },
     tests::support::{error_json, survey_model},
@@ -50,34 +53,82 @@ async fn 断言冲突(error: AppError, 期望码: &str, 期望消息: &str) {
     assert_eq!(消息, 期望消息);
 }
 
-/// 问卷状态在截止时间边界上物化
+/// 问卷状态在截止时间与满额上限边界上物化
 #[test]
 fn survey_status_materializes_at_deadline_boundary() {
     let now = Utc::now();
     let 未来 = now + Duration::seconds(1);
     let 过去 = now - Duration::seconds(1);
-    for (status, deadline, 期望) in [
-        (SurveyStatus::Collecting, None, SurveyStatus::Collecting),
+    for (status, deadline, max_responses, complete_count, 期望) in [
+        (
+            SurveyStatus::Collecting,
+            None,
+            None,
+            0,
+            SurveyStatus::Collecting,
+        ),
         (
             SurveyStatus::Collecting,
             Some(未来),
+            Some(10),
+            9,
             SurveyStatus::Collecting,
         ),
-        (SurveyStatus::Collecting, Some(now), SurveyStatus::Closed),
-        (SurveyStatus::Collecting, Some(过去), SurveyStatus::Closed),
-        (SurveyStatus::Closed, None, SurveyStatus::Closed),
-        (SurveyStatus::Closed, Some(未来), SurveyStatus::Closed),
+        (
+            SurveyStatus::Collecting,
+            Some(未来),
+            Some(10),
+            10,
+            SurveyStatus::Closed,
+        ),
+        (
+            SurveyStatus::Collecting,
+            None,
+            Some(5),
+            6,
+            SurveyStatus::Closed,
+        ),
+        (
+            SurveyStatus::Collecting,
+            Some(now),
+            None,
+            0,
+            SurveyStatus::Closed,
+        ),
+        (
+            SurveyStatus::Collecting,
+            Some(过去),
+            None,
+            0,
+            SurveyStatus::Closed,
+        ),
+        (SurveyStatus::Closed, None, None, 0, SurveyStatus::Closed),
+        (
+            SurveyStatus::Closed,
+            Some(未来),
+            Some(10),
+            0,
+            SurveyStatus::Closed,
+        ),
         (
             SurveyStatus::Unpublished,
             Some(过去),
+            Some(1),
+            1,
             SurveyStatus::Unpublished,
         ),
-        (SurveyStatus::Archived, Some(过去), SurveyStatus::Archived),
+        (
+            SurveyStatus::Archived,
+            Some(过去),
+            Some(1),
+            1,
+            SurveyStatus::Archived,
+        ),
     ] {
         assert_eq!(
-            status.effective(deadline, now),
+            status.effective(deadline, max_responses, complete_count, now),
             期望,
-            "{status:?} 在 {deadline:?} 到期时必须映射为 {期望:?}"
+            "{status:?} 在 deadline={deadline:?}, max={max_responses:?}, count={complete_count} 时必须映射为 {期望:?}"
         );
     }
 }
@@ -158,19 +209,23 @@ fn entity_enums_align_with_database_checks_and_serialized_values() {
     );
 }
 
-/// 新提交资格按问卷状态给出具体错误
+/// 新提交资格按问卷状态与满额上限给出具体错误
 #[tokio::test]
 async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
     let now = Utc::now();
     let 未来 = now + Duration::seconds(60);
     let 过去 = now - Duration::seconds(60);
-    ensure_collecting(SurveyStatus::Collecting, None, false, now).expect("无限期回收可提交");
-    ensure_collecting(SurveyStatus::Collecting, Some(未来), false, now).expect("未到期可提交");
+    ensure_collecting(SurveyStatus::Collecting, None, None, 0, false, now)
+        .expect("无限期回收可提交");
+    ensure_collecting(SurveyStatus::Collecting, Some(未来), Some(5), 4, false, now)
+        .expect("未到期且未满额可提交");
 
-    for (status, deadline, taken_down, 期望状态, 期望码, 期望消息) in [
+    for (status, deadline, max_responses, complete_count, taken_down, 期望状态, 期望码, 期望消息) in [
         (
             SurveyStatus::Unpublished,
             None,
+            None,
+            0,
             true,
             StatusCode::CONFLICT,
             "taken_down",
@@ -179,6 +234,8 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
         (
             SurveyStatus::Archived,
             Some(过去),
+            Some(1),
+            1,
             true,
             StatusCode::CONFLICT,
             "taken_down",
@@ -187,6 +244,8 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
         (
             SurveyStatus::Unpublished,
             None,
+            None,
+            0,
             false,
             StatusCode::NOT_FOUND,
             "not_found",
@@ -195,6 +254,8 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
         (
             SurveyStatus::Collecting,
             Some(过去),
+            None,
+            0,
             false,
             StatusCode::CONFLICT,
             "deadline_passed",
@@ -203,14 +264,48 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
         (
             SurveyStatus::Collecting,
             Some(now),
+            None,
+            0,
             false,
             StatusCode::CONFLICT,
             "deadline_passed",
             "问卷已到截止时间",
         ),
         (
+            SurveyStatus::Collecting,
+            Some(未来),
+            Some(5),
+            5,
+            false,
+            StatusCode::CONFLICT,
+            "quota_reached",
+            "有效回收份数已达上限",
+        ),
+        (
+            SurveyStatus::Closed,
+            Some(未来),
+            Some(5),
+            5,
+            false,
+            StatusCode::CONFLICT,
+            "quota_reached",
+            "有效回收份数已达上限",
+        ),
+        (
             SurveyStatus::Closed,
             None,
+            Some(5),
+            3,
+            false,
+            StatusCode::CONFLICT,
+            "collection_closed",
+            "问卷已关闭回收",
+        ),
+        (
+            SurveyStatus::Closed,
+            None,
+            None,
+            0,
             false,
             StatusCode::CONFLICT,
             "collection_closed",
@@ -218,14 +313,24 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
         ),
         (
             SurveyStatus::Archived,
-            None,
+            Some(过去),
+            Some(1),
+            1,
             false,
             StatusCode::CONFLICT,
             "archived",
             "问卷已归档",
         ),
     ] {
-        let error = ensure_collecting(status, deadline, taken_down, now).expect_err("必须拒绝");
+        let error = ensure_collecting(
+            status,
+            deadline,
+            max_responses,
+            complete_count,
+            taken_down,
+            now,
+        )
+        .expect_err("必须拒绝");
         let (状态, 码, 消息) = 三元组(error).await;
         assert_eq!(状态, 期望状态, "{status:?}");
         assert_eq!(码, 期望码, "{status:?}");
@@ -233,28 +338,49 @@ async fn new_submission_eligibility_reports_specific_error_per_survey_status() {
     }
 }
 
-/// 回收设置的截止时间区分省略清空与设定
+/// 回收设置的可清空字段区分省略清空与设定
 #[test]
 fn collection_settings_deadline_distinguishes_omitted_cleared_and_set() {
     let 省略 = serde_json::from_str::<CollectionSettings>(r#"{"mode":"anonymous"}"#)
-        .expect("省略 deadline 合法");
+        .expect("省略可清空字段合法");
     assert_eq!(省略.mode, Some(FillingMode::Anonymous));
-    assert_eq!(省略.deadline, None, "省略字段保留原值");
+    assert_eq!(省略.open_at, None, "省略 open_at 保留原值");
+    assert_eq!(省略.deadline, None, "省略 deadline 保留原值");
+    assert_eq!(省略.max_responses, None, "省略 max_responses 保留原值");
+    assert_eq!(省略.access_code, None, "省略 access_code 保留原值");
 
-    let 清空 =
-        serde_json::from_str::<CollectionSettings>(r#"{"mode":"anonymous","deadline":null}"#)
-            .expect("显式 null 合法");
-    assert_eq!(清空.deadline, Some(None), "显式 null 表示清空");
+    let 清空 = serde_json::from_str::<CollectionSettings>(
+        r#"{"mode":"anonymous","open_at":null,"deadline":null,"max_responses":null,"access_code":null}"#,
+    )
+    .expect("显式 null 合法");
+    assert_eq!(清空.open_at, Some(None), "显式 null 表示清空 open_at");
+    assert_eq!(清空.deadline, Some(None), "显式 null 表示清空 deadline");
+    assert_eq!(
+        清空.max_responses,
+        Some(None),
+        "显式 null 表示清空 max_responses"
+    );
+    assert_eq!(
+        清空.access_code,
+        Some(None),
+        "显式 null 表示清空 access_code"
+    );
 
     let 设定 = serde_json::from_str::<CollectionSettings>(
-        r#"{"mode":"login_once","deadline":"2026-12-31T12:00:00Z"}"#,
+        r#"{"mode":"login_once","open_at":"2026-09-01T01:00:00Z","deadline":"2026-12-31T12:00:00Z","max_responses":120,"access_code":"CS2401"}"#,
     )
-    .expect("设定截止时间合法");
+    .expect("设定全部回收字段合法");
     assert_eq!(设定.mode, Some(FillingMode::LoginOnce));
-    match 设定.deadline {
-        Some(Some(截止)) => assert_eq!(截止.to_rfc3339(), "2026-12-31T12:00:00+00:00"),
-        其他 => panic!("设定截止时间必须为 Some(Some(..))：{其他:?}"),
-    }
+    assert_eq!(
+        设定.open_at.flatten().map(|t| t.to_rfc3339()),
+        Some("2026-09-01T01:00:00+00:00".to_owned())
+    );
+    assert_eq!(
+        设定.deadline.flatten().map(|t| t.to_rfc3339()),
+        Some("2026-12-31T12:00:00+00:00".to_owned())
+    );
+    assert_eq!(设定.max_responses, Some(Some(120)));
+    assert_eq!(设定.access_code, Some(Some("CS2401".to_owned())));
 
     let error = serde_json::from_str::<CollectionSettings>(r#"{"mode":"匿名"}"#)
         .expect_err("未知填写模式必须拒绝");
@@ -337,21 +463,39 @@ fn admin_detail_omits_share_url_and_materializes_status_at_read_time() {
     已发布.status = SurveyStatus::Collecting;
     已发布.current_version_id = Some(Uuid::new_v4());
     已发布.mode = Some(FillingMode::Anonymous);
+    已发布.max_responses = Some(50);
+    已发布.complete_count = 12;
+    已发布.access_code_hash = Some(security::hash_access_code(已发布.id, "CS2401"));
     let 详情 = survey_detail(SurveyMetaRow::from(&已发布), 文档.clone(), now);
     assert_eq!(详情.mode, Some(FillingMode::Anonymous));
+    assert_eq!(详情.max_responses, Some(50));
+    assert_eq!(详情.complete_count, 12);
+    assert!(详情.has_access_code, "设置口令后只返回布尔标志");
+    let 已发布序列化 = serde_json::to_value(&详情).expect("详情可序列化");
+    assert!(已发布序列化.get("share_url").is_none());
     assert!(
-        serde_json::to_value(&详情)
-            .expect("详情可序列化")
-            .get("share_url")
-            .is_none()
+        已发布序列化.get("access_code_hash").is_none(),
+        "详情绝不能泄露口令摘要"
+    );
+    assert!(
+        已发布序列化.get("access_code").is_none(),
+        "详情绝不能回显口令明文"
     );
 
-    let mut 已到期 = 已发布;
+    let mut 已到期 = 已发布.clone();
     已到期.deadline = Some(now - Duration::seconds(1));
     assert_eq!(
-        survey_detail(SurveyMetaRow::from(&已到期), 文档, now).status,
+        survey_detail(SurveyMetaRow::from(&已到期), 文档.clone(), now).status,
         SurveyStatus::Closed,
         "详情必须按读取时刻物化状态"
+    );
+
+    let mut 已满额 = 已发布;
+    已满额.complete_count = 50;
+    assert_eq!(
+        survey_detail(SurveyMetaRow::from(&已满额), 文档, now).status,
+        SurveyStatus::Closed,
+        "满额时详情必须按读取时刻物化为已关闭"
     );
 }
 
@@ -399,7 +543,8 @@ async fn status_transition_matrix_covers_three_actions_and_four_states() {
         ),
     ] {
         assert_eq!(
-            next_collection_status(action, current, Some(未来), now).expect("合法转移"),
+            next_collection_status(action, current, Some(未来), Some(10), 2, now)
+                .expect("合法转移"),
             期望,
             "{动作}"
         );
@@ -425,18 +570,41 @@ async fn status_transition_matrix_covers_three_actions_and_four_states() {
             "survey_not_closed",
         ),
     ] {
-        let error =
-            next_collection_status(action, current, Some(未来), now).expect_err("非法转移必须拒绝");
+        let error = next_collection_status(action, current, Some(未来), Some(10), 2, now)
+            .expect_err("非法转移必须拒绝");
         let (状态, 码, _) = 三元组(error).await;
         assert_eq!(状态, StatusCode::CONFLICT, "{动作}");
         assert_eq!(码, 期望码, "{动作}");
     }
 
     assert_eq!(
-        next_collection_status(CollectionAction::Resume, SurveyStatus::Closed, None, now)
-            .expect("没有截止时间可以恢复"),
+        next_collection_status(
+            CollectionAction::Resume,
+            SurveyStatus::Closed,
+            None,
+            None,
+            0,
+            now
+        )
+        .expect("没有截止时间与上限可以恢复"),
         SurveyStatus::Collecting
     );
+
+    let 满额恢复 = next_collection_status(
+        CollectionAction::Resume,
+        SurveyStatus::Closed,
+        Some(未来),
+        Some(10),
+        10,
+        now,
+    )
+    .expect_err("满额问卷恢复前必须先扩容或清空上限");
+    断言冲突(
+        满额恢复,
+        "quota_reached",
+        "有效回收份数已达上限，请先调高或清空回收上限",
+    )
+    .await;
 }
 
 /// 填写模式在首次发布后冻结
@@ -520,35 +688,40 @@ async fn idempotency_key_accepts_uuidv4_and_uuidv7() {
     }
 }
 
-/// 载荷摘要只取决于版本与规范化答案
+/// 载荷摘要只取决于版本渠道与规范化答案
 #[test]
 fn payload_digest_depends_only_on_version_and_normalized_answers() {
     let 版本 = Uuid::new_v4();
     let 题目 = Uuid::new_v4();
     let mut 答案 = BTreeMap::new();
     答案.insert(题目, json!("选项甲"));
-    let 摘要 = submission_payload_hash(版本, &答案).expect("摘要成功");
+    let 摘要 = submission_payload_hash(版本, &答案, None).expect("摘要成功");
     assert_eq!(摘要.len(), 64, "SHA-256 十六进制");
     assert_eq!(
-        submission_payload_hash(版本, &答案).expect("摘要可重算"),
+        submission_payload_hash(版本, &答案, None).expect("摘要可重算"),
         摘要,
         "相同输入必须得到同一摘要"
     );
     assert_ne!(
-        submission_payload_hash(Uuid::new_v4(), &答案).expect("摘要成功"),
+        submission_payload_hash(Uuid::new_v4(), &答案, None).expect("摘要成功"),
         摘要,
         "版本是载荷的一部分"
+    );
+    assert_ne!(
+        submission_payload_hash(版本, &答案, Some("wechat")).expect("摘要成功"),
+        摘要,
+        "渠道是载荷的一部分"
     );
 
     let mut 其他答案 = 答案.clone();
     其他答案.insert(题目, json!("选项乙"));
     assert_ne!(
-        submission_payload_hash(版本, &其他答案).expect("摘要成功"),
+        submission_payload_hash(版本, &其他答案, None).expect("摘要成功"),
         摘要,
         "答案变化必须改变摘要"
     );
     assert_ne!(
-        submission_payload_hash(版本, &BTreeMap::new()).expect("摘要成功"),
+        submission_payload_hash(版本, &BTreeMap::new(), None).expect("摘要成功"),
         摘要,
         "空答案与有答案是不同载荷"
     );
@@ -573,13 +746,19 @@ fn privacy_notice_varies_by_filling_mode_and_does_not_claim_full_anonymity() {
 /// 公开元信息只暴露声明的字段
 #[test]
 fn public_meta_exposes_only_declared_fields() {
+    let now = Utc::now();
     let meta = PublicSurveyMeta {
         survey_id: Uuid::now_v7(),
         title: "标题".to_owned(),
         description: "说明".to_owned(),
         purpose: "目的".to_owned(),
         mode: FillingMode::LoginOnce,
+        open_at: Some(now + Duration::minutes(5)),
+        server_now: now,
         deadline: None,
+        max_responses: Some(100),
+        remaining_responses: Some(80),
+        requires_access_code: true,
         privacy: privacy_notice(FillingMode::LoginOnce),
     };
     let serialized = serde_json::to_value(&meta).expect("元信息可序列化");
@@ -595,14 +774,20 @@ fn public_meta_exposes_only_declared_fields() {
         "description",
         "purpose",
         "mode",
+        "open_at",
+        "server_now",
         "deadline",
+        "max_responses",
+        "remaining_responses",
+        "requires_access_code",
         "privacy",
     ]
     .into_iter()
     .collect();
-    assert_eq!(keys, expected, "公开元信息不能返回题面或答卷字段");
+    assert_eq!(keys, expected, "公开元信息不能返回题面、口令摘要或答卷字段");
     assert!(serialized.get("document").is_none());
     assert!(serialized.get("version_id").is_none());
+    assert!(serialized.get("access_code_hash").is_none());
 }
 
 /// 幂等冲突使用独立错误码
@@ -685,14 +870,187 @@ async fn same_account_same_payload_retry_reuses_receipt_but_payload_change_confl
     let 版本 = Uuid::new_v4();
     let 历史 = (回执, 版本, "载荷摘要".to_owned(), Outcome::ScreenOut);
 
-    let 重放 = replay_receipt(历史.clone(), "载荷摘要").expect("同载荷必须重放");
+    let 重放 = replay_receipt(历史.clone(), "载荷摘要", "仅面向本科生开放".to_owned())
+        .expect("同载荷必须重放");
     assert_eq!(重放.receipt_id, 回执);
     assert_eq!(重放.outcome, Outcome::ScreenOut);
+    assert_eq!(重放.message, "仅面向本科生开放");
 
-    let 错误 = replay_receipt(历史, "另一摘要")
+    let 错误 = replay_receipt(历史, "另一摘要", "任意结束语".to_owned())
         .err()
         .expect("不同载荷必须拒绝");
     let (状态, 码, _) = 三元组(错误).await;
     assert_eq!(状态, StatusCode::CONFLICT);
     assert_eq!(码, "idempotency_conflict");
+}
+
+/// 回收时间窗口有效上限与访问口令边界校验
+#[tokio::test]
+async fn collection_window_quota_and_access_code_validation_rejects_invalid_inputs() {
+    let now = Utc::now();
+    validate_collection_window(Some(now), Some(now + Duration::seconds(1)))
+        .expect("开放时间早于截止时间合法");
+    validate_collection_window(Some(now), None).expect("仅设开放时间合法");
+    validate_collection_window(None, Some(now)).expect("仅设截止时间合法");
+    for (open_at, deadline) in [(now, now), (now + Duration::seconds(1), now)] {
+        let error = validate_collection_window(Some(open_at), Some(deadline))
+            .expect_err("开放时间不早于截止时间必须拒绝");
+        let (状态, 码, 消息) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(码, "validation_failed");
+        assert_eq!(消息, "定时开放时间必须早于截止时间");
+    }
+
+    for 合法 in [None, Some(1), Some(1_000_000)] {
+        validate_max_responses(合法).expect("合法回收上限");
+    }
+    for 非法 in [Some(0), Some(-5), Some(1_000_001)] {
+        let error = validate_max_responses(非法).expect_err("越界回收上限必须拒绝");
+        let (状态, 码, _) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(码, "validation_failed");
+    }
+
+    for 合法 in ["abcd", "CS2401", "A1b2C3d4E5f6G7h8"] {
+        validate_access_code(合法).expect("合法口令");
+    }
+    for 非法 in ["", "abc", "12345678901234567", "CS-24", "CS 24", "中文口令"] {
+        let error = validate_access_code(非法).expect_err("非法口令必须拒绝");
+        let (状态, 码, _) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY, "{非法}");
+        assert_eq!(码, "validation_failed", "{非法}");
+    }
+
+    ensure_quota_remaining(None, 100).expect("无上限始终可恢复");
+    ensure_quota_remaining(Some(10), 9).expect("未满额可恢复");
+    断言冲突(
+        ensure_quota_remaining(Some(10), 10).expect_err("满额拒绝恢复"),
+        "quota_reached",
+        "有效回收份数已达上限，请先调高或清空回收上限",
+    )
+    .await;
+}
+
+/// 定时开放未到前拒绝访问题面与提交
+#[tokio::test]
+async fn ensure_open_rejects_before_open_at_with_not_yet_open() {
+    let now = Utc::now();
+    ensure_open(None, now).expect("未设定时开放直接放行");
+    ensure_open(Some(now), now).expect("恰好到达开放时间放行");
+    ensure_open(Some(now - Duration::seconds(1)), now).expect("已过开放时间放行");
+
+    let 未开放 = ensure_open(Some(now + Duration::seconds(1)), now)
+        .expect_err("未到达开放时间必须返回 409 not_yet_open");
+    断言冲突(未开放, "not_yet_open", "问卷尚未到达开放时间").await;
+}
+
+/// 访问口令请求头严格匹配并拒绝缺失重复或错误值
+#[tokio::test]
+async fn access_code_header_verification_enforces_exact_match() {
+    let 问卷 = Uuid::now_v7();
+    let 摘要 = security::hash_access_code(问卷, "CS2401");
+
+    let mut 正确头 = HeaderMap::new();
+    正确头.insert("x-survey-access-code", HeaderValue::from_static("CS2401"));
+    verify_access_code_header(&正确头, 问卷, &摘要).expect("口令匹配必须放行");
+
+    let mut 错误头 = HeaderMap::new();
+    错误头.insert("x-survey-access-code", HeaderValue::from_static("WRONG1"));
+    let mut 重复头 = HeaderMap::new();
+    重复头.append("x-survey-access-code", HeaderValue::from_static("CS2401"));
+    重复头.append("x-survey-access-code", HeaderValue::from_static("CS2401"));
+
+    for (说明, headers) in [
+        ("缺失口令头", HeaderMap::new()),
+        ("错误口令", 错误头),
+        ("重复口令头", 重复头),
+    ] {
+        let error = verify_access_code_header(&headers, 问卷, &摘要).expect_err("必须拒绝");
+        let (状态, 码, 消息) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::FORBIDDEN, "{说明}");
+        assert_eq!(码, "invalid_access_code", "{说明}");
+        assert_eq!(消息, "访问口令错误或未提供", "{说明}");
+    }
+}
+
+/// 渠道标签校验拒绝空串首尾空白控制字符与超长文本
+#[tokio::test]
+async fn channel_validation_rejects_empty_whitespace_control_and_overlong() {
+    for 合法 in [
+        None,
+        Some("wechat"),
+        Some("教室A-301"),
+        Some(&"渠".repeat(32)),
+    ] {
+        validate_channel(合法).expect("合法渠道必须通过");
+    }
+    let 超长 = "a".repeat(33);
+    for (说明, 非法) in [
+        ("空串", ""),
+        ("前导空格", " poster"),
+        ("尾随空格", "poster "),
+        ("换行控制字符", "a\nb"),
+        ("NUL 控制字符", "a\0b"),
+        ("超过 32 字符", 超长.as_str()),
+    ] {
+        let error = validate_channel(Some(非法)).expect_err("非法渠道必须拒绝");
+        let (状态, 码, _) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY, "{说明}");
+        assert_eq!(码, "validation_failed", "{说明}");
+    }
+}
+
+/// 配额递进只计完成样本并在达上限时触发自动关闭
+#[test]
+fn quota_state_counts_complete_only_and_auto_closes_at_limit() {
+    assert_eq!(remaining_responses(None, 10), None);
+    assert_eq!(remaining_responses(Some(5), 3), Some(2));
+    assert_eq!(remaining_responses(Some(5), 8), Some(0));
+
+    assert_eq!(
+        next_quota_state(Some(5), 4, Outcome::ScreenOut).expect("甄别样本不占名额"),
+        (4, false)
+    );
+    assert_eq!(
+        next_quota_state(Some(5), 3, Outcome::Complete).expect("未达上限不自动关闭"),
+        (4, false)
+    );
+    assert_eq!(
+        next_quota_state(Some(5), 4, Outcome::Complete).expect("最后一席自动关闭"),
+        (5, true)
+    );
+    assert_eq!(
+        next_quota_state(None, 99, Outcome::Complete).expect("无上限只累加不关闭"),
+        (100, false)
+    );
+}
+
+/// 结束语优先级为节点自定义文案其次问卷结束语最后默认文案
+#[test]
+fn resolve_end_message_prefers_node_message_then_thank_you_then_defaults() {
+    assert_eq!(
+        resolve_end_message(Some("仅面向本科生开放"), Outcome::ScreenOut, "谢谢参与"),
+        "仅面向本科生开放",
+        "甄别节点自定义文案优先"
+    );
+    assert_eq!(
+        resolve_end_message(Some("恭喜完成全部评测"), Outcome::Complete, "谢谢参与"),
+        "恭喜完成全部评测",
+        "完成节点自定义文案优先于 thank_you"
+    );
+    assert_eq!(
+        resolve_end_message(None, Outcome::Complete, "谢谢参与"),
+        "谢谢参与",
+        "无节点文案时 complete 回退到问卷 thank_you"
+    );
+    assert_eq!(
+        resolve_end_message(Some(""), Outcome::Complete, ""),
+        "感谢填写，您的答卷已提交",
+        "thank_you 为空时回退到默认完成文案"
+    );
+    assert_eq!(
+        resolve_end_message(None, Outcome::ScreenOut, "谢谢参与"),
+        "感谢您的参与，根据您的回答本次调查已结束",
+        "screen_out 不复用问卷级 thank_you，无节点文案时使用默认甄别文案"
+    );
 }

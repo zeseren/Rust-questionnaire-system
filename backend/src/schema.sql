@@ -20,13 +20,18 @@ CREATE TABLE surveys (
     owner_id uuid NOT NULL REFERENCES users(id),
     status text NOT NULL CHECK (status IN ('unpublished', 'collecting', 'closed', 'archived')),
     mode text CHECK (mode IN ('anonymous', 'login_once')),
+    open_at timestamptz,
     deadline timestamptz,
+    max_responses integer CHECK (max_responses IS NULL OR (max_responses >= 1 AND max_responses <= 1000000)),
+    complete_count integer NOT NULL DEFAULT 0 CHECK (complete_count >= 0),
+    access_code_hash text CHECK (access_code_hash IS NULL OR char_length(access_code_hash) = 64),
     taken_down boolean NOT NULL DEFAULT false,
     draft jsonb NOT NULL CHECK (jsonb_typeof(draft) = 'object'),
     revision bigint NOT NULL CHECK (revision > 0),
     current_version_id uuid,
     created_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL,
+    CHECK (open_at IS NULL OR deadline IS NULL OR open_at < deadline),
     CHECK ((status = 'unpublished' AND current_version_id IS NULL)
         OR (status <> 'unpublished' AND current_version_id IS NOT NULL AND mode IS NOT NULL))
 );
@@ -57,6 +62,7 @@ CREATE TABLE responses (
     answers jsonb NOT NULL CHECK (jsonb_typeof(answers) = 'object'),
     outcome text NOT NULL CHECK (outcome IN ('complete', 'screen_out')),
     question_states jsonb NOT NULL CHECK (jsonb_typeof(question_states) = 'object'),
+    channel varchar(32) CHECK (channel IS NULL OR (char_length(btrim(channel)) > 0 AND channel !~ '[[:cntrl:]]')),
     submitted_at timestamptz NOT NULL,
     FOREIGN KEY (survey_id, version_id) REFERENCES versions(survey_id, id),
     UNIQUE (survey_id, scope, key_hash),
@@ -68,6 +74,8 @@ CREATE UNIQUE INDEX responses_once_per_account ON responses(survey_id, responden
     WHERE respondent_id IS NOT NULL;
 CREATE INDEX responses_version_time ON responses(survey_id, version_id, submitted_at, id);
 CREATE INDEX responses_version_outcome_time ON responses(survey_id, version_id, outcome, submitted_at, id);
+CREATE INDEX responses_version_channel_time ON responses(survey_id, version_id, channel, submitted_at, id)
+    WHERE channel IS NOT NULL;
 
 CREATE TABLE audits (
     id uuid PRIMARY KEY,

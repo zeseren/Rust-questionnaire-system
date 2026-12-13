@@ -38,14 +38,18 @@ pub(crate) fn now_micros() -> DateTime<Utc> {
         .expect("当前系统时间在合法微秒范围内")
 }
 
-/// 问卷元数据投影：包含行锁与过期物化所需的全部列，但不含 1 MiB 的 `draft`。
+/// 问卷元数据投影：包含行锁、回收门禁与到期/满额物化所需的全部列，但不含 1 MiB 的 `draft`。
 #[derive(FromQueryResult)]
 pub(crate) struct SurveyMetaRow {
     pub id: Uuid,
     pub owner_id: Uuid,
     pub status: SurveyStatus,
     pub mode: Option<FillingMode>,
+    pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
+    pub max_responses: Option<i32>,
+    pub complete_count: i32,
+    pub access_code_hash: Option<String>,
     pub taken_down: bool,
     pub revision: i64,
     pub current_version_id: Option<Uuid>,
@@ -60,7 +64,11 @@ impl From<&survey::Model> for SurveyMetaRow {
             owner_id: record.owner_id,
             status: record.status,
             mode: record.mode,
+            open_at: record.open_at,
             deadline: record.deadline,
+            max_responses: record.max_responses,
+            complete_count: record.complete_count,
+            access_code_hash: record.access_code_hash.clone(),
             taken_down: record.taken_down,
             revision: record.revision,
             current_version_id: record.current_version_id,
@@ -71,13 +79,17 @@ impl From<&survey::Model> for SurveyMetaRow {
 }
 
 /// 元数据投影的列清单，供只读题面与行锁共用，避免两处字段顺序漂移。
-pub(crate) fn survey_meta_columns() -> [survey::Column; 10] {
+pub(crate) fn survey_meta_columns() -> [survey::Column; 14] {
     [
         survey::Column::Id,
         survey::Column::OwnerId,
         survey::Column::Status,
         survey::Column::Mode,
+        survey::Column::OpenAt,
         survey::Column::Deadline,
+        survey::Column::MaxResponses,
+        survey::Column::CompleteCount,
+        survey::Column::AccessCodeHash,
         survey::Column::TakenDown,
         survey::Column::Revision,
         survey::Column::CurrentVersionId,
@@ -227,13 +239,19 @@ async fn lock_survey_meta_by(
         .ok_or_else(AppError::not_found)
 }
 
-/// 把“回收中但已过截止时间”物化为已关闭；只写状态与更新时间，不重写草稿列。
+/// 把“回收中但已过截止时间或已达有效份数上限”物化为已关闭；只写状态与更新时间，不重写草稿列。
 pub(crate) async fn expire_survey(
     tx: &DatabaseTransaction,
     mut survey: SurveyMetaRow,
     now: DateTime<Utc>,
 ) -> AppResult<SurveyMetaRow> {
-    if survey.status.effective(survey.deadline, now) == survey.status {
+    if survey.status.effective(
+        survey.deadline,
+        survey.max_responses,
+        survey.complete_count,
+        now,
+    ) == survey.status
+    {
         return Ok(survey);
     }
     survey::ActiveModel {
@@ -298,23 +316,39 @@ pub(crate) async fn owned_survey(
         .ok_or_else(AppError::not_found)
 }
 
-/// 新提交的资格检查；成功重试不调用本函数。
+/// 配置了有效份数上限时返回剩余有效名额 `max(0, max - complete_count)`；未设上限返回 `None`。
+pub(crate) fn remaining_responses(max_responses: Option<i32>, complete_count: i32) -> Option<i32> {
+    max_responses.map(|limit| limit.saturating_sub(complete_count).max(0))
+}
+
+/// 新提交与公开读取的回收资格检查；成功重试不调用本函数。
+///
+/// 不拦截尚未到达的 `open_at`：`/meta` 在 `open_at > now` 时仍须返回 200 供前端渲染倒计时，
+/// 题面读取与正式提交另行调用 `ensure_open` 拒绝未开放问卷。
 pub(crate) fn ensure_collecting(
     status: SurveyStatus,
     deadline: Option<DateTime<Utc>>,
+    max_responses: Option<i32>,
+    complete_count: i32,
     taken_down: bool,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
     if taken_down {
         return Err(AppError::conflict("taken_down", "问卷已被下架"));
     }
-    match status.effective(deadline, now) {
-        SurveyStatus::Collecting => Ok(()),
-        SurveyStatus::Unpublished => Err(AppError::not_found()),
-        SurveyStatus::Closed if status == SurveyStatus::Collecting => {
-            Err(AppError::conflict("deadline_passed", "问卷已到截止时间"))
-        }
-        SurveyStatus::Closed => Err(AppError::conflict("collection_closed", "问卷已关闭回收")),
-        SurveyStatus::Archived => Err(AppError::conflict("archived", "问卷已归档")),
+    match status {
+        SurveyStatus::Unpublished => return Err(AppError::not_found()),
+        SurveyStatus::Archived => return Err(AppError::conflict("archived", "问卷已归档")),
+        SurveyStatus::Collecting | SurveyStatus::Closed => {}
     }
+    if deadline.is_some_and(|limit| limit <= now) {
+        return Err(AppError::conflict("deadline_passed", "问卷已到截止时间"));
+    }
+    if max_responses.is_some_and(|limit| complete_count >= limit) {
+        return Err(AppError::conflict("quota_reached", "有效回收份数已达上限"));
+    }
+    if status == SurveyStatus::Closed {
+        return Err(AppError::conflict("collection_closed", "问卷已关闭回收"));
+    }
+    Ok(())
 }

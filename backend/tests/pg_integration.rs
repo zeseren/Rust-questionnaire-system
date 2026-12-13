@@ -8,7 +8,10 @@
 //! `audits`、`responses`、`versions`、`surveys`、`sessions`、`users`。
 
 use chrono::{Duration, Utc};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait,
+    Value,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -218,6 +221,22 @@ async fn real_postgresql_migration_and_contract() {
         Some(过去),
     )
     .await;
+    let 满额 = 创建问卷(
+        &db,
+        计数所有者,
+        "已满额",
+        "collecting",
+        Some("anonymous"),
+        Some(未来),
+    )
+    .await;
+    执行(
+        &db,
+        "UPDATE surveys SET max_responses = 5, complete_count = 5 WHERE id = $1",
+        vec![满额.into()],
+    )
+    .await
+    .expect("设置满额状态失败");
     创建问卷(&db, 计数所有者, "已关闭", "closed", Some("anonymous"), None).await;
     创建问卷(
         &db,
@@ -233,9 +252,12 @@ async fn real_postgresql_migration_and_contract() {
             r#"SELECT
                    count(*) FILTER (WHERE status = 'unpublished') AS unpublished,
                    count(*) FILTER (WHERE status = 'collecting'
-                       AND (deadline IS NULL OR deadline > $2)) AS collecting,
+                       AND (deadline IS NULL OR deadline > $2)
+                       AND (max_responses IS NULL OR complete_count < max_responses)) AS collecting,
                    count(*) FILTER (WHERE status = 'closed'
-                       OR (status = 'collecting' AND deadline <= $2)) AS closed,
+                       OR (status = 'collecting'
+                           AND (deadline <= $2
+                               OR (max_responses IS NOT NULL AND complete_count >= max_responses)))) AS closed,
                    count(*) FILTER (WHERE status = 'archived') AS archived
                FROM surveys WHERE owner_id = $1"#,
             vec![计数所有者.into(), Utc::now().into()],
@@ -246,11 +268,11 @@ async fn real_postgresql_migration_and_contract() {
     let 计数 = |列: &str| -> i64 { row.try_get("", 列).expect("计数列必须存在") };
     assert_eq!(计数("unpublished"), 1);
     assert_eq!(计数("collecting"), 1);
-    assert_eq!(计数("closed"), 2);
+    assert_eq!(计数("closed"), 3, "到期、满额与手动关闭均计入 closed");
     assert_eq!(计数("archived"), 1);
     assert_eq!(
         计数("unpublished") + 计数("collecting") + 计数("closed") + 计数("archived"),
-        5,
+        6,
         "四类状态必须覆盖全部问卷"
     );
 
@@ -349,6 +371,242 @@ async fn real_postgresql_migration_and_contract() {
     assert!(
         非对象.is_err(),
         "question_states 必须是 JSON 对象，数组应被 CHECK 拒绝"
+    );
+
+    db.close().await.expect("关闭测试连接失败");
+}
+
+/// 真实_postgresql_高并发抢名额防超发与自动关闭
+#[tokio::test]
+async fn real_postgresql_concurrent_quota_prevents_oversubscription() {
+    let Some(db) = 测试库().await else {
+        return;
+    };
+
+    let 发布者 = 创建用户(&db, "owner_quota").await;
+    let 未来 = Utc::now() + Duration::hours(2);
+    let 问卷 = 创建问卷(
+        &db,
+        发布者,
+        "限额报名问卷",
+        "collecting",
+        Some("anonymous"),
+        Some(未来),
+    )
+    .await;
+    let version_id = 读取当前版本(&db, 问卷).await;
+
+    // 校验 schema 约束：open_at >= deadline、越界 max_responses、非法 access_code_hash 均被拒绝。
+    let 非法窗口 = 执行(
+        &db,
+        "UPDATE surveys SET open_at = $2 WHERE id = $1",
+        vec![问卷.into(), (未来 + Duration::minutes(1)).into()],
+    )
+    .await;
+    assert!(非法窗口.is_err(), "open_at >= deadline 必须被 CHECK 拒绝");
+
+    let 非法上限 = 执行(
+        &db,
+        "UPDATE surveys SET max_responses = 0 WHERE id = $1",
+        vec![问卷.into()],
+    )
+    .await;
+    assert!(非法上限.is_err(), "max_responses = 0 必须被 CHECK 拒绝");
+
+    let 非法口令哈希 = 执行(
+        &db,
+        "UPDATE surveys SET access_code_hash = 'too_short' WHERE id = $1",
+        vec![问卷.into()],
+    )
+    .await;
+    assert!(
+        非法口令哈希.is_err(),
+        "非 64 位 access_code_hash 必须被 CHECK 拒绝"
+    );
+
+    // 设置有效份数上限为 5，并发发起 20 个 complete + 5 个 screen_out 抢占。
+    执行(
+        &db,
+        "UPDATE surveys SET max_responses = 5, complete_count = 0 WHERE id = $1",
+        vec![问卷.into()],
+    )
+    .await
+    .expect("设置限额失败");
+
+    async fn 尝试提交(
+        db: DatabaseConnection,
+        survey_id: Uuid,
+        version_id: Uuid,
+        outcome: &'static str,
+        channel: Option<&'static str>,
+    ) -> Result<&'static str, &'static str> {
+        let tx = db.begin().await.expect("开启提交事务失败");
+        let row = tx
+            .query_one_raw(语句(
+                "SELECT status, max_responses, complete_count FROM surveys WHERE id = $1 FOR UPDATE",
+                vec![survey_id.into()],
+            ))
+            .await
+            .expect("加锁读取问卷失败")
+            .expect("问卷必须存在");
+        let status: String = row.try_get("", "status").expect("status");
+        let max_responses: Option<i32> = row.try_get("", "max_responses").expect("max_responses");
+        let complete_count: i32 = row.try_get("", "complete_count").expect("complete_count");
+        if max_responses.is_some_and(|limit| complete_count >= limit) {
+            tx.rollback().await.expect("回滚事务失败");
+            return Err("quota_reached");
+        }
+        if status != "collecting" {
+            tx.rollback().await.expect("回滚事务失败");
+            return Err("collection_closed");
+        }
+        let receipt_id = Uuid::now_v7();
+        tx.execute_raw(语句(
+            r#"INSERT INTO responses
+               (id, survey_id, version_id, respondent_id, scope, key_hash, payload_hash,
+                answers, outcome, question_states, channel, submitted_at)
+               VALUES ($1, $2, $3, NULL, 'anonymous', $4, $5, '{}'::jsonb, $6, '{}'::jsonb, $7, $8)"#,
+            vec![
+                receipt_id.into(),
+                survey_id.into(),
+                version_id.into(),
+                Uuid::new_v4().to_string().into(),
+                Uuid::new_v4().to_string().into(),
+                outcome.to_owned().into(),
+                channel.map(str::to_owned).into(),
+                Utc::now().into(),
+            ],
+        ))
+        .await
+        .expect("插入答卷失败");
+
+        if outcome == "complete" {
+            let next_complete = complete_count + 1;
+            let auto_close = max_responses.is_some_and(|limit| next_complete >= limit);
+            if auto_close {
+                tx.execute_raw(语句(
+                    "UPDATE surveys SET complete_count = $2, status = 'closed', updated_at = $3 WHERE id = $1",
+                    vec![survey_id.into(), next_complete.into(), Utc::now().into()],
+                ))
+                .await
+                .expect("累加并自动关闭失败");
+            } else {
+                tx.execute_raw(语句(
+                    "UPDATE surveys SET complete_count = $2 WHERE id = $1",
+                    vec![survey_id.into(), next_complete.into()],
+                ))
+                .await
+                .expect("累加计数失败");
+            }
+        }
+        tx.commit().await.expect("提交事务失败");
+        Ok(outcome)
+    }
+
+    let mut handles = Vec::with_capacity(25);
+    for idx in 0..20 {
+        let db_clone = db.clone();
+        let ch = if idx % 2 == 0 { Some("wechat") } else { None };
+        handles.push(tokio::spawn(尝试提交(
+            db_clone, 问卷, version_id, "complete", ch,
+        )));
+    }
+    for _ in 0..5 {
+        let db_clone = db.clone();
+        handles.push(tokio::spawn(尝试提交(
+            db_clone,
+            问卷,
+            version_id,
+            "screen_out",
+            Some("poster"),
+        )));
+    }
+
+    let mut complete_ok = 0usize;
+    let mut screen_out_ok = 0usize;
+    let mut quota_rejected = 0usize;
+    for handle in handles {
+        match handle.await.expect("并发任务不应 panic") {
+            Ok("complete") => complete_ok += 1,
+            Ok("screen_out") => screen_out_ok += 1,
+            Err("quota_reached") => quota_rejected += 1,
+            其他 => panic!("非预期的并发结果：{其他:?}"),
+        }
+    }
+
+    assert_eq!(
+        complete_ok, 5,
+        "恰好只能有 5 份 complete 成功落库，严禁超发"
+    );
+    assert_eq!(
+        complete_ok + screen_out_ok + quota_rejected,
+        25,
+        "其余并发提交均须精确返回 quota_reached"
+    );
+
+    let survey_row = db
+        .query_one_raw(语句(
+            "SELECT status, complete_count FROM surveys WHERE id = $1",
+            vec![问卷.into()],
+        ))
+        .await
+        .expect("读取问卷状态失败")
+        .expect("问卷必须存在");
+    assert_eq!(
+        survey_row
+            .try_get::<String>("", "status")
+            .expect("status 列"),
+        "closed",
+        "满额后必须自动落库关闭"
+    );
+    assert_eq!(
+        survey_row
+            .try_get::<i32>("", "complete_count")
+            .expect("complete_count 列"),
+        5,
+        "物化计数必须精确等于 5"
+    );
+
+    let db_complete = 读取整数(
+        &db,
+        "SELECT count(*)::bigint AS value FROM responses WHERE survey_id = $1 AND outcome = 'complete'",
+        vec![问卷.into()],
+    )
+    .await;
+    assert_eq!(db_complete, 5, "落库 complete 答卷数必须精确等于 5");
+
+    let db_screen_out = 读取整数(
+        &db,
+        "SELECT count(*)::bigint AS value FROM responses WHERE survey_id = $1 AND outcome = 'screen_out'",
+        vec![问卷.into()],
+    )
+    .await;
+    assert_eq!(
+        db_screen_out as usize, screen_out_ok,
+        "screen_out 落库数须与成功次数一致且不占满额名额"
+    );
+
+    // 验证 channel 字段约束（控制字符应被拒绝）
+    let 非法渠道 = 执行(
+        &db,
+        r#"INSERT INTO responses
+           (id, survey_id, version_id, respondent_id, scope, key_hash, payload_hash,
+            answers, outcome, question_states, channel, submitted_at)
+           VALUES ($1, $2, $3, NULL, 'anonymous', $4, $5, '{}'::jsonb, 'complete', '{}'::jsonb, $6, $7)"#,
+        vec![
+            Uuid::now_v7().into(),
+            问卷.into(),
+            version_id.into(),
+            Uuid::new_v4().to_string().into(),
+            Uuid::new_v4().to_string().into(),
+            "bad\nchannel".to_owned().into(),
+            Utc::now().into(),
+        ],
+    )
+    .await;
+    assert!(
+        非法渠道.is_err(),
+        "包含控制字符的 channel 必须被 CHECK 拒绝"
     );
 
     db.close().await.expect("关闭测试连接失败");

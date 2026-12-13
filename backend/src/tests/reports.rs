@@ -12,9 +12,9 @@ use crate::{
     entities::Outcome,
     error::AppResult,
     reports::{
-        QuestionStatistics, QuestionStatisticsData, ReportFilter, SnapshotRow, TimeRange,
-        encode_csv_header, encode_csv_rows, formula_safe, resolve_version_id, summarize_report,
-        update_mean,
+        ChannelCount, ChannelFilter, DIRECT_CHANNEL_FILTER, QuestionStatistics,
+        QuestionStatisticsData, ReportFilter, SnapshotRow, TimeRange, encode_csv_header,
+        encode_csv_rows, formula_safe, resolve_version_id, summarize_report, update_mean,
     },
     tests::support::error_json,
 };
@@ -30,6 +30,8 @@ fn 过滤(from: Option<&str>, to: Option<&str>) -> ReportFilter {
         version_id: None,
         from: from.map(str::to_owned),
         to: to.map(str::to_owned),
+        channel: None,
+        outcome: None,
     }
 }
 
@@ -173,6 +175,7 @@ fn 完成行(
         answers,
         question_states,
         outcome: Outcome::Complete,
+        channel: None,
     }
 }
 
@@ -270,6 +273,10 @@ fn statistics_separate_complete_and_screen_out_and_questions_count_complete_only
     );
     assert_eq!(统计.trend.len(), 1);
     assert_eq!(统计.trend[0].count, 3, "趋势包含筛选结束样本");
+    assert_eq!(统计.trend[0].complete_count, 2);
+    assert_eq!(统计.trend[0].screen_out_count, 1);
+    assert_eq!(统计.completion_rate, Some(2.0 / 3.0));
+    assert_eq!(统计.screen_out_rate, Some(1.0 / 3.0));
     assert_eq!(
         统计.trend[0].date,
         NaiveDate::from_ymd_opt(2026, 10, 20).expect("日期合法")
@@ -742,47 +749,49 @@ fn csv_without_logic_covers_all_six_question_kinds_and_escapes_formula_headers_a
 
     let (表头, 记录) = 解析_csv(&字节);
     assert_eq!(
-        表头.iter().take(5).collect::<Vec<_>>(),
+        表头.iter().take(6).collect::<Vec<_>>(),
         vec![
             "receipt_id",
             "outcome",
+            "channel",
             "version_id",
             "version_number",
             "submitted_at (Asia/Shanghai +08:00)",
         ]
     );
-    assert_eq!(表头.len(), 11, "六道题且无状态列，另加 outcome");
-    assert_eq!(&表头[5], format!("多选 [{}]", 多选.id).as_str());
+    assert_eq!(表头.len(), 12, "六道题且无状态列，另加 outcome 与 channel");
+    assert_eq!(&表头[6], format!("多选 [{}]", 多选.id).as_str());
     assert_eq!(
-        &表头[6],
+        &表头[7],
         format!("'=SUM(A1) [{}]", 文本.id).as_str(),
         "题目标题表头含公式前缀时同样转义"
     );
-    assert_eq!(&表头[7], format!("单选 [{}]", 单选.id).as_str());
-    assert_eq!(&表头[10], format!("评分 [{}]", 评分.id).as_str());
+    assert_eq!(&表头[8], format!("单选 [{}]", 单选.id).as_str());
+    assert_eq!(&表头[11], format!("评分 [{}]", 评分.id).as_str());
 
     assert_eq!(记录.len(), 2);
     assert_eq!(&记录[0][1], "complete", "每行带流程终点");
-    assert_eq!(&记录[0][2], 版本.to_string().as_str());
-    assert_eq!(&记录[0][3], "3");
-    assert_eq!(&记录[0][4], "2026-10-20T08:00:00+08:00");
+    assert_eq!(&记录[0][2], "", "无渠道直达留空");
+    assert_eq!(&记录[0][3], 版本.to_string().as_str());
+    assert_eq!(&记录[0][4], "3");
+    assert_eq!(&记录[0][5], "2026-10-20T08:00:00+08:00");
     assert_eq!(
-        &记录[0][5],
+        &记录[0][6],
         serde_json::to_string(&多选值)
             .expect("数组可序列化")
             .as_str(),
         "多选保持 JSON 数组"
     );
-    assert_eq!(&记录[0][6], "普通文本");
+    assert_eq!(&记录[0][7], "普通文本");
     assert_eq!(
-        &记录[0][7],
+        &记录[0][8],
         单甲.id.to_string().as_str(),
         "单选导出选项 UUID 字符串"
     );
-    assert_eq!(&记录[0][8], "第一行\n第二行", "多行文本保留原文与换行");
-    assert_eq!(&记录[0][9], "4.5", "数字题导出 JSON 数字文本");
-    assert_eq!(&记录[0][10], "5", "评分题导出整数文本");
-    for 单元格 in 记录[1].iter().skip(5) {
+    assert_eq!(&记录[0][9], "第一行\n第二行", "多行文本保留原文与换行");
+    assert_eq!(&记录[0][10], "4.5", "数字题导出 JSON 数字文本");
+    assert_eq!(&记录[0][11], "5", "评分题导出整数文本");
+    for 单元格 in 记录[1].iter().skip(6) {
         assert_eq!(单元格, "", "缺失答案留空单元格");
     }
 }
@@ -826,29 +835,33 @@ fn csv_with_logic_includes_state_columns_and_multiple_choice_keeps_json_array() 
     ];
     let 字节 = encode_csv(&文档, Uuid::new_v4(), 1, &rows).expect("导出成功");
     let (表头, 记录) = 解析_csv(&字节);
-    assert_eq!(表头.len(), 9, "两道题各带一个状态列，另加 outcome");
-    assert_eq!(&表头[5], format!("多选 [{}]", 多选.id).as_str());
-    assert_eq!(&表头[6], format!("状态 [{}]", 多选.id).as_str());
-    assert_eq!(&表头[7], format!("'=SUM(A1) [{}]", 文本.id).as_str());
-    assert_eq!(&表头[8], format!("状态 [{}]", 文本.id).as_str());
+    assert_eq!(
+        表头.len(),
+        10,
+        "两道题各带一个状态列，另加 outcome 与 channel"
+    );
+    assert_eq!(&表头[6], format!("多选 [{}]", 多选.id).as_str());
+    assert_eq!(&表头[7], format!("状态 [{}]", 多选.id).as_str());
+    assert_eq!(&表头[8], format!("'=SUM(A1) [{}]", 文本.id).as_str());
+    assert_eq!(&表头[9], format!("状态 [{}]", 文本.id).as_str());
 
     assert_eq!(记录.len(), 2);
     assert_eq!(&记录[0][1], "complete");
     assert_eq!(&记录[1][1], "screen_out", "筛选结束同样导出并标注");
     assert_eq!(
-        &记录[0][5],
+        &记录[0][6],
         serde_json::to_string(&多选值)
             .expect("数组可序列化")
             .as_str(),
         "多选保持 JSON 数组，不用逗号拼接"
     );
-    assert_eq!(&记录[0][6], "已答");
-    assert_eq!(&记录[0][7], "'=cmd", "单元格公式前缀必须转义");
-    assert_eq!(&记录[0][8], "已答");
-    assert_eq!(&记录[1][5], "");
-    assert_eq!(&记录[1][6], "适用未答");
-    assert_eq!(&记录[1][7], "");
-    assert_eq!(&记录[1][8], "规则跳过");
+    assert_eq!(&记录[0][7], "已答");
+    assert_eq!(&记录[0][8], "'=cmd", "单元格公式前缀必须转义");
+    assert_eq!(&记录[0][9], "已答");
+    assert_eq!(&记录[1][6], "");
+    assert_eq!(&记录[1][7], "适用未答");
+    assert_eq!(&记录[1][8], "");
+    assert_eq!(&记录[1][9], "规则跳过");
 }
 
 /// 导出把表头与行批次分开且批次不带重复表头
@@ -859,8 +872,8 @@ fn export_splits_header_from_row_batches_and_batches_omit_duplicate_header() {
         String::from_utf8(encode_csv_header(&文档).expect("表头编码成功")).expect("表头是 UTF-8");
     assert_eq!(表头.lines().count(), 1, "表头只有一行");
     assert!(
-        表头.starts_with("receipt_id,outcome,version_id,version_number,submitted_at"),
-        "固定前缀列必须包含 outcome：{表头}"
+        表头.starts_with("receipt_id,outcome,channel,version_id,version_number,submitted_at"),
+        "固定前缀列必须包含 outcome 与 channel：{表头}"
     );
 
     let rows = vec![单题行(
@@ -917,4 +930,135 @@ fn mean_update_stays_finite_between_two_max_values() {
     update_mean(&mut 均值, f64::MAX, 2);
     assert!(均值.is_finite(), "同号最大值不能溢出为无穷：{均值}");
     assert_eq!(均值, f64::MAX);
+}
+
+/// 渠道筛选参数区分全部直达与命名渠道并支持结果筛选反序列化
+#[test]
+fn channel_and_outcome_filters_parse_correctly() {
+    assert_eq!(ChannelFilter::parse(None), ChannelFilter::All);
+    assert_eq!(ChannelFilter::parse(Some("")), ChannelFilter::All);
+    assert_eq!(
+        ChannelFilter::parse(Some(DIRECT_CHANNEL_FILTER)),
+        ChannelFilter::Direct
+    );
+    assert_eq!(
+        ChannelFilter::parse(Some("poster")),
+        ChannelFilter::Named("poster".to_owned())
+    );
+
+    let 筛选: ReportFilter =
+        serde_json::from_str(r#"{"channel":"__direct__","outcome":"screen_out"}"#)
+            .expect("渠道与结果筛选必须解析");
+    assert_eq!(筛选.channel.as_deref(), Some("__direct__"));
+    assert_eq!(筛选.outcome, Some(Outcome::ScreenOut));
+}
+
+/// 统计按渠道与上海自然日聚合完成与甄别双序列并计算比率
+#[test]
+fn statistics_compute_funnel_rates_daily_split_and_channel_breakdown() {
+    let (题, 甲, _) = 单选题目();
+    let 文档 = 单题文档(题.clone());
+    let 空统计 = summarize_report(&文档, &[]).expect("空样本统计成功");
+    assert_eq!(空统计.completion_rate, None);
+    assert_eq!(空统计.screen_out_rate, None);
+    assert!(空统计.channels.is_empty());
+
+    let 第一天 = 时刻("2026-10-20T02:00:00Z"); // 上海 10-20 10:00
+    let 第二天 = 时刻("2026-10-20T18:00:00Z"); // 上海 10-21 02:00
+    let rows = vec![
+        SnapshotRow {
+            channel: Some("wechat".to_owned()),
+            ..单题行(第一天, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            channel: Some("wechat".to_owned()),
+            outcome: Outcome::ScreenOut,
+            ..单题行(第一天, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            channel: Some("wechat".to_owned()),
+            ..单题行(第二天, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            channel: None,
+            ..单题行(第二天, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+    ];
+    let 统计 = summarize_report(&文档, &rows).expect("统计成功");
+    assert_eq!(统计.total_count, 4);
+    assert_eq!(统计.complete_count, 3);
+    assert_eq!(统计.screen_out_count, 1);
+    assert_eq!(统计.completion_rate, Some(0.75));
+    assert_eq!(统计.screen_out_rate, Some(0.25));
+
+    assert_eq!(统计.trend.len(), 2);
+    assert_eq!(
+        统计.trend[0].date,
+        NaiveDate::from_ymd_opt(2026, 10, 20).expect("日期合法")
+    );
+    assert_eq!(
+        (
+            统计.trend[0].count,
+            统计.trend[0].complete_count,
+            统计.trend[0].screen_out_count
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        统计.trend[1].date,
+        NaiveDate::from_ymd_opt(2026, 10, 21).expect("日期合法")
+    );
+    assert_eq!(
+        (
+            统计.trend[1].count,
+            统计.trend[1].complete_count,
+            统计.trend[1].screen_out_count
+        ),
+        (2, 2, 0)
+    );
+
+    assert_eq!(
+        统计.channels,
+        vec![
+            ChannelCount {
+                channel: Some("wechat".to_owned()),
+                total_count: 3,
+                complete_count: 2,
+                screen_out_count: 1,
+            },
+            ChannelCount {
+                channel: None,
+                total_count: 1,
+                complete_count: 1,
+                screen_out_count: 0,
+            },
+        ]
+    );
+}
+
+/// 导出的渠道列对公式前缀进行单引号转义防护
+#[test]
+fn csv_export_includes_channel_column_and_protects_formula_injection() {
+    let (题, 甲, _) = 单选题目();
+    let 文档 = 单题文档(题.clone());
+    let 时间 = 时刻("2026-10-20T00:00:00Z");
+    let rows = vec![
+        SnapshotRow {
+            channel: Some("poster".to_owned()),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            channel: Some("=CMD()".to_owned()),
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+        SnapshotRow {
+            channel: None,
+            ..单题行(时间, 题.id, Some(json!(甲.id)), AnswerState::Answered)
+        },
+    ];
+    let 字节 = encode_csv(&文档, Uuid::new_v4(), 1, &rows).expect("导出成功");
+    let (_, 记录) = 解析_csv(&字节);
+    assert_eq!(&记录[0][2], "poster");
+    assert_eq!(&记录[1][2], "'=CMD()", "渠道列同样必须防电子表格公式注入");
+    assert_eq!(&记录[2][2], "");
 }

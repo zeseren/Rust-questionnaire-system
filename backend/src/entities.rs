@@ -25,9 +25,19 @@ pub(crate) enum SurveyStatus {
 }
 
 impl SurveyStatus {
-    /// 回收中且已到截止时间的问卷在读取时等价于已关闭；其余状态保持原值。
-    pub(crate) fn effective(self, deadline: Option<DateTimeUtc>, now: DateTimeUtc) -> Self {
-        if self == Self::Collecting && deadline.is_some_and(|limit| limit <= now) {
+    /// 回收中且已到截止时间或有效回收份数已达上限的问卷在读取时等价于已关闭；
+    /// 定时开放未到（`open_at > now`）仍保持 `Collecting`，由公开填写边界识别并拦截。
+    pub(crate) fn effective(
+        self,
+        deadline: Option<DateTimeUtc>,
+        max_responses: Option<i32>,
+        complete_count: i32,
+        now: DateTimeUtc,
+    ) -> Self {
+        if self == Self::Collecting
+            && (deadline.is_some_and(|limit| limit <= now)
+                || max_responses.is_some_and(|limit| complete_count >= limit))
+        {
             Self::Closed
         } else {
             self
@@ -156,7 +166,11 @@ pub(crate) mod survey {
         pub owner_id: Uuid,
         pub status: SurveyStatus,
         pub mode: Option<FillingMode>,
+        pub open_at: Option<DateTimeUtc>,
         pub deadline: Option<DateTimeUtc>,
+        pub max_responses: Option<i32>,
+        pub complete_count: i32,
+        pub access_code_hash: Option<String>,
         pub taken_down: bool,
         #[sea_orm(column_type = "JsonBinary")]
         pub draft: Json,
@@ -209,6 +223,7 @@ pub(crate) mod response {
         pub outcome: Outcome,
         #[sea_orm(column_type = "JsonBinary")]
         pub question_states: Json,
+        pub channel: Option<String>,
         pub submitted_at: DateTimeUtc,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

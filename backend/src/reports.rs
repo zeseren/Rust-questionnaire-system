@@ -44,10 +44,13 @@ const SHANGHAI_OFFSET: FixedOffset =
 const TIMEZONE: &str = "Asia/Shanghai (+08:00)";
 /// 导出每批读取的行数；批次之间用 `(submitted_at, id)` 键集推进。
 const EXPORT_BATCH_ROWS: u64 = 500;
+/// 筛选无渠道直达样本（`channel IS NULL`）的查询保留字。
+pub(crate) const DIRECT_CHANNEL_FILTER: &str = "__direct__";
 /// CSV 固定前缀列；题目列按发布版本追加。
-const CSV_HEADER: [&str; 5] = [
+const CSV_HEADER: [&str; 6] = [
     "receipt_id",
     "outcome",
+    "channel",
     "version_id",
     "version_number",
     "submitted_at (Asia/Shanghai +08:00)",
@@ -63,6 +66,10 @@ pub(crate) struct ReportFilter {
     /// RFC3339 结束时间，不包含该时刻；必须晚于开始时间。
     #[schema(format = DateTime)]
     pub(crate) to: Option<String>,
+    /// 按渠道筛选；传 `"__direct__"` 匹配无渠道直达样本（`channel IS NULL`）。
+    pub(crate) channel: Option<String>,
+    /// 按流程终点筛选（`complete` / `screen_out`）；仅用于答卷列表与导出，不影响统计概览。
+    pub(crate) outcome: Option<Outcome>,
 }
 
 /// 答卷列表与文本答案分页共用版本、时间范围与分页参数。
@@ -92,6 +99,7 @@ struct ResponseSummary {
     submitted_at: DateTime<FixedOffset>,
     /// `complete` 为正常完成；`screen_out` 为筛选结束，同样计入总数但不计入各题分母。
     outcome: Outcome,
+    channel: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -118,6 +126,8 @@ struct ResponseDetail {
     question_states: BTreeMap<Uuid, AnswerState>,
     /// 该答卷的流程终点。
     outcome: Outcome,
+    /// 可选轻量分发渠道标签。
+    channel: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -125,6 +135,17 @@ pub(crate) struct DailyCount {
     /// Asia/Shanghai 自然日；没有提交的日期省略，等价于该日数量为 0。
     pub(crate) date: NaiveDate,
     pub(crate) count: u64,
+    pub(crate) complete_count: u64,
+    pub(crate) screen_out_count: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub(crate) struct ChannelCount {
+    /// 未携带渠道参数的直达样本为 `null`。
+    pub(crate) channel: Option<String>,
+    pub(crate) total_count: u64,
+    pub(crate) complete_count: u64,
+    pub(crate) screen_out_count: u64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -208,8 +229,14 @@ struct StatisticsResponse {
     complete_count: u64,
     /// `outcome = screen_out` 的样本数；计入总数与趋势，不计入各题统计。
     screen_out_count: u64,
-    /// 按上海自然日统计全部正式提交（含筛选结束）。
+    /// 有效完成率 `complete_count / total_count`；无提交时为 null。
+    completion_rate: Option<f64>,
+    /// 甄别淘汰率 `screen_out_count / total_count`；无提交时为 null。
+    screen_out_rate: Option<f64>,
+    /// 按上海自然日统计全部正式提交及完成/甄别双序列。
     trend: Vec<DailyCount>,
+    /// 按渠道维度聚合的样本分布（按总提交数降序）。
+    channels: Vec<ChannelCount>,
     questions: Vec<QuestionStatistics>,
 }
 
@@ -253,9 +280,10 @@ async fn list_responses(
 ) -> AppResult<Json<ResponsePage>> {
     let bounds = query.pagination.bounds()?;
     let range = TimeRange::parse(&query.filter)?;
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
     let (version_id, version_number) =
         selected_version_meta(&state.db, user.id, id, query.filter.version_id).await?;
-    let responses = filtered_responses(id, version_id, &range);
+    let responses = filtered_responses(id, version_id, &range, &channel, query.filter.outcome);
     let total = responses.clone().count(&state.db).await?;
     let rows = responses
         .select_only()
@@ -263,6 +291,7 @@ async fn list_responses(
             response::Column::Id,
             response::Column::SubmittedAt,
             response::Column::Outcome,
+            response::Column::Channel,
         ])
         .order_by_asc(response::Column::SubmittedAt)
         .order_by_asc(response::Column::Id)
@@ -279,6 +308,7 @@ async fn list_responses(
                     receipt_id: row.id,
                     submitted_at: row.submitted_at.with_timezone(&SHANGHAI_OFFSET),
                     outcome: row.outcome,
+                    channel: row.channel,
                 })
                 .collect(),
             total,
@@ -323,6 +353,7 @@ async fn response_detail(
             response::Column::Answers,
             response::Column::QuestionStates,
             response::Column::Outcome,
+            response::Column::Channel,
         ])
         .into_model::<ResponseContent>()
         .one(&state.db)
@@ -342,6 +373,7 @@ async fn response_detail(
         answers: serde_json::from_value(row.answers)?,
         question_states: serde_json::from_value(row.question_states)?,
         outcome: row.outcome,
+        channel: row.channel,
     }))
 }
 
@@ -402,12 +434,11 @@ async fn question_responses(
     }
     // JSONB 存在性过滤与分页都交给 PostgreSQL；只投影当前页需要的三列。
     let question_key = question_id.to_string();
-    let responses = filtered_responses(id, version_id, &range)
-        .filter(response::Column::Outcome.eq(Outcome::Complete))
-        .filter(Expr::cust_with_values(
-            "\"responses\".\"answers\" ? $1",
-            [question_key.clone()],
-        ));
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
+    let responses =
+        filtered_responses(id, version_id, &range, &channel, Some(Outcome::Complete)).filter(
+            Expr::cust_with_values("\"responses\".\"answers\" ? $1", [question_key.clone()]),
+        );
     let total = responses.clone().count(&state.db).await?;
     let rows = responses
         .select_only()
@@ -471,13 +502,15 @@ async fn statistics(
     ApiQuery(filter): ApiQuery<ReportFilter>,
 ) -> AppResult<Json<StatisticsResponse>> {
     let range = TimeRange::parse(&filter)?;
+    let channel = ChannelFilter::parse(filter.channel.as_deref());
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, filter.version_id)?;
     // 校验版本归属并编译题面；答卷随后按同一版本读取，解码与汇总交给阻塞线程。
+    // 统计概览保留完整的完成/甄别漏斗，不应用 filter.outcome。
     let version = repository::load_version(&state.db, &state.versions, id, version_id)
         .await?
         .ok_or_else(AppError::not_found)?;
-    let stored = filtered_responses(id, version_id, &range)
+    let stored = filtered_responses(id, version_id, &range, &channel, None)
         .select_only()
         .columns(STORED_COLUMNS)
         .order_by_asc(response::Column::SubmittedAt)
@@ -499,7 +532,10 @@ async fn statistics(
         total_count: summary.total_count,
         complete_count: summary.complete_count,
         screen_out_count: summary.screen_out_count,
+        completion_rate: summary.completion_rate,
+        screen_out_rate: summary.screen_out_rate,
         trend: summary.trend,
+        channels: summary.channels,
         questions: summary.questions,
     }))
 }
@@ -534,6 +570,8 @@ async fn export_csv(
     ApiQuery(filter): ApiQuery<ReportFilter>,
 ) -> AppResult<Response> {
     let range = TimeRange::parse(&filter)?;
+    let channel = ChannelFilter::parse(filter.channel.as_deref());
+    let outcome = filter.outcome;
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, filter.version_id)?;
     let version = repository::load_version(&state.db, &state.versions, id, version_id)
@@ -548,9 +586,17 @@ async fn export_csv(
     bytes.extend_from_slice(&encode_csv_header(&document)?);
     let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
     loop {
-        let stored =
-            fetch_export_batch(&state.db, id, version_id, &range, cursor, EXPORT_BATCH_ROWS)
-                .await?;
+        let stored = fetch_export_batch(
+            &state.db,
+            id,
+            version_id,
+            &range,
+            &channel,
+            outcome,
+            cursor,
+            EXPORT_BATCH_ROWS,
+        )
+        .await?;
         let Some(last) = stored.last() else { break };
         cursor = Some((last.submitted_at, last.id));
         let batch_is_partial = (stored.len() as u64) < EXPORT_BATCH_ROWS;
@@ -644,11 +690,30 @@ async fn selected_version_meta(
         .ok_or_else(AppError::not_found)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelFilter {
+    All,
+    Direct,
+    Named(String),
+}
+
+impl ChannelFilter {
+    /// 解析渠道筛选参数：`None` 或空串不过滤，`"__direct__"` 匹配 `channel IS NULL`，其余按字面精确匹配。
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            None | Some("") => Self::All,
+            Some(DIRECT_CHANNEL_FILTER) => Self::Direct,
+            Some(name) => Self::Named(name.to_owned()),
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
 struct ResponseHead {
     id: Uuid,
     submitted_at: DateTime<Utc>,
     outcome: Outcome,
+    channel: Option<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -659,6 +724,7 @@ struct ResponseContent {
     answers: Value,
     question_states: Value,
     outcome: Outcome,
+    channel: Option<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -676,21 +742,25 @@ struct StoredResponseRow {
     answers: Value,
     question_states: Value,
     outcome: Outcome,
+    channel: Option<String>,
 }
 
 /// 与 `StoredResponseRow` 字段同序的列投影。
-const STORED_COLUMNS: [response::Column; 5] = [
+const STORED_COLUMNS: [response::Column; 6] = [
     response::Column::Id,
     response::Column::SubmittedAt,
     response::Column::Answers,
     response::Column::QuestionStates,
     response::Column::Outcome,
+    response::Column::Channel,
 ];
 
 fn filtered_responses(
     survey_id: Uuid,
     version_id: Uuid,
     range: &TimeRange,
+    channel: &ChannelFilter,
+    outcome: Option<Outcome>,
 ) -> Select<response::Entity> {
     let mut query = response::Entity::find()
         .filter(response::Column::SurveyId.eq(survey_id))
@@ -701,19 +771,34 @@ fn filtered_responses(
     if let Some(to) = range.to {
         query = query.filter(response::Column::SubmittedAt.lt(to));
     }
+    match channel {
+        ChannelFilter::All => {}
+        ChannelFilter::Direct => {
+            query = query.filter(response::Column::Channel.is_null());
+        }
+        ChannelFilter::Named(name) => {
+            query = query.filter(response::Column::Channel.eq(name.as_str()));
+        }
+    }
+    if let Some(outcome) = outcome {
+        query = query.filter(response::Column::Outcome.eq(outcome));
+    }
     query
 }
 
 /// 键集分页读取导出行：时间与回执同时比较，避免同一微秒内的记录被跳过或重复。
+#[allow(clippy::too_many_arguments)]
 async fn fetch_export_batch(
     db: &impl ConnectionTrait,
     survey_id: Uuid,
     version_id: Uuid,
     range: &TimeRange,
+    channel: &ChannelFilter,
+    outcome: Option<Outcome>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u64,
 ) -> AppResult<Vec<StoredResponseRow>> {
-    let mut query = filtered_responses(survey_id, version_id, range)
+    let mut query = filtered_responses(survey_id, version_id, range, channel, outcome)
         .select_only()
         .columns(STORED_COLUMNS);
     if let Some((submitted_at, id)) = after {
@@ -736,13 +821,14 @@ async fn fetch_export_batch(
         .await?)
 }
 
-/// 已解码的一条答卷：答案、持久化三态与流程终点。
+/// 已解码的一条答卷：答案、持久化三态、流程终点与分发渠道。
 pub(crate) struct SnapshotRow {
     pub(crate) receipt_id: Uuid,
     pub(crate) submitted_at: DateTime<Utc>,
     pub(crate) answers: BTreeMap<Uuid, Value>,
     pub(crate) question_states: BTreeMap<Uuid, AnswerState>,
     pub(crate) outcome: Outcome,
+    pub(crate) channel: Option<String>,
 }
 
 fn snapshot_row(stored: StoredResponseRow) -> AppResult<SnapshotRow> {
@@ -752,6 +838,7 @@ fn snapshot_row(stored: StoredResponseRow) -> AppResult<SnapshotRow> {
         answers: serde_json::from_value(stored.answers)?,
         question_states: serde_json::from_value(stored.question_states)?,
         outcome: stored.outcome,
+        channel: stored.channel,
     })
 }
 
@@ -759,12 +846,15 @@ fn decode_rows(stored: Vec<StoredResponseRow>) -> AppResult<Vec<SnapshotRow>> {
     stored.into_iter().map(snapshot_row).collect()
 }
 
-/// 统计响应的固定部分：总数、按上海自然日的趋势与逐题统计。
+/// 统计响应的固定部分：总数、完成/甄别率、分日双序列趋势、渠道聚合与逐题统计。
 pub(crate) struct ReportStatistics {
     pub(crate) total_count: u64,
     pub(crate) complete_count: u64,
     pub(crate) screen_out_count: u64,
+    pub(crate) completion_rate: Option<f64>,
+    pub(crate) screen_out_rate: Option<f64>,
     pub(crate) trend: Vec<DailyCount>,
+    pub(crate) channels: Vec<ChannelCount>,
     pub(crate) questions: Vec<QuestionStatistics>,
 }
 
@@ -772,37 +862,82 @@ pub(crate) fn summarize_report(
     document: &Document,
     rows: &[SnapshotRow],
 ) -> AppResult<ReportStatistics> {
-    let mut dates = BTreeMap::new();
+    let mut dates = BTreeMap::<NaiveDate, (u64, u64)>::new();
+    let mut channel_buckets = BTreeMap::<Option<String>, (u64, u64)>::new();
     let mut complete: Vec<&SnapshotRow> = Vec::new();
     let mut screen_out_count = 0u64;
     for row in rows {
-        // 趋势按全部正式提交（含筛选结束）统计，与 total_count 一致。
-        *dates
+        // 趋势与渠道聚合均覆盖全部正式提交（含筛选结束），与 total_count 一致。
+        let day = dates
             .entry(
                 row.submitted_at
                     .with_timezone(&SHANGHAI_OFFSET)
                     .date_naive(),
             )
-            .or_insert(0) += 1;
+            .or_insert((0, 0));
+        let channel = channel_buckets.entry(row.channel.clone()).or_insert((0, 0));
         match row.outcome {
-            Outcome::Complete => complete.push(row),
-            Outcome::ScreenOut => screen_out_count += 1,
+            Outcome::Complete => {
+                day.0 += 1;
+                channel.0 += 1;
+                complete.push(row);
+            }
+            Outcome::ScreenOut => {
+                day.1 += 1;
+                channel.1 += 1;
+                screen_out_count += 1;
+            }
         }
     }
     let complete_count = complete.len() as u64;
+    let total_count = complete_count + screen_out_count;
+    let (completion_rate, screen_out_rate) = if total_count > 0 {
+        (
+            Some(complete_count as f64 / total_count as f64),
+            Some(screen_out_count as f64 / total_count as f64),
+        )
+    } else {
+        (None, None)
+    };
+    let mut channels: Vec<ChannelCount> = channel_buckets
+        .into_iter()
+        .map(
+            |(channel, (complete_count, screen_out_count))| ChannelCount {
+                channel,
+                total_count: complete_count + screen_out_count,
+                complete_count,
+                screen_out_count,
+            },
+        )
+        .collect();
+    // 按总提交数降序排列，同计数下按渠道名字典序保持稳定输出。
+    channels.sort_by(|left, right| {
+        right
+            .total_count
+            .cmp(&left.total_count)
+            .then_with(|| left.channel.cmp(&right.channel))
+    });
     let questions = document
         .questions
         .iter()
         .map(|question| summarize_complete_question(question, &complete))
         .collect::<AppResult<Vec<_>>>()?;
     Ok(ReportStatistics {
-        total_count: complete_count + screen_out_count,
+        total_count,
         complete_count,
         screen_out_count,
+        completion_rate,
+        screen_out_rate,
         trend: dates
             .into_iter()
-            .map(|(date, count)| DailyCount { date, count })
+            .map(|(date, (complete_count, screen_out_count))| DailyCount {
+                date,
+                count: complete_count + screen_out_count,
+                complete_count,
+                screen_out_count,
+            })
             .collect(),
+        channels,
         questions,
     })
 }
@@ -1051,6 +1186,7 @@ pub(crate) fn encode_csv_rows(
             row.receipt_id.hyphenated().encode_lower(&mut id_buf),
         )?;
         write_cell(&mut writer, outcome_text(row.outcome))?;
+        write_cell(&mut writer, row.channel.as_deref().unwrap_or(""))?;
         write_cell(&mut writer, &version_id)?;
         write_cell(&mut writer, &version_number)?;
         let timestamp = row

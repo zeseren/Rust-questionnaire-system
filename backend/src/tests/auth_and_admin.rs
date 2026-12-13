@@ -323,24 +323,28 @@ fn admin_list_filters_accept_title_status_takedown_and_audit_conditions() {
     assert!(serde_json::from_str::<AuditFilters>(r#"{"action":"launch_missile"}"#).is_err());
 }
 
-/// 治理列表按到期时间物化状态并保留字段
+/// 治理列表按到期时间与满额上限物化状态并保留字段
 #[test]
 fn admin_list_materializes_status_by_deadline_and_preserves_fields() {
     let now = Utc::now();
     let 到期 = now - Duration::seconds(1);
     let 编号 = Uuid::new_v4();
     let 所有者 = Uuid::new_v4();
-    let 行 = |status: SurveyStatus, deadline| SurveyRow {
-        id: 编号,
-        owner_id: 所有者,
-        title: "治理标题".to_owned(),
-        status,
-        taken_down: true,
-        deadline,
-        current_version_id: Some(Uuid::new_v4()),
+    let 行 = |status: SurveyStatus, deadline, max_responses: Option<i32>, complete_count: i32| {
+        SurveyRow {
+            id: 编号,
+            owner_id: 所有者,
+            title: "治理标题".to_owned(),
+            status,
+            taken_down: true,
+            deadline,
+            max_responses,
+            complete_count,
+            current_version_id: Some(Uuid::new_v4()),
+        }
     };
 
-    let 已到期 = SurveyItem::from_row(行(SurveyStatus::Collecting, Some(到期)), now);
+    let 已到期 = SurveyItem::from_row(行(SurveyStatus::Collecting, Some(到期), None, 0), now);
     assert_eq!(已到期.status, SurveyStatus::Closed, "到期即视为已关闭");
     assert_eq!(已到期.id, 编号);
     assert_eq!(已到期.owner_id, 所有者);
@@ -348,4 +352,7 @@ fn admin_list_materializes_status_by_deadline_and_preserves_fields() {
     assert!(已到期.taken_down);
     assert_eq!(已到期.deadline, Some(到期));
     assert!(已到期.current_version_id.is_some());
+
+    let 已满额 = SurveyItem::from_row(行(SurveyStatus::Collecting, None, Some(10), 10), now);
+    assert_eq!(已满额.status, SurveyStatus::Closed, "满额即视为已关闭");
 }

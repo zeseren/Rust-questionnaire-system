@@ -1,6 +1,7 @@
 //! 公开填写入口：题面只读与新答卷共用回收资格检查，成功重试不重新占用填写次数。
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::{
@@ -10,8 +11,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
-    SqlErr, TransactionTrait, sea_query::LockType,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QuerySelect, Set, SqlErr, TransactionTrait, sea_query::LockType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,13 +24,14 @@ use uuid::{Uuid, Variant, Version};
 use crate::{
     AppState, auth,
     domain::{Answer, Document},
-    entities::{FillingMode, Outcome, response, survey, user},
+    entities::{FillingMode, Outcome, SurveyStatus, response, survey, user},
     error::{AppError, AppResult, ErrorResponse},
     http::{ApiJson, ApiPath},
     repository,
+    security::{self, ClientIp},
 };
 
-/// 公开题面只含当前发布内容及知情提示，不包含发布者账号或草稿。
+/// 公开题面只含当前发布内容及知情提示，不包含发布者账号、草稿或门禁口令。
 #[derive(Serialize, ToSchema)]
 pub(crate) struct PublicSurvey {
     pub survey_id: Uuid,
@@ -37,7 +39,11 @@ pub(crate) struct PublicSurvey {
     pub version_number: i32,
     /// `anonymous` 为公开匿名；`login_once` 为同一账号跨版本仅提交一次。
     pub mode: FillingMode,
+    pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
+    pub max_responses: Option<i32>,
+    /// 仅当配置了 `max_responses` 时返回剩余有效名额；未设上限时为 `null`。
+    pub remaining_responses: Option<i32>,
     /// purpose 是发布者说明的收集目的；文本只能作为普通文本展示。
     #[schema(value_type = Document)]
     pub document: Arc<Document>,
@@ -52,7 +58,13 @@ pub(crate) struct PublicSurveyMeta {
     pub description: String,
     pub purpose: String,
     pub mode: FillingMode,
+    pub open_at: Option<DateTime<Utc>>,
+    pub server_now: DateTime<Utc>,
     pub deadline: Option<DateTime<Utc>>,
+    pub max_responses: Option<i32>,
+    /// 仅当配置了 `max_responses` 时返回剩余有效名额；未设上限时为 `null`。
+    pub remaining_responses: Option<i32>,
+    pub requires_access_code: bool,
     pub privacy: PrivacyNotice,
 }
 
@@ -74,15 +86,20 @@ pub(crate) struct SubmitRequest {
     /// 使用安全随机 UUIDv4 或时间有序 UUIDv7，例如浏览器 crypto.randomUUID()；不要放进 URL 或日志。
     pub idempotency_key: Uuid,
     pub answers: Vec<Answer>,
+    /// 可选轻量分发渠道标签（1..=32 个非控制字符，首尾无空白）。
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
-/// 新提交与重试都只返回状态、回执与流程终点，不回传答案、账号或提交秘密。
+/// 新提交与重试都只返回状态、回执、流程终点与最终展示结束语，不回传答案、账号或提交秘密。
 #[derive(Serialize, ToSchema)]
 pub(crate) struct SubmissionReceipt {
     pub status: SubmissionStatus,
     pub receipt_id: Uuid,
     /// `complete` 为正常完成；`screen_out` 为筛选结束，同样占用了本账号的填写次数。
     pub outcome: Outcome,
+    /// 最终展示结束语（节点自定义文案 > 问卷级 `thank_you` > 系统默认文案）。
+    pub message: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -103,6 +120,7 @@ struct LockedSurvey {
 struct NormalizedPayload<'a> {
     version_id: Uuid,
     answers: &'a BTreeMap<Uuid, Value>,
+    channel: Option<&'a str>,
 }
 
 pub(crate) fn router() -> OpenApiRouter<AppState> {
@@ -119,18 +137,24 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
 /// 读取当前可填写题面。
 ///
 /// `anonymous` 完全忽略 Cookie；`login_once` 要求有效会话且尚未提交。
-/// 已关闭、到期、下架或发布者禁用时不返回题面。隐私提示与 purpose 应在填写前展示。
+/// 未到开放时间、已关闭、到期、满额、下架或发布者禁用时不返回题面；启用门禁口令时须经 `X-Survey-Access-Code` 核验。
+/// 隐私提示与 purpose 应在填写前展示。
 #[utoipa::path(
     get,
     path = "/api/public/surveys/{id}",
     tag = "公开填写",
-    params(("id" = Uuid, Path, description = "问卷编号，不是发布版本编号")),
+    params(
+        ("id" = Uuid, Path, description = "问卷编号，不是发布版本编号"),
+        ("X-Survey-Access-Code" = Option<String>, Header, description = "启用口令门禁时必填，4..=16 位 ASCII 字母或数字")
+    ),
     security((), ("cookieAuth" = [])),
     responses(
         (status = 200, description = "当前可填写版本及隐私提示", body = PublicSurvey),
         (status = 401, description = "登录限次模式的会话无效或账号禁用", body = ErrorResponse),
+        (status = 403, description = "访问口令错误或未提供：invalid_access_code", body = ErrorResponse),
         (status = 404, description = "问卷不存在或不可访问", body = ErrorResponse),
-        (status = 409, description = "回收不可用、填写模式已变或该账号已经提交", body = ErrorResponse),
+        (status = 409, description = "未到开放时间、回收不可用、满额、填写模式已变或该账号已经提交", body = ErrorResponse),
+        (status = 429, description = "口令校验频率超限", body = ErrorResponse),
         (status = 400, description = "路径参数无效：invalid_path", body = ErrorResponse),
         (status = 500, description = "内部错误，不暴露数据库细节", body = ErrorResponse)
     )
@@ -138,9 +162,12 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
 async fn public_survey(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> AppResult<Json<PublicSurvey>> {
-    read_public_survey(&state, &headers, id).await.map(Json)
+    read_public_survey(&state, &headers, client_ip, id)
+        .await
+        .map(Json)
 }
 
 /// 读取公开元信息，供未登录页面展示标题、目的与隐私提示。
@@ -169,11 +196,12 @@ async fn public_survey_meta(
 
 /// 提交完整答卷或重试同一次提交。
 ///
-/// 首次成功返回 201，合法重试返回 200 和原回执（含原始流程终点）。相同作用域中改变版本
-/// 或规范化答案返回 `idempotency_conflict`。题目顺序及多选集合顺序不影响幂等性，但重复题目
-/// 和选项仍会拒绝。成功后的原载荷重试可跨关闭、下架、发布者禁用及版本切换；`login_once`
-/// 仍须验证填写者身份。没有成功记录的旧版本提交返回 `version_changed`；未知版本和非法答案返回
-/// `validation_failed`。`screen_out` 与 `complete` 都是正式记录，共享 `login_once` 的唯一约束。
+/// 首次成功返回 201，合法重试返回 200 和原回执（含原始流程终点与最终结束语）。相同作用域中改变版本、
+/// 渠道或规范化答案返回 `idempotency_conflict`。题目顺序及多选集合顺序不影响幂等性，但重复题目
+/// 和选项仍会拒绝。成功后的原载荷重试可跨关闭、满额、口令变更、下架、发布者禁用及版本切换；`login_once`
+/// 仍须验证填写者身份。没有成功记录的旧版本提交返回 `version_changed`；未知版本、非法渠道和非法答案返回
+/// `validation_failed`。`screen_out` 与 `complete` 都是正式记录，共享 `login_once` 的唯一约束；
+/// 仅 `complete` 计入有效份数上限 `max_responses`，达到上限时同事务自动置为 `closed`。
 /// 可选 `X-Expected-Account` 仅用于在 Cookie 认证后核对浏览器冻结的账号；缺失时保持旧行为，
 /// 不一致或格式非法返回 `409 account_changed`，不查询回执、不写入任何数据。
 #[utoipa::path(
@@ -182,7 +210,8 @@ async fn public_survey_meta(
     tag = "公开填写",
     params(
         ("id" = Uuid, Path, description = "问卷编号"),
-        ("X-Expected-Account" = Option<Uuid>, Header, description = "浏览器冻结的原提交账号；仅在 Cookie 认证后核对，不作为身份来源，匿名填写不传")
+        ("X-Expected-Account" = Option<Uuid>, Header, description = "浏览器冻结的原提交账号；仅在 Cookie 认证后核对，不作为身份来源，匿名填写不传"),
+        ("X-Survey-Access-Code" = Option<String>, Header, description = "启用口令门禁时必填，4..=16 位 ASCII 字母或数字")
     ),
     request_body = SubmitRequest,
     security((), ("cookieAuth" = [])),
@@ -191,22 +220,23 @@ async fn public_survey_meta(
         (status = 200, description = "相同规范化载荷的成功重试，返回原回执", body = SubmissionReceipt),
         (status = 400, description = "路径参数或 JSON 结构无效：invalid_path、invalid_json", body = ErrorResponse),
         (status = 401, description = "登录限次模式的会话无效或账号禁用", body = ErrorResponse),
-        (status = 403, description = "跨站状态变更被拒绝", body = ErrorResponse),
+        (status = 403, description = "跨站状态变更被拒绝或访问口令错误（invalid_access_code）", body = ErrorResponse),
         (status = 404, description = "问卷不存在或不可访问", body = ErrorResponse),
-        (status = 409, description = "idempotency_conflict、version_changed、already_submitted、account_changed 或回收不可用", body = ErrorResponse),
+        (status = 409, description = "idempotency_conflict、version_changed、already_submitted、account_changed、not_yet_open、quota_reached 或回收不可用", body = ErrorResponse),
         (status = 413, description = "请求体超过限制", body = ErrorResponse),
-        (status = 422, description = "非 UUIDv4/UUIDv7 秘密、未知版本或答案校验失败；题目错误含 question_id", body = ErrorResponse),
-        (status = 429, description = "提交频率超限", body = ErrorResponse),
+        (status = 422, description = "非 UUIDv4/UUIDv7 秘密、非法渠道、未知版本或答案校验失败；题目错误含 question_id", body = ErrorResponse),
+        (status = 429, description = "提交或口令校验频率超限", body = ErrorResponse),
         (status = 500, description = "内部错误；未成功提交时不会占用填写次数", body = ErrorResponse)
     )
 )]
 async fn submit(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     ApiJson(request): ApiJson<SubmitRequest>,
 ) -> AppResult<(StatusCode, Json<SubmissionReceipt>)> {
-    let (status, receipt) = submit_response(&state, &headers, id, request).await?;
+    let (status, receipt) = submit_response(&state, &headers, client_ip, id, request).await?;
     Ok((status, Json(receipt)))
 }
 
@@ -214,9 +244,17 @@ async fn submit(
 async fn read_public_survey(
     state: &AppState,
     headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
     id: Uuid,
 ) -> AppResult<PublicSurvey> {
-    let (survey, version) = load_public_survey(state, id).await?;
+    let now = repository::now_micros();
+    let (survey, version) = load_public_survey(state, id, now).await?;
+    // 未到定时开放时间直接拒绝，避免提前抓包读取题目内容。
+    ensure_open(survey.open_at, now)?;
+    if let Some(expected_hash) = survey.access_code_hash.as_deref() {
+        security::admit_access_code(&state.limits, client_ip, id)?;
+        verify_access_code_header(headers, id, expected_hash)?;
+    }
     let mode = survey.mode.unwrap_or(FillingMode::Anonymous);
     // anonymous 与尚未设置的模式完全不解释 Cookie；只有 login_once 才要求有效会话。
     if mode == FillingMode::LoginOnce {
@@ -228,15 +266,23 @@ async fn read_public_survey(
         version_id: version.id,
         version_number: version.number,
         mode,
+        open_at: survey.open_at,
         deadline: survey.deadline,
+        max_responses: survey.max_responses,
+        remaining_responses: repository::remaining_responses(
+            survey.max_responses,
+            survey.complete_count,
+        ),
         document: version.prepared.document_arc(),
         privacy: privacy_notice(mode),
     })
 }
 
-/// 元信息读取与题面读取共用同一套回收资格检查，但从不解释 Cookie。
+/// 元信息读取与题面读取共用同一套回收资格检查，但从不解释 Cookie 且免口令；
+/// `open_at > now` 时正常返回 200，供前端以 `server_now` 校准倒计时。
 async fn read_public_survey_meta(state: &AppState, id: Uuid) -> AppResult<PublicSurveyMeta> {
-    let (survey, version) = load_public_survey(state, id).await?;
+    let now = repository::now_micros();
+    let (survey, version) = load_public_survey(state, id, now).await?;
     let mode = survey.mode.unwrap_or(FillingMode::Anonymous);
     // 标题、说明与目的来自不可变的当前发布版本，不是仍可编辑的草稿。
     let document = version.prepared.document();
@@ -246,7 +292,15 @@ async fn read_public_survey_meta(state: &AppState, id: Uuid) -> AppResult<Public
         description: document.description.clone(),
         purpose: document.purpose.clone(),
         mode,
+        open_at: survey.open_at,
+        server_now: now,
         deadline: survey.deadline,
+        max_responses: survey.max_responses,
+        remaining_responses: repository::remaining_responses(
+            survey.max_responses,
+            survey.complete_count,
+        ),
+        requires_access_code: survey.access_code_hash.is_some(),
         privacy: privacy_notice(mode),
     })
 }
@@ -266,6 +320,7 @@ async fn publisher_disabled(db: &impl ConnectionTrait, owner_id: Uuid) -> AppRes
 async fn load_public_survey(
     state: &AppState,
     id: Uuid,
+    now: DateTime<Utc>,
 ) -> AppResult<(repository::SurveyMetaRow, Arc<repository::PublishedVersion>)> {
     // 元数据投影不包含 1 MiB 草稿；题面来自不可变的发布版本。
     let survey = survey::Entity::find_by_id(id)
@@ -284,8 +339,10 @@ async fn load_public_survey(
     repository::ensure_collecting(
         survey.status,
         survey.deadline,
+        survey.max_responses,
+        survey.complete_count,
         survey.taken_down,
-        Utc::now(),
+        now,
     )?;
     let version_id = survey
         .current_version_id
@@ -299,10 +356,12 @@ async fn load_public_survey(
 async fn submit_response(
     state: &AppState,
     headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
     id: Uuid,
     request: SubmitRequest,
 ) -> AppResult<(StatusCode, SubmissionReceipt)> {
     validate_idempotency_key(request.idempotency_key)?;
+    validate_channel(request.channel.as_deref())?;
     // 只保存秘密的 SHA-256；UUID 的文本大小写、连字符格式不会改变其身份。
     let key_hash = auth::hash_secret_bytes(request.idempotency_key.as_bytes());
     let locked = lock_public_survey(state, headers, id).await?;
@@ -316,10 +375,16 @@ async fn submit_response(
         return Err(idempotency_conflict());
     }
 
-    let submitted_at = Utc::now();
+    let submitted_at = repository::now_micros();
     if previous.is_none() {
-        // 必须在取得问卷锁之后读取时间；成功重试不再检查新提交的回收资格。
+        // 必须在取得问卷排他锁之后读取时间；成功重试跳过口令、开放时间、截止与配额拦截。
         ensure_available(&locked, submitted_at)?;
+        if let Some(expected_hash) = locked.survey.access_code_hash.as_deref()
+            && verify_access_code_header(headers, id, expected_hash).is_err()
+        {
+            security::admit_access_code(&state.limits, client_ip, id)?;
+            return Err(invalid_access_code());
+        }
         if let Some(respondent_id) = locked.respondent_id {
             ensure_not_submitted(&locked.tx, id, respondent_id).await?;
         }
@@ -337,18 +402,27 @@ async fn submit_response(
     // 历史版本不可变：旧版本重试仍按旧规则规范化；有逻辑时从入口重建路径，
     // 只有已校验且适用的答案进入下游条件，客户端不能指定可信历史或可见题目。
     // 加载版本时已编译规则与流程，提交校验直接复用同一份编译结果。
-    // 一次求值同时得到规范化答案、三态与终点：筛选结束与正常完成都落库。
+    // 一次求值同时得到规范化答案、三态、终点与节点结束语：筛选结束与正常完成都落库。
     let evaluated = published.prepared.evaluate_submission(request.answers)?;
     let outcome = Outcome::from(evaluated.outcome);
-    let payload_hash = submission_payload_hash(request.version_id, &evaluated.answers)?;
+    let message = resolve_end_message(
+        evaluated.end_message.as_deref(),
+        outcome,
+        &published.prepared.document().thank_you,
+    );
+    let payload_hash = submission_payload_hash(
+        request.version_id,
+        &evaluated.answers,
+        request.channel.as_deref(),
+    )?;
     if let Some(previous) = previous {
-        let receipt = replay_receipt(previous, &payload_hash)?;
+        let receipt = replay_receipt(previous, &payload_hash, message)?;
         locked.tx.commit().await?;
         return Ok((StatusCode::OK, receipt));
     }
 
     let receipt_id = Uuid::now_v7();
-    // 一条记录同时存完整答案、三态、终点与幂等指纹；数据库还约束同问卷账号唯一，
+    // 一条记录同时存完整答案、三态、终点、渠道与幂等指纹；数据库还约束同问卷账号唯一，
     // 跨版本同样限次，筛选结束与正常完成共享这条唯一约束。
     // 不使用 upsert：失败不得覆盖答案、占用次数或修改已有成功记录。
     let answers_json = serde_json::Value::Object(
@@ -369,12 +443,30 @@ async fn submit_response(
         answers: Set(answers_json),
         outcome: Set(outcome),
         question_states: Set(serde_json::to_value(evaluated.question_states)?),
+        channel: Set(request.channel),
         submitted_at: Set(submitted_at),
     })
     .exec_without_returning(&locked.tx)
     .await;
     match inserted {
         Ok(_) => {
+            if outcome == Outcome::Complete {
+                let (next_complete, auto_close) = next_quota_state(
+                    locked.survey.max_responses,
+                    locked.survey.complete_count,
+                    outcome,
+                )?;
+                let mut update = survey::ActiveModel {
+                    id: Set(id),
+                    complete_count: Set(next_complete),
+                    ..Default::default()
+                };
+                if auto_close {
+                    update.status = Set(SurveyStatus::Closed);
+                    update.updated_at = Set(submitted_at);
+                }
+                update.update_without_returning(&locked.tx).await?;
+            }
             locked.tx.commit().await?;
             Ok((
                 StatusCode::CREATED,
@@ -382,15 +474,16 @@ async fn submit_response(
                     status: SubmissionStatus::Submitted,
                     receipt_id,
                     outcome,
+                    message,
                 },
             ))
         }
         // 前置查询之后可能有并发提交抢先落库：PostgreSQL 事务已中止，不能继续使用，
-        // 回滚后从连接池重新判定幂等重放与登录限次。
+        // 此时尚未更新 surveys.complete_count，回滚后从连接池重新判定幂等重放与登录限次。
         Err(error) => match error.sql_err() {
             Some(SqlErr::UniqueConstraintViolation(_)) => {
                 locked.tx.rollback().await?;
-                resolve_insert_conflict(state, id, &scope, &key_hash, &payload_hash).await
+                resolve_insert_conflict(state, id, &scope, &key_hash, &payload_hash, message).await
             }
             _ => Err(AppError::from(error)),
         },
@@ -404,10 +497,11 @@ async fn resolve_insert_conflict(
     scope: &str,
     key_hash: &str,
     payload_hash: &str,
+    message: String,
 ) -> AppResult<(StatusCode, SubmissionReceipt)> {
     match find_previous(&state.db, survey_id, scope, key_hash).await? {
         Some(previous) => {
-            replay_receipt(previous, payload_hash).map(|receipt| (StatusCode::OK, receipt))
+            replay_receipt(previous, payload_hash, message).map(|receipt| (StatusCode::OK, receipt))
         }
         None => Err(already_submitted()),
     }
@@ -438,6 +532,7 @@ async fn find_previous(
 pub(crate) fn replay_receipt(
     (receipt_id, _, original_hash, original_outcome): (Uuid, Uuid, String, Outcome),
     payload_hash: &str,
+    message: String,
 ) -> AppResult<SubmissionReceipt> {
     if original_hash != payload_hash {
         return Err(idempotency_conflict());
@@ -446,12 +541,103 @@ pub(crate) fn replay_receipt(
         status: SubmissionStatus::Submitted,
         receipt_id,
         outcome: original_outcome,
+        message,
     })
 }
 
 /// 浏览器声明的「冻结提交账号」。它只在 Cookie 认证得到真实身份后做一致性核对，
 /// 绝不能作为身份来源，也不能让匿名提交获得账号作用域。
 const EXPECTED_ACCOUNT_HEADER: &str = "x-expected-account";
+/// 访问口令门禁请求头；仅做常量时间摘要核对，绝不落库或写入 Cookie。
+const ACCESS_CODE_HEADER: &str = "x-survey-access-code";
+
+/// 定时开放检查：当前时刻早于 `open_at` 时拒绝访问题面与提交。
+pub(crate) fn ensure_open(open_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> AppResult<()> {
+    if open_at.is_some_and(|open| now < open) {
+        return Err(AppError::conflict("not_yet_open", "问卷尚未到达开放时间"));
+    }
+    Ok(())
+}
+
+/// 常量时间核对 `X-Survey-Access-Code` 请求头；缺失、重复或不匹配均返回 403。
+pub(crate) fn verify_access_code_header(
+    headers: &HeaderMap,
+    survey_id: Uuid,
+    expected_hash: &str,
+) -> AppResult<()> {
+    let mut values = headers.get_all(ACCESS_CODE_HEADER).iter();
+    let provided = match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    };
+    match provided {
+        Some(code) if security::verify_access_code(survey_id, code, expected_hash) => Ok(()),
+        _ => Err(invalid_access_code()),
+    }
+}
+
+pub(crate) fn invalid_access_code() -> AppError {
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "invalid_access_code",
+        "访问口令错误或未提供",
+    )
+}
+
+/// 渠道标签边界校验：1..=32 个 Unicode 标量值、首尾无空白、无控制字符。
+pub(crate) fn validate_channel(channel: Option<&str>) -> AppResult<()> {
+    let Some(raw) = channel else {
+        return Ok(());
+    };
+    let count = raw.chars().take(33).count();
+    if !(1..=32).contains(&count) {
+        return Err(AppError::validation("渠道标识长度须为 1—32 个字符"));
+    }
+    if raw.trim() != raw {
+        return Err(AppError::validation("渠道标识首尾不能包含空白字符"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::validation("渠道标识不能包含控制字符"));
+    }
+    Ok(())
+}
+
+/// 最终展示结束语：优先取节点自定义结束语（非空），再回退到问卷 `thank_you`（仅 complete）或默认文案。
+pub(crate) fn resolve_end_message(
+    end_message: Option<&str>,
+    outcome: Outcome,
+    thank_you: &str,
+) -> String {
+    if let Some(custom) = end_message.filter(|text| !text.is_empty()) {
+        return custom.to_owned();
+    }
+    match outcome {
+        Outcome::Complete => {
+            if !thank_you.is_empty() {
+                thank_you.to_owned()
+            } else {
+                "感谢填写，您的答卷已提交".to_owned()
+            }
+        }
+        Outcome::ScreenOut => "感谢您的参与，根据您的回答本次调查已结束".to_owned(),
+    }
+}
+
+/// 根据本次提交结果计算新的有效完成计数与是否触发满额自动关闭。
+pub(crate) fn next_quota_state(
+    max_responses: Option<i32>,
+    complete_count: i32,
+    outcome: Outcome,
+) -> AppResult<(i32, bool)> {
+    if outcome != Outcome::Complete {
+        return Ok((complete_count, false));
+    }
+    let next_complete = complete_count
+        .checked_add(1)
+        .ok_or_else(|| AppError::internal("有效完成样本计数溢出"))?;
+    let auto_close = max_responses.is_some_and(|limit| next_complete >= limit);
+    Ok((next_complete, auto_close))
+}
 
 /// 幂等作用域：匿名固定为 `anonymous`，即使请求恰好携带登录 Cookie 也不采集用户 ID。
 pub(crate) fn submission_scope(respondent_id: Option<Uuid>) -> String {
@@ -499,12 +685,11 @@ async fn lock_public_survey(
     id: Uuid,
 ) -> AppResult<LockedSurvey> {
     let tx = state.db.begin().await?;
-    // 共享锁读取元数据行：与关闭/下架等写操作互斥，并发提交之间不互相阻塞。
-    // 提交路径只读问卷行；到期由 `ensure_collecting` 按截止时间推导，不在此物化。
+    // 排他行锁读取元数据行：与关闭、下架及并发提交串行，原子校验配额并更新 complete_count 防超发。
     let survey = survey::Entity::find_by_id(id)
         .select_only()
         .columns(repository::survey_meta_columns())
-        .lock(LockType::Share)
+        .lock(LockType::Update)
         .into_model::<repository::SurveyMetaRow>()
         .one(&tx)
         .await?
@@ -534,9 +719,12 @@ fn ensure_available(locked: &LockedSurvey, now: DateTime<Utc>) -> AppResult<()> 
     repository::ensure_collecting(
         locked.survey.status,
         locked.survey.deadline,
+        locked.survey.max_responses,
+        locked.survey.complete_count,
         locked.survey.taken_down,
         now,
-    )
+    )?;
+    ensure_open(locked.survey.open_at, now)
 }
 
 async fn ensure_not_submitted(
@@ -587,16 +775,18 @@ impl std::io::Write for HashWriter {
     }
 }
 
-/// 规范化载荷的稳定摘要：同一版本与同一规范化答案必然得到同一哈希。
+/// 规范化载荷的稳定摘要：同一版本、渠道与规范化答案必然得到同一哈希。
 ///
 /// 直接流式写入 SHA-256，避免先把整份载荷序列化成中间字节缓冲。
 pub(crate) fn submission_payload_hash(
     version_id: Uuid,
     answers: &BTreeMap<Uuid, Value>,
+    channel: Option<&str>,
 ) -> AppResult<String> {
     let payload = NormalizedPayload {
         version_id,
         answers,
+        channel,
     };
     let mut hasher = HashWriter(Sha256::new());
     serde_json::to_writer(&mut hasher, &payload)?;

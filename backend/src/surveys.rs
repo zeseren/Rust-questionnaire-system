@@ -10,8 +10,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use sea_orm::{
     AccessMode, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction,
-    EntityTrait, FromQueryResult, IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, Statement, TransactionOptions, TransactionTrait,
+    EntityTrait, ExprTrait, FromQueryResult, IsolationLevel, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
@@ -29,6 +29,7 @@ use crate::{
     error::{AppError, AppResult, ErrorResponse},
     http::{ApiJson, ApiPath, ApiQuery, Page, Pagination},
     repository::{self, SurveyMetaRow},
+    security,
 };
 
 pub(crate) use crate::entities::{FillingMode, SurveyStatus};
@@ -58,24 +59,40 @@ pub(crate) struct PublishSurvey {
     pub revision: i64,
 }
 
-/// 局部修改回收设置：deadline 省略保留原值，null 清空，时间值替换。
+/// 有效回收份数上限的最大允许值。
+pub(crate) const MAX_RESPONSES_LIMIT: i32 = 1_000_000;
+
+/// 局部修改回收设置：字段省略保留原值，null 清空对应配置，非空值替换。
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CollectionSettings {
     /// 首次发布前必须选定；发布后只能传原模式，不能更换。
     pub mode: Option<FillingMode>,
+    /// 定时开放时间（RFC 3339），服务端按 UTC 比较；必须早于截止时间。
+    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    #[schema(value_type = Option<DateTime<Utc>>)]
+    pub open_at: Option<Option<DateTime<Utc>>>,
     /// RFC 3339 时间，服务端按 UTC 比较；到期后调整不会自动恢复回收。
-    #[serde(default, deserialize_with = "deserialize_deadline")]
+    #[serde(default, deserialize_with = "deserialize_tri_state")]
     #[schema(value_type = Option<DateTime<Utc>>)]
     pub deadline: Option<Option<DateTime<Utc>>>,
+    /// 有效回收份数上限（1..=1_000_000）；仅统计 complete 样本，null 表示不限份数。
+    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    #[schema(value_type = Option<i32>)]
+    pub max_responses: Option<Option<i32>>,
+    /// 访问口令（4..=16 位 ASCII 字母或数字）；服务端只存 SHA-256 摘要，绝不回显明文。
+    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    #[schema(value_type = Option<String>)]
+    pub access_code: Option<Option<String>>,
 }
 
-// 普通 Option 会混淆“没有这个字段”和 null，所以只为 PATCH 的 deadline 保留三态。
-fn deserialize_deadline<'de, D>(deserializer: D) -> Result<Option<Option<DateTime<Utc>>>, D::Error>
+// 普通 Option 会混淆“没有这个字段”和 null，所以 PATCH 的可清空字段统一保留三态。
+fn deserialize_tri_state<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
+    T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    Option::<DateTime<Utc>>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,13 +104,17 @@ pub(crate) struct SurveyFilters {
     pub(crate) pagination: Pagination,
 }
 
-/// 管理详情不暴露数据库 Entity，也不包含任何答卷或账号认证信息。
+/// 管理详情不暴露数据库 Entity，也不包含任何答卷、账号认证或门禁口令明文/摘要。
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct SurveyDetail {
     pub id: Uuid,
     pub status: SurveyStatus,
     pub mode: Option<FillingMode>,
+    pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
+    pub max_responses: Option<i32>,
+    pub complete_count: i32,
+    pub has_access_code: bool,
     pub taken_down: bool,
     pub revision: i64,
     pub current_version_id: Option<Uuid>,
@@ -108,7 +129,11 @@ pub(crate) struct SurveySummary {
     pub title: String,
     pub status: SurveyStatus,
     pub mode: Option<FillingMode>,
+    pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
+    pub max_responses: Option<i32>,
+    pub complete_count: i32,
+    pub has_access_code: bool,
     pub taken_down: bool,
     pub revision: i64,
     pub current_version_id: Option<Uuid>,
@@ -149,7 +174,11 @@ struct SurveyListRow {
     title: String,
     status: SurveyStatus,
     mode: Option<FillingMode>,
+    open_at: Option<DateTime<Utc>>,
     deadline: Option<DateTime<Utc>>,
+    max_responses: Option<i32>,
+    complete_count: i32,
+    access_code_hash: Option<String>,
     taken_down: bool,
     revision: i64,
     current_version_id: Option<Uuid>,
@@ -259,8 +288,13 @@ async fn counts(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
 // 单条聚合避免为首页发出四次 COUNT；`$2` 是读取时刻，与 `SurveyStatus::effective` 口径一致。
 const COUNTS_SQL: &str = r#"SELECT
     count(*) FILTER (WHERE "status" = 'unpublished') AS unpublished,
-    count(*) FILTER (WHERE "status" = 'collecting' AND ("deadline" IS NULL OR "deadline" > $2)) AS collecting,
-    count(*) FILTER (WHERE "status" = 'closed' OR ("status" = 'collecting' AND "deadline" <= $2)) AS closed,
+    count(*) FILTER (WHERE "status" = 'collecting'
+        AND ("deadline" IS NULL OR "deadline" > $2)
+        AND ("max_responses" IS NULL OR "complete_count" < "max_responses")) AS collecting,
+    count(*) FILTER (WHERE "status" = 'closed'
+        OR ("status" = 'collecting'
+            AND ("deadline" <= $2
+                OR ("max_responses" IS NOT NULL AND "complete_count" >= "max_responses")))) AS closed,
     count(*) FILTER (WHERE "status" = 'archived') AS archived
 FROM "surveys"
 WHERE "owner_id" = $1"#;
@@ -454,10 +488,10 @@ async fn publish(
     Ok((status, Json(result)))
 }
 
-/// 设置填写模式或调整截止时间
+/// 设置填写模式、定时开放、截止时间、有效份数上限与访问口令
 ///
-/// 先记录旧截止时间已经到期的事实，再应用新截止时间；延后或清空截止不会自动恢复回收。
-/// 填写模式在首次发布后永久冻结。
+/// 先记录旧截止时间或旧上限已触发关闭的事实，再应用新配置；延后截止或扩容上限不会自动恢复回收。
+/// 填写模式在首次发布后永久冻结；若新上限小于等于当前已完成份数，同事务将回收中问卷置为已关闭。
 #[utoipa::path(
     patch, path = "/api/surveys/{id}/collection", tag = "问卷管理", request_body = CollectionSettings,
     security(("cookieAuth" = [])), params(("id" = Uuid, Path, description = "本人问卷 ID")),
@@ -469,6 +503,7 @@ async fn publish(
         (status = 409, description = "已归档或试图更改已冻结的填写模式", body = ErrorResponse),
         (status = 400, description = "路径或 JSON 格式错误", body = ErrorResponse),
         (status = 413, description = "请求体超过 1 MiB", body = ErrorResponse),
+        (status = 422, description = "定时开放/截止窗口、有效上限或访问口令不合法", body = ErrorResponse),
         (status = 500, description = "服务端错误", body = ErrorResponse)
     )
 )]
@@ -509,7 +544,7 @@ async fn close(
 
 /// 显式恢复已关闭问卷的回收状态
 ///
-/// 截止时间必须为空或晚于服务端当前时间。本操作不清除管理员下架标志。
+/// 截止时间必须为空或晚于服务端当前时间，且有效回收份数不能已达上限。本操作不清除管理员下架标志。
 #[utoipa::path(
     post, path = "/api/surveys/{id}/resume", tag = "问卷管理", security(("cookieAuth" = [])),
     params(("id" = Uuid, Path, description = "本人问卷 ID")),
@@ -518,7 +553,7 @@ async fn close(
         (status = 401, description = "未登录或账号不可用", body = ErrorResponse),
         (status = 403, description = "请求来源未通过 CSRF 检查", body = ErrorResponse),
         (status = 404, description = "资源不存在或不属于当前用户", body = ErrorResponse),
-        (status = 409, description = "不是已关闭问卷、已归档或截止时间已到", body = ErrorResponse),
+        (status = 409, description = "不是已关闭问卷、已归档、截止时间已到或有效份数已达上限", body = ErrorResponse),
         (status = 400, description = "路径参数格式错误", body = ErrorResponse),
         (status = 500, description = "服务端错误", body = ErrorResponse)
     )
@@ -616,7 +651,11 @@ async fn insert_draft(
         owner_id: Set(owner_id),
         status: Set(SurveyStatus::Unpublished),
         mode: Set(None),
+        open_at: Set(None),
         deadline: Set(None),
+        max_responses: Set(None),
+        complete_count: Set(0),
+        access_code_hash: Set(None),
         taken_down: Set(false),
         draft: Set(serde_json::to_value(document)?),
         revision: Set(1),
@@ -632,7 +671,11 @@ async fn insert_draft(
         owner_id,
         status: SurveyStatus::Unpublished,
         mode: None,
+        open_at: None,
         deadline: None,
+        max_responses: None,
+        complete_count: 0,
+        access_code_hash: None,
         taken_down: false,
         revision: 1,
         current_version_id: None,
@@ -641,7 +684,7 @@ async fn insert_draft(
     })
 }
 
-/// 业务状态筛选：到期即视为 closed，与 DTO 的 `effective` 口径一致。
+/// 业务状态筛选：到期或满额即视为 closed，与 DTO 的 `effective` 及 `COUNTS_SQL` 口径一致。
 ///
 /// 本人列表与管理员列表共用同一条件，避免两处筛选语义漂移。
 pub(crate) fn effective_status_condition(status: SurveyStatus, now: DateTime<Utc>) -> Condition {
@@ -652,13 +695,30 @@ pub(crate) fn effective_status_condition(status: SurveyStatus, now: DateTime<Utc
                 Condition::any()
                     .add(survey::Column::Deadline.is_null())
                     .add(survey::Column::Deadline.gt(now)),
+            )
+            .add(
+                Condition::any()
+                    .add(survey::Column::MaxResponses.is_null())
+                    .add(
+                        Expr::col(survey::Column::CompleteCount)
+                            .lt(Expr::col(survey::Column::MaxResponses)),
+                    ),
             ),
         SurveyStatus::Closed => Condition::any()
             .add(survey::Column::Status.eq(SurveyStatus::Closed))
             .add(
                 Condition::all()
                     .add(survey::Column::Status.eq(SurveyStatus::Collecting))
-                    .add(survey::Column::Deadline.lte(now)),
+                    .add(
+                        Condition::any().add(survey::Column::Deadline.lte(now)).add(
+                            Condition::all()
+                                .add(survey::Column::MaxResponses.is_not_null())
+                                .add(
+                                    Expr::col(survey::Column::CompleteCount)
+                                        .gte(Expr::col(survey::Column::MaxResponses)),
+                                ),
+                        ),
+                    ),
             ),
         SurveyStatus::Unpublished | SurveyStatus::Archived => {
             Condition::all().add(survey::Column::Status.eq(status))
@@ -687,7 +747,11 @@ async fn list_surveys(
             survey::Column::Id,
             survey::Column::Status,
             survey::Column::Mode,
+            survey::Column::OpenAt,
             survey::Column::Deadline,
+            survey::Column::MaxResponses,
+            survey::Column::CompleteCount,
+            survey::Column::AccessCodeHash,
             survey::Column::TakenDown,
             survey::Column::Revision,
             survey::Column::CurrentVersionId,
@@ -707,9 +771,15 @@ async fn list_surveys(
         .map(|row| SurveySummary {
             id: row.id,
             title: row.title,
-            status: row.status.effective(row.deadline, now),
+            status: row
+                .status
+                .effective(row.deadline, row.max_responses, row.complete_count, now),
             mode: row.mode,
+            open_at: row.open_at,
             deadline: row.deadline,
+            max_responses: row.max_responses,
+            complete_count: row.complete_count,
+            has_access_code: row.access_code_hash.is_some(),
             taken_down: row.taken_down,
             revision: row.revision,
             current_version_id: row.current_version_id,
@@ -907,13 +977,28 @@ async fn update_collection(
     id: Uuid,
     input: CollectionSettings,
 ) -> AppResult<SurveyDetail> {
-    // 必须在覆盖 deadline 之前执行，否则延期会抹掉“已经到期”的事实。
+    if let Some(max_responses) = input.max_responses {
+        validate_max_responses(max_responses)?;
+    }
+    if let Some(Some(code)) = &input.access_code {
+        validate_access_code(code)?;
+    }
+    // 必须在覆盖 deadline / max_responses 之前执行，否则延期或扩容会抹掉“已经关闭”的事实。
     let (tx, mut meta, now) = repository::begin_owned_survey_write(&state.db, owner_id, id).await?;
     ensure_editable(&meta)?;
     validate_mode_change(meta.current_version_id, meta.mode, input.mode)?;
-    let deadline_changed = input.deadline.is_some();
-    // 两个字段都省略时不写库，也不推进 updated_at；响应直接使用当前元数据。
-    if input.mode.is_some() || input.deadline.is_some() {
+    let next_open_at = input.open_at.unwrap_or(meta.open_at);
+    let next_deadline = input.deadline.unwrap_or(meta.deadline);
+    validate_collection_window(next_open_at, next_deadline)?;
+
+    let any_change = input.mode.is_some()
+        || input.open_at.is_some()
+        || input.deadline.is_some()
+        || input.max_responses.is_some()
+        || input.access_code.is_some();
+    let expiry_recheck = input.deadline.is_some() || input.max_responses.is_some();
+    // 全部字段都省略时不写库，也不推进 updated_at；响应直接使用当前元数据。
+    if any_change {
         let mut active = survey::ActiveModel {
             id: Set(id),
             updated_at: Set(now),
@@ -923,16 +1008,31 @@ async fn update_collection(
             meta.mode = Some(mode);
             active.mode = Set(Some(mode));
         }
+        if let Some(open_at) = input.open_at {
+            meta.open_at = open_at;
+            active.open_at = Set(open_at);
+        }
         if let Some(deadline) = input.deadline {
             meta.deadline = deadline;
             active.deadline = Set(deadline);
+        }
+        if let Some(max_responses) = input.max_responses {
+            meta.max_responses = max_responses;
+            active.max_responses = Set(max_responses);
+        }
+        if let Some(access_code) = input.access_code {
+            let hash = access_code
+                .as_deref()
+                .map(|code| security::hash_access_code(id, code));
+            meta.access_code_hash = hash.clone();
+            active.access_code_hash = Set(hash);
         }
         // 不取回整行：避免把未改动的 1 MiB 草稿经 RETURNING 搬回内存。
         active.update_without_returning(&tx).await?;
         meta.updated_at = now;
     }
-    // 只有写入新截止时间时才可能产生新到期；它永远不会把 closed 改成 collecting。
-    let meta = if deadline_changed {
+    // 写入新截止时间或新上限时可能触发新的到期/满额；它永远不会把 closed 改成 collecting。
+    let meta = if expiry_recheck {
         repository::expire_survey(&tx, meta, now).await?
     } else {
         meta
@@ -958,7 +1058,14 @@ async fn change_status(
 ) -> AppResult<SurveyDetail> {
     let (tx, mut meta, now) = repository::begin_owned_survey_write(&state.db, owner_id, id).await?;
     let current = meta.status;
-    let target = next_collection_status(action, current, meta.deadline, now)?;
+    let target = next_collection_status(
+        action,
+        current,
+        meta.deadline,
+        meta.max_responses,
+        meta.complete_count,
+        now,
+    )?;
     if target != current {
         survey::ActiveModel {
             id: Set(id),
@@ -1024,11 +1131,13 @@ async fn list_versions(
 
 /// 纯状态转移：动作与当前状态的组合决定目标状态或冲突错误，不读写数据库。
 ///
-/// 归档优先于其它规则；未发布问卷不能关闭、恢复或归档；恢复回收还要求截止时间未到。
+/// 归档优先于其它规则；未发布问卷不能关闭、恢复或归档；恢复回收还要求截止时间未到且未满额。
 pub(crate) fn next_collection_status(
     action: CollectionAction,
     current: SurveyStatus,
     deadline: Option<DateTime<Utc>>,
+    max_responses: Option<i32>,
+    complete_count: i32,
     now: DateTime<Utc>,
 ) -> AppResult<SurveyStatus> {
     match (action, current) {
@@ -1048,6 +1157,7 @@ pub(crate) fn next_collection_status(
         }
         (CollectionAction::Resume, SurveyStatus::Closed) => {
             ensure_future_deadline(deadline, now)?;
+            ensure_quota_remaining(max_responses, complete_count)?;
             Ok(SurveyStatus::Collecting)
         }
         (CollectionAction::Resume, SurveyStatus::Collecting) => Err(AppError::conflict(
@@ -1055,6 +1165,55 @@ pub(crate) fn next_collection_status(
             "只有已关闭问卷可以恢复回收",
         )),
     }
+}
+
+/// 定时开放时间与截止时间同时配置时，`open_at` 必须严格早于 `deadline`。
+pub(crate) fn validate_collection_window(
+    open_at: Option<DateTime<Utc>>,
+    deadline: Option<DateTime<Utc>>,
+) -> AppResult<()> {
+    if let (Some(open_at), Some(deadline)) = (open_at, deadline)
+        && open_at >= deadline
+    {
+        return Err(AppError::validation("定时开放时间必须早于截止时间"));
+    }
+    Ok(())
+}
+
+/// 有效回收份数上限须位于 `1..=1_000_000`。
+pub(crate) fn validate_max_responses(max_responses: Option<i32>) -> AppResult<()> {
+    if let Some(limit) = max_responses
+        && !(1..=MAX_RESPONSES_LIMIT).contains(&limit)
+    {
+        return Err(AppError::validation(
+            "有效回收份数上限须在 1 到 1000000 之间",
+        ));
+    }
+    Ok(())
+}
+
+/// 访问口令须为 4..=16 位 ASCII 字母或数字，防止空白、控制字符或弱短码。
+pub(crate) fn validate_access_code(code: &str) -> AppResult<()> {
+    if !(4..=16).contains(&code.len()) || !code.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(AppError::validation(
+            "访问口令须为 4—16 位 ASCII 字母或数字",
+        ));
+    }
+    Ok(())
+}
+
+/// 恢复回收要求仍有剩余有效名额，否则必须先调高或清空回收上限。
+pub(crate) fn ensure_quota_remaining(
+    max_responses: Option<i32>,
+    complete_count: i32,
+) -> AppResult<()> {
+    if max_responses.is_some_and(|limit| complete_count >= limit) {
+        return Err(AppError::conflict(
+            "quota_reached",
+            "有效回收份数已达上限，请先调高或清空回收上限",
+        ));
+    }
+    Ok(())
 }
 
 /// 纯模式冻结检查：首次发布之后只能在请求中重复原模式。
@@ -1116,9 +1275,15 @@ pub(crate) fn survey_detail(
 ) -> SurveyDetail {
     SurveyDetail {
         id: meta.id,
-        status: meta.status.effective(meta.deadline, now),
+        status: meta
+            .status
+            .effective(meta.deadline, meta.max_responses, meta.complete_count, now),
         mode: meta.mode,
+        open_at: meta.open_at,
         deadline: meta.deadline,
+        max_responses: meta.max_responses,
+        complete_count: meta.complete_count,
+        has_access_code: meta.access_code_hash.is_some(),
         taken_down: meta.taken_down,
         revision: meta.revision,
         current_version_id: meta.current_version_id,

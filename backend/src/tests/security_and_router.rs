@@ -497,3 +497,47 @@ async fn all_responses_carry_uniform_security_headers_and_no_cors() {
         );
     }
 }
+
+/// 访问口令限流桶按客户端与问卷独立计数且每分钟二十次
+#[tokio::test]
+async fn access_code_rate_limit_enforces_twenty_per_minute_per_client_and_survey() {
+    let limits = security::Limits::new();
+    let 问卷甲 = Uuid::new_v4();
+    let 问卷乙 = Uuid::new_v4();
+    let 客户端甲 = Some("203.0.113.10".parse().expect("合法 IP"));
+    let 客户端乙 = Some("203.0.113.11".parse().expect("合法 IP"));
+    let 基准 = Instant::now();
+
+    for 次数 in 0..security::ACCESS_CODE_ATTEMPTS_PER_MINUTE {
+        security::admit_access_code_at(&limits, 客户端甲, 问卷甲, 基准)
+            .unwrap_or_else(|_| panic!("第 {} 次口令尝试应在配额内", 次数 + 1));
+    }
+    let 超限 = security::admit_access_code_at(&limits, 客户端甲, 问卷甲, 基准)
+        .expect_err("第 21 次口令尝试必须限流");
+    let (状态, _, body) = error_json(超限).await;
+    assert_eq!(状态, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    security::admit_access_code_at(&limits, 客户端甲, 问卷乙, 基准)
+        .expect("不同问卷拥有独立口令限流桶");
+    security::admit_access_code_at(&limits, 客户端乙, 问卷甲, 基准)
+        .expect("不同客户端拥有独立口令限流桶");
+
+    security::admit_access_code_at(&limits, 客户端甲, 问卷甲, 基准 + Duration::from_secs(60))
+        .expect("满 60 秒后口令限流窗口必须重置");
+}
+
+/// 访问口令哈希按问卷编号加域并常量时间核验
+#[test]
+fn access_code_hash_is_survey_scoped_and_verified() {
+    let 问卷甲 = Uuid::now_v7();
+    let 问卷乙 = Uuid::now_v7();
+    let 摘要甲 = security::hash_access_code(问卷甲, "CS2401");
+    let 摘要乙 = security::hash_access_code(问卷乙, "CS2401");
+    assert_eq!(摘要甲.len(), 64, "SHA-256 十六进制摘要长度必须为 64");
+    assert_ne!(摘要甲, 摘要乙, "不同问卷的相同口令不能产生相同摘要");
+    assert!(security::verify_access_code(问卷甲, "CS2401", &摘要甲));
+    assert!(!security::verify_access_code(问卷甲, "cs2401", &摘要甲));
+    assert!(!security::verify_access_code(问卷乙, "CS2401", &摘要甲));
+    assert!(!security::verify_access_code(问卷甲, "WRONG1", &摘要甲));
+}
