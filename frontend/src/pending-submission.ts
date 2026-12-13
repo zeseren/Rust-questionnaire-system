@@ -6,6 +6,27 @@ import type { FillingMode, Submission } from './types.ts'
 
 const STORAGE_PREFIX = 'wenxu:fill-draft:'
 export const ANONYMOUS_SCOPE = 'anonymous'
+/** 后端允许的最大填答耗时：7 天（毫秒）。 */
+export const MAX_DURATION_MS = 604_800_000
+
+/** 将填答耗时裁剪为合法整数毫秒区间（0..=604_800_000）；非有限或负值归零。 */
+export function clampDurationMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  return Math.min(MAX_DURATION_MS, Math.round(value))
+}
+
+/** 校验不可信存储中的填答耗时字段：必须为 0..=604_800_000 之间的整数毫秒。 */
+export function isValidDurationMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_DURATION_MS
+  )
+}
+
+/** 从本地草稿读回跨刷新累计耗时；缺失或损坏时安全归零，超上限时裁剪。 */
+export function parseStoredDurationMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return clampDurationMs(value)
+}
 
 /** 内存中的冻结提交：`scope` 来自读取时的存储键，而不是载荷内容；访问口令仅驻留内存。 */
 export interface FrozenPending {
@@ -31,7 +52,7 @@ export function pendingKeyFor(surveyId: string, scope: string): string {
 }
 
 /**
- * 从不可信本地存储恢复未决提交：只接受完整 Submission（含合法可选 channel），
+ * 从不可信本地存储恢复未决提交：只接受完整 Submission（含合法可选 channel 与 duration_ms），
  * 并用调用方指定的存储键作用域包装成内存冻结对象。
  */
 export function freezePending(value: unknown, scope: string): FrozenPending | null {
@@ -39,6 +60,9 @@ export function freezePending(value: unknown, scope: string): FrozenPending | nu
   if ('channel' in value && value.channel !== undefined && value.channel !== null) {
     if (typeof value.channel !== 'string' || sanitizeChannel(value.channel) !== value.channel)
       return null
+  }
+  if ('duration_ms' in value && value.duration_ms !== undefined && value.duration_ms !== null) {
+    if (!isValidDurationMs(value.duration_ms)) return null
   }
   return { scope, payload: value }
 }

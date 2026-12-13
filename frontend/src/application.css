@@ -104,6 +104,9 @@ a:hover {
 .mt {
   margin-top: 20px;
 }
+.mt-sm {
+  margin-top: 10px;
+}
 .accent {
   color: var(--accent);
 }
@@ -220,6 +223,12 @@ a:hover {
   color: var(--accent);
   border-color: var(--accent-border);
   border-left-color: var(--accent);
+}
+.notice-amber {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: var(--amber-border);
+  border-left-color: var(--amber);
 }
 .notice p + p {
   margin-top: 7px;
@@ -673,6 +682,12 @@ a:hover {
   border-radius: var(--radius-xs);
   flex-shrink: 0;
 }
+.question-description {
+  margin: -6px 0 16px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
 .required {
   font-family: var(--font-mono);
   color: var(--accent);
@@ -956,6 +971,9 @@ a:hover {
   flex: 1;
   min-width: 150px;
 }
+.duration-custom-field {
+  max-width: 170px;
+}
 .report-summary {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -967,6 +985,10 @@ a:hover {
 .report-summary .metric-value {
   display: block;
   margin-top: 6px;
+}
+.report-summary .metric-value-compact {
+  font-size: 26px;
+  line-height: 1.25;
 }
 .report-summary .metric {
   border-left: 1px solid var(--border-hairline);
@@ -1002,6 +1024,16 @@ a:hover {
   color: var(--amber);
   background: var(--amber-soft);
   border-color: var(--amber-border);
+}
+.metric-badge.is-indigo {
+  color: var(--indigo);
+  background: var(--indigo-soft);
+  border-color: var(--indigo-border);
+}
+.metric-badge.is-neutral {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
 }
 .trend-header {
   display: flex;
@@ -1196,6 +1228,291 @@ a:hover {
 }
 .detail-meta .receipt {
   margin-top: 0;
+}
+.duration-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+/* 双题交叉分析工作区：纸本阶梯热力表、三态漏斗与卡方检验解读 */
+.crosstab-panel {
+  min-width: 0;
+}
+.crosstab-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+.crosstab-select-field {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.crosstab-swap-btn {
+  flex-shrink: 0;
+  min-height: 40px;
+}
+.crosstab-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+.crosstab-section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-bottom: 14px;
+}
+.crosstab-section-head h3 {
+  font-size: 17px;
+}
+.crosstab-funnel-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.crosstab-funnel-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  min-width: 0;
+}
+.crosstab-funnel-item strong {
+  font-size: 22px;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+.crosstab-funnel-item.is-jade {
+  border-left-color: var(--jade);
+}
+.crosstab-funnel-item.is-jade strong {
+  color: var(--jade);
+}
+.crosstab-funnel-item.is-amber {
+  border-left-color: var(--amber);
+}
+.crosstab-funnel-item.is-amber strong {
+  color: var(--amber);
+}
+.crosstab-funnel-item.is-muted {
+  border-left-color: var(--text-muted);
+}
+.crosstab-funnel-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  margin-top: 12px;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+}
+.crosstab-funnel-seg {
+  height: 100%;
+  min-width: 0;
+}
+.crosstab-funnel-seg.is-jade {
+  background: var(--jade);
+}
+.crosstab-funnel-seg.is-muted {
+  background: var(--border-strong);
+}
+.crosstab-funnel-seg.is-amber {
+  background: var(--amber);
+}
+.crosstab-mode-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.crosstab-mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+}
+.crosstab-heat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.heat-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid var(--border-hairline);
+}
+.crosstab-table-wrap {
+  margin-top: 6px;
+}
+.crosstab-table th,
+.crosstab-table td {
+  padding: 10px 12px;
+  vertical-align: middle;
+}
+.crosstab-corner {
+  min-width: 120px;
+}
+.crosstab-row-head {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: normal;
+  min-width: 110px;
+  background: var(--bg-canvas);
+}
+.crosstab-cell,
+.crosstab-foot-cell,
+.crosstab-total-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+.crosstab-cell-main {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.crosstab-cell-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.crosstab-cell.is-heat-0 .crosstab-cell-main {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.is-heat-1 {
+  background: color-mix(in srgb, var(--indigo) 6%, var(--bg-surface));
+}
+.is-heat-2 {
+  background: color-mix(in srgb, var(--indigo) 13%, var(--bg-surface));
+}
+.is-heat-3 {
+  background: color-mix(in srgb, var(--indigo) 22%, var(--bg-surface));
+}
+.is-heat-4 {
+  background: color-mix(in srgb, var(--indigo) 32%, var(--bg-surface));
+}
+.is-heat-5 {
+  background: color-mix(in srgb, var(--indigo) 42%, var(--bg-surface));
+}
+.crosstab-total-col,
+.crosstab-total-cell {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+.crosstab-table tfoot td,
+.crosstab-table tfoot th {
+  border-top: 2px solid var(--border-strong);
+  border-bottom: 0;
+  background: var(--bg-subtle);
+}
+.crosstab-mean-list {
+  display: grid;
+  gap: 14px;
+}
+.crosstab-mean-row {
+  padding: 12px 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+}
+.crosstab-mean-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+.crosstab-mean-label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.crosstab-mean-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.crosstab-mean-track {
+  height: 8px;
+}
+.crosstab-mean-fill.is-top {
+  background: var(--jade);
+}
+.crosstab-mean-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 8px;
+}
+.crosstab-chi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.crosstab-chi-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  min-width: 0;
+}
+.crosstab-chi-metric strong {
+  font-size: 20px;
+  line-height: 1.25;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.crosstab-stars {
+  margin-left: 4px;
+  color: var(--jade);
+  font-size: 14px;
+}
+.crosstab-conclusion {
+  margin-top: 12px;
+  padding: 11px 14px;
+  border-left: 3px solid var(--indigo);
+  border-radius: var(--radius-xs);
+  background: var(--bg-canvas);
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-primary);
 }
 .stat-question {
   margin-top: 18px;
@@ -1483,11 +1800,30 @@ tbody tr:hover {
     padding-inline: 4px;
     margin: 0;
   }
+  .report-summary .metric-duration {
+    grid-column: 1 / -1;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-hairline);
+  }
   .report-summary .metric-value {
     font-size: 22px;
   }
   .report-summary .metric-unit {
     display: inline;
+  }
+  .duration-custom-field {
+    max-width: none;
+  }
+  .crosstab-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .crosstab-swap-btn {
+    width: 100%;
+  }
+  .crosstab-funnel-grid,
+  .crosstab-chi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .countdown-stage {
     padding: 22px 16px;

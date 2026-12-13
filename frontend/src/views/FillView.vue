@@ -10,8 +10,10 @@ import { dateTime, sanitizeChannel, shareLink } from '../format'
 import { decode } from '../json'
 import {
   ANONYMOUS_SCOPE,
+  clampDurationMs,
   draftKeyFor,
   freezePending,
+  parseStoredDurationMs,
   pendingKeyFor,
   scopeFor,
 } from '../pending-submission'
@@ -33,6 +35,8 @@ const initialChannel = sanitizeChannel(route.query.ch)
 /** 本地暂存按问卷与发布版本隔离，换版本后不会把旧输入带到新题面。 */
 interface FillDraft {
   events?: unknown[]
+  /** 跨刷新累计的页面活跃作答耗时（毫秒）。 */
+  duration_ms?: number
 }
 /** 题面载入时的账号快照：草稿与未决提交都只使用这个作用域。 */
 interface LoadedScope {
@@ -70,6 +74,44 @@ const unlocking = ref(false)
 const accessCodeModal = ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let countdownTimer: ReturnType<typeof setInterval> | undefined
+/** 跨刷新或页面隐藏前已累计的作答耗时（毫秒）。 */
+let accumulatedDurationMs = 0
+/** 当前页面可见作答片段的起始高精度时间戳；未就绪或切后台时为 null。 */
+let activeStartAt: number | null = null
+function nowPerf(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now()
+}
+function currentDurationMs(): number {
+  const live = activeStartAt == null ? 0 : Math.max(0, nowPerf() - activeStartAt)
+  return clampDurationMs(accumulatedDurationMs + live)
+}
+function startDurationTimer(baseMs = 0) {
+  accumulatedDurationMs = clampDurationMs(baseMs)
+  activeStartAt =
+    typeof document !== 'undefined' && document.visibilityState === 'hidden' ? null : nowPerf()
+}
+function pauseDurationTimer() {
+  if (activeStartAt == null) return
+  accumulatedDurationMs = currentDurationMs()
+  activeStartAt = null
+}
+function resumeDurationTimer() {
+  if (!survey.value || receipt.value || activeStartAt != null) return
+  activeStartAt = nowPerf()
+}
+function stopDurationTimer() {
+  accumulatedDurationMs = 0
+  activeStartAt = null
+}
+function onVisibilityChange() {
+  if (!survey.value || receipt.value) return
+  if (document.visibilityState === 'hidden') {
+    pauseDurationTimer()
+    writeDraft()
+  } else {
+    resumeDurationTimer()
+  }
+}
 /**
  * 「登录限次」且本次加载时没有会话：先展示上下文与登录引导，不直接撞 401。
  * 显隐只在加载流程与登录成功回调里切换，不随 auth.user 立即隐藏——auth.login 一赋值就
@@ -191,6 +233,7 @@ const replayNotice = computed(() => {
 })
 function replayedDraft(applied: number, total: number) {
   replayed.value = { applied, total }
+  if (total > 0 && applied <= 0) startDurationTimer(0)
 }
 /** 本地存储是浏览器侧的不可信边界：读写失败或内容损坏一律当作“没有”，不打断填写。 */
 function readStored(key: string): unknown {
@@ -216,7 +259,9 @@ function removeStored(key: string) {
 function readDraft(key: string): FillDraft | null {
   const draft = readStored(key)
   if (typeof draft !== 'object' || draft === null || !('events' in draft)) return null
-  return Array.isArray(draft.events) ? { events: draft.events } : null
+  if (!Array.isArray(draft.events)) return null
+  const duration_ms = 'duration_ms' in draft ? parseStoredDurationMs(draft.duration_ms) : 0
+  return { events: draft.events, duration_ms }
 }
 /** 立即写入当前进度；提交成功后回执已存在，不再改写本地暂存。 */
 function writeDraft() {
@@ -228,7 +273,7 @@ function writeDraft() {
     if (!failedReplay) clearDraft()
     return
   }
-  writeStored(draftKey.value, { events })
+  writeStored(draftKey.value, { events, duration_ms: currentDurationMs() })
 }
 function readPending(scope: string): FrozenPending | null {
   // 作用域只来自存储键；本地载荷仍按不可信输入校验，形状完整才冻结。
@@ -243,19 +288,21 @@ function clearDraft() {
   saveTimer = undefined
   if (draftKey.value) removeStored(draftKey.value)
 }
-/** 流程页「清空重填」：同时丢弃已回放的进度，避免下次初始化又被恢复。 */
+/** 流程页「清空重填」：同时丢弃已回放的进度并归零耗时，避免下次初始化又被恢复。 */
 function resetFlowDraft() {
   flowDraft.value = []
   replayed.value = null
+  startDurationTimer(0)
   clearDraft()
 }
-function applyStoredDraft(result: PublicSurvey, scope: string) {
+function applyStoredDraft(result: PublicSurvey, scope: string): number {
   flowDraft.value = []
   replayed.value = null
   const draft = readDraft(draftKeyFor(id, result.version_id, scope))
-  if (!draft?.events?.length) return
+  if (!draft?.events?.length) return 0
   // 只交付事件；是否真正恢复由 FlowFields 的 replayed 事件决定，父端不提前宣告成功。
   flowDraft.value = draft.events
+  return draft.duration_ms ?? 0
 }
 async function proceedAfterOpen() {
   if (!meta.value) return
@@ -266,6 +313,7 @@ async function proceedAfterOpen() {
 }
 async function load() {
   stopCountdown()
+  stopDurationTimer()
   loading.value = true
   error.value = ''
   errorCode.value = ''
@@ -354,7 +402,8 @@ async function loadSurvey(options: { silentLoading?: boolean } = {}) {
     receipt.value = null
     errors.value = {}
     flowAnswered.value = 0
-    applyStoredDraft(result, loadedScope.value.scope)
+    const restoredDurationMs = applyStoredDraft(result, loadedScope.value.scope)
+    startDurationTimer(restoredDurationMs)
     // 未决提交只在版本一致时回放，保证“重试原提交”沿用原来的幂等键。
     const storedPending = readPending(loadedScope.value.scope)
     if (storedPending && storedPending.payload.version_id === result.version_id) {
@@ -399,7 +448,10 @@ function resetFill() {
   flowAnswered.value = 0
   replayed.value = null
   if (flowFields.value) flowFields.value.reset()
-  else flowDraft.value = []
+  else {
+    flowDraft.value = []
+    startDurationTimer(0)
+  }
   clearDraft()
 }
 /** 放弃冻结的未决提交并解锁表单；只在用户明确接受重复提交风险后执行。 */
@@ -469,6 +521,7 @@ async function submit(flowAnswers?: Answer[]) {
     flowAnswers ??= flowFields.value?.submissionAnswers()
     if (!flowAnswers) return
     errors.value = {}
+    const durationMs = currentDurationMs()
     frozen = pending.value = {
       scope: loaded.scope,
       accessCode: accessCode.value || undefined,
@@ -481,6 +534,7 @@ async function submit(flowAnswers?: Answer[]) {
           value: Array.isArray(answer.value) ? [...answer.value] : answer.value,
         })),
         ...(initialChannel ? { channel: initialChannel } : {}),
+        duration_ms: durationMs,
       },
     }
   }
@@ -501,6 +555,7 @@ async function submit(flowAnswers?: Answer[]) {
     if (result.status !== 'submitted')
       throw new ApiError(0, 'invalid_response', '尚未收到完整回执，请重试原提交。')
     receipt.value = result
+    stopDurationTimer()
     pending.value = null
     uncertain.value = false
     accountMismatch.value = false
@@ -579,11 +634,14 @@ onBeforeRouteLeave(() => {
 onMounted(() => {
   load()
   window.addEventListener('beforeunload', leave)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
   stopCountdown()
+  stopDurationTimer()
   window.removeEventListener('beforeunload', leave)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 <template>

@@ -7,15 +7,35 @@ import type { Question, SurveyDocument } from '../types'
 import type { Inputs, InputValue } from '../answers'
 const values = defineModel<Inputs>({ required: true })
 const emit = defineEmits<{ change: [id: string, value: InputValue]; commit: [id: string] }>()
-withDefaults(
+const props = withDefaults(
   defineProps<{
     document: SurveyDocument
     errors?: Record<string, string>
     disabled?: boolean
     numbers?: Record<string, number>
+    renderedTitles?: Record<string, string>
+    renderedDescriptions?: Record<string, string>
   }>(),
-  { errors: () => ({}), numbers: () => ({}) },
+  {
+    errors: () => ({}),
+    numbers: () => ({}),
+    renderedTitles: () => ({}),
+    renderedDescriptions: () => ({}),
+  },
 )
+function questionTitle(question: Question) {
+  return props.renderedTitles[question.id] ?? question.title
+}
+function questionDescription(question: Question) {
+  const text = props.renderedDescriptions[question.id] ?? question.description ?? ''
+  return text.trim() ? text : ''
+}
+function describedBy(question: Question) {
+  const ids: string[] = []
+  if (questionDescription(question)) ids.push(`desc-${question.id}`)
+  if (props.errors[question.id]) ids.push(`error-${question.id}`)
+  return ids.length ? ids.join(' ') : undefined
+}
 function textValue(question: Question) {
   return String(values.value[question.id] ?? '')
 }
@@ -53,15 +73,19 @@ function scores(question: Question) {
     :class="{ 'panel-error': errors[question.id] }"
     tabindex="-1"
   >
-    <fieldset
-      :disabled="disabled"
-      :aria-describedby="errors[question.id] ? `error-${question.id}` : undefined"
-    >
+    <fieldset :disabled="disabled" :aria-describedby="describedBy(question)">
       <legend :id="`label-${question.id}`" class="question-legend">
         <span>{{ String(numbers[question.id] ?? index + 1).padStart(2, '0') }}</span>
-        <span class="grow">{{ question.title || '未填写题目标题' }}</span>
+        <span class="grow">{{ questionTitle(question) || '未填写题目标题' }}</span>
         <span class="required">{{ question.required ? '必填' : '选填' }}</span>
       </legend>
+      <p
+        v-if="questionDescription(question)"
+        :id="`desc-${question.id}`"
+        class="question-description plain-text"
+      >
+        {{ questionDescription(question) }}
+      </p>
       <div v-if="question.type === 'single_choice'" class="answer-options">
         <label v-for="option in question.options" :key="option.id" class="answer-option">
           <input

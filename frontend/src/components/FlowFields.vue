@@ -146,6 +146,9 @@ const numbers = computed<Record<string, number>>(() => {
   })
   return result
 })
+const endMessage = computed(
+  () => snapshot.value?.rendered_end_message ?? snapshot.value?.end_message ?? null,
+)
 const fieldErrors = computed<Record<string, string>>(() => {
   const result: Record<string, string> = {}
   const current = snapshot.value
@@ -283,6 +286,8 @@ defineExpose({ submissionAnswers, focusQuestion, reset, events })
           :numbers="numbers"
           :errors="fieldErrors"
           :disabled="disabled"
+          :rendered-titles="snapshot.rendered_titles"
+          :rendered-descriptions="snapshot.rendered_descriptions"
           @change="change"
           @commit="commit"
         />
@@ -293,17 +298,17 @@ defineExpose({ submissionAnswers, focusQuestion, reset, events })
       <section v-else class="panel mt" aria-live="polite">
         <h2>{{ snapshot.outcome === 'complete' ? '填写完成，请确认提交' : '本次填写已结束' }}</h2>
         <p
-          v-if="snapshot.end_message"
+          v-if="endMessage"
           class="plain-text end-message-note mt"
           :class="{ 'is-screen-out': snapshot.outcome === 'screen_out' }"
         >
-          {{ snapshot.end_message }}
+          {{ endMessage }}
         </p>
         <p class="subtle mt">
           {{
             snapshot.outcome === 'complete'
               ? '可以返回核对或修改。确认提交后才会保存答卷。'
-              : snapshot.end_message
+              : endMessage
                 ? '确认提交后会生成回执，本次回答不计入各题统计。'
                 : '你的回答进入了筛选结束分支。确认提交后会生成回执，但不计入各题统计。'
           }}
@@ -313,7 +318,7 @@ defineExpose({ submissionAnswers, focusQuestion, reset, events })
             v-for="question in document.questions.filter((q) => snapshot?.visible.includes(q.id))"
             :key="question.id"
           >
-            <dt>{{ question.title }}</dt>
+            <dt>{{ snapshot.rendered_titles[question.id] ?? question.title }}</dt>
             <dd>
               <span>{{ answerLabel(question) }}</span>
               <button

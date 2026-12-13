@@ -3,10 +3,19 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { FlowInputs, replayEvents } from '../../src/flow-inputs.ts'
 import { LogicError } from '../../src/logic.ts'
+import {
+  ANONYMOUS_SCOPE,
+  MAX_DURATION_MS,
+  clampDurationMs,
+  freezePending,
+  isValidDurationMs,
+  parseStoredDurationMs,
+} from '../../src/pending-submission.ts'
 import { readFlowDocument } from '../helpers/fixtures.mjs'
 import {
   numberQuestion,
   ratingQuestion,
+  singleChoiceQuestion,
   surveyDocument,
   textQuestion,
 } from '../helpers/documents.mjs'
@@ -344,4 +353,97 @@ test('snapshots provide displayable correction text for question-level restricti
   form.change(number.id, '6')
   assert.equal(form.snapshot().errors[number.id], 'invalid_answer')
   assert.match(form.snapshot().error_messages[number.id], /范围|介于|之间|1|5/)
+})
+
+// 动态插值随前置改答实时更新题干、说明与终点结束语
+test('dynamic piping updates rendered titles, descriptions and end messages as earlier answers change', () => {
+  const choice = singleChoiceQuestion({
+    title: '你最常使用的校园设施',
+    options: [
+      { id: '00000000-0000-4000-8000-000000000101', label: '主图书馆' },
+      { id: '00000000-0000-4000-8000-000000000102', label: '体育馆' },
+    ],
+  })
+  const followUp = textQuestion({
+    required: false,
+    title: '请评价{{ q1 | "所选场所" }}的开放时长',
+    description: '你选择了{{ q1 | "未选" }}，欢迎补充具体建议（转义示例 \\{{原样}}）。',
+  })
+  const document = surveyDocument([choice, followUp], {
+    thank_you: '感谢反馈，已记录你对{{ q1 | "校园设施" }}的建议。',
+  })
+  const form = new FlowInputs(document)
+
+  assert.equal(
+    form.snapshot().rendered_titles[followUp.id],
+    '请评价所选场所的开放时长',
+    '未答前展示兜底文案',
+  )
+  assert.equal(
+    form.snapshot().rendered_descriptions[followUp.id],
+    '你选择了未选，欢迎补充具体建议（转义示例 {{原样}}）。',
+    '说明插值支持兜底与字面转义',
+  )
+
+  form.change(choice.id, choice.options[0].id)
+  assert.equal(form.snapshot().rendered_titles[followUp.id], '请评价主图书馆的开放时长')
+  assert.equal(
+    form.snapshot().rendered_descriptions[followUp.id],
+    '你选择了主图书馆，欢迎补充具体建议（转义示例 {{原样}}）。',
+  )
+
+  form.change(choice.id, choice.options[1].id)
+  assert.equal(form.snapshot().rendered_titles[followUp.id], '请评价体育馆的开放时长')
+
+  form.next()
+  assert.equal(form.snapshot().outcome, 'complete')
+  assert.equal(
+    form.snapshot().rendered_end_message,
+    '感谢反馈，已记录你对体育馆的建议。',
+    '抵达终点后插值渲染结束语',
+  )
+})
+
+// 填答耗时裁剪、草稿恢复解析与冻结载荷校验严格守住合法区间
+test('fill duration clamping, draft parsing and frozen pending validation enforce valid bounds', () => {
+  assert.equal(clampDurationMs(-100), 0)
+  assert.equal(clampDurationMs(Number.NaN), 0)
+  assert.equal(clampDurationMs(Number.POSITIVE_INFINITY), 0)
+  assert.equal(clampDurationMs(1234.6), 1235)
+  assert.equal(clampDurationMs(MAX_DURATION_MS + 9999), MAX_DURATION_MS)
+
+  assert.equal(parseStoredDurationMs(undefined), 0)
+  assert.equal(parseStoredDurationMs('12000'), 0)
+  assert.equal(parseStoredDurationMs(-5), 0)
+  assert.equal(parseStoredDurationMs(4520.2), 4520)
+  assert.equal(parseStoredDurationMs(MAX_DURATION_MS * 2), MAX_DURATION_MS)
+
+  assert.equal(isValidDurationMs(0), true)
+  assert.equal(isValidDurationMs(MAX_DURATION_MS), true)
+  assert.equal(isValidDurationMs(-1), false)
+  assert.equal(isValidDurationMs(12.5), false)
+  assert.equal(isValidDurationMs(MAX_DURATION_MS + 1), false)
+
+  const base = {
+    version_id: '00000000-0000-4000-8000-000000000002',
+    idempotency_key: '00000000-0000-4000-8000-000000000003',
+    answers: [],
+  }
+  const withDuration = { ...base, duration_ms: 18500 }
+  assert.deepEqual(
+    freezePending(withDuration, ANONYMOUS_SCOPE),
+    { scope: ANONYMOUS_SCOPE, payload: withDuration },
+    '合法整数毫秒耗时随未决载荷原样冻结',
+  )
+  assert.deepEqual(freezePending({ ...base, duration_ms: null }, ANONYMOUS_SCOPE), {
+    scope: ANONYMOUS_SCOPE,
+    payload: { ...base, duration_ms: null },
+  })
+  for (const invalidDuration of [-1, 1.5, MAX_DURATION_MS + 1, '18500', Number.NaN]) {
+    assert.equal(
+      freezePending({ ...base, duration_ms: invalidDuration }, ANONYMOUS_SCOPE),
+      null,
+      `非法耗时 ${String(invalidDuration)} 必须拒绝恢复`,
+    )
+  }
 })

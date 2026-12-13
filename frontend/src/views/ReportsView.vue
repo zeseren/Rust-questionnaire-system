@@ -1,7 +1,7 @@
-<!-- [入口在哪] 问卷的答卷与统计页；顶栏常驻「刷新数据 / 查看问卷 / 导出 CSV」并标明当前筛选版本。 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间、渠道与状态条件并恢复最新版本。 -->
+<!-- [入口在哪] 问卷的答卷与统计页；顶栏常驻「刷新数据 / 查看问卷 / 导出 CSV」，页签支持「统计概览 / 交叉分析 / 答卷明细」。 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间、渠道、最短耗时与状态条件并恢复最新版本。 -->
 <!-- [主提交通道在哪] 筛选栏右侧唯一主按钮「应用筛选」；长答卷详情弹窗底部固定「关闭」。 -->
-<!-- 统计、答卷列表与 CSV 共用已应用的版本、时间与渠道筛选；答卷状态筛选仅作用于答卷明细与 CSV 导出。 -->
+<!-- 统计、交叉分析、答卷列表与 CSV 共用已应用的版本、时间、渠道与最短耗时筛选；答卷状态筛选仅作用于答卷明细与 CSV 导出。 -->
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
@@ -21,6 +21,7 @@ import type {
   Version,
 } from '../types'
 import QuestionStats from '../components/QuestionStats.vue'
+import CrossTabPanel from '../components/CrossTabPanel.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
@@ -29,27 +30,35 @@ import Icon from '../components/Icon.vue'
 import '../editor.css'
 
 const DIRECT_CHANNEL = '__direct__'
+type DurationPreset = 'none' | '5' | '15' | '30' | 'custom'
 
 const route = useRoute()
 const id = String(route.params.id)
 const notice = useNotice()
-const tab = ref<'statistics' | 'responses'>('statistics')
+const tab = ref<'statistics' | 'crosstab' | 'responses'>('statistics')
 const page = ref(1)
 const selectedVersion = ref('')
 const from = ref('')
 const to = ref('')
 const selectedChannel = ref('')
 const selectedOutcome = ref<'' | FlowOutcome>('')
+const durationPreset = ref<DurationPreset>('none')
+const customDurationSeconds = ref('')
 const actionError = ref('')
 const exporting = ref(false)
-/** 统计与逐题接口共用的筛选（不含 outcome，避免扭曲全局完成/甄别漏斗概览）。 */
+const crossTabPanel = ref<InstanceType<typeof CrossTabPanel>>()
+/** 统计、交叉分析与逐题接口共用的筛选（不含 outcome，避免扭曲全局完成/甄别漏斗概览）。 */
 const selection = ref<
-  Pick<ReportSelection, 'version_id' | 'from' | 'to'> & { channel: string | null }
+  Pick<ReportSelection, 'version_id' | 'from' | 'to'> & {
+    channel: string | null
+    min_duration_seconds: number | null
+  }
 >({
   version_id: '',
   from: null,
   to: null,
   channel: null,
+  min_duration_seconds: null,
 })
 /** 仅作用于答卷明细与 CSV 导出的结果筛选。 */
 const appliedOutcome = ref<FlowOutcome | null>(null)
@@ -75,7 +84,13 @@ const metadata = useResource(async () => {
 watch(metadata.data, (value) => {
   if (value?.survey.current_version_id) {
     selectedVersion.value = value.survey.current_version_id
-    selection.value = { version_id: selectedVersion.value, from: null, to: null, channel: null }
+    selection.value = {
+      version_id: selectedVersion.value,
+      from: null,
+      to: null,
+      channel: null,
+      min_duration_seconds: null,
+    }
     appliedOutcome.value = null
   }
 })
@@ -144,6 +159,24 @@ const detailBusy = ref(false)
 function formatRate(rate: number | null | undefined): string {
   return rate == null ? '暂无' : `${(rate * 100).toFixed(1)}%`
 }
+function formatDuration(ms: number | null | undefined, empty = '暂无'): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return empty
+  const seconds = ms / 1000
+  if (seconds < 60) {
+    return seconds < 10 ? `${seconds.toFixed(1)} 秒` : `${Math.round(seconds)} 秒`
+  }
+  const totalSeconds = Math.round(seconds)
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const remain = totalSeconds % 60
+  if (hours > 0) return `${hours} 时 ${minutes} 分 ${remain} 秒`
+  return remain > 0 ? `${minutes} 分 ${remain} 秒` : `${minutes} 分`
+}
+function clearDurationFilter() {
+  durationPreset.value = 'none'
+  customDurationSeconds.value = ''
+  apply()
+}
 function channelDisplay(channel: string | null | undefined): string {
   if (!channel || channel === DIRECT_CHANNEL) return '直接访问'
   return channel
@@ -174,6 +207,7 @@ function clearChannelFilter() {
 function refresh() {
   statistics.refresh()
   responses.refresh()
+  crossTabPanel.value?.refresh()
 }
 function apply() {
   actionError.value = ''
@@ -183,12 +217,29 @@ function apply() {
     actionError.value = '结束时间必须晚于开始时间。'
     return
   }
+  let minDurationSeconds: number | null = null
+  if (durationPreset.value === 'custom') {
+    const raw = customDurationSeconds.value.trim()
+    if (!raw || !/^\d+$/.test(raw)) {
+      actionError.value = '自定义最短耗时需为 1–86400 之间的整数秒。'
+      return
+    }
+    const parsed = Number(raw)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 86_400) {
+      actionError.value = '自定义最短耗时需为 1–86400 之间的整数秒。'
+      return
+    }
+    minDurationSeconds = parsed
+  } else if (durationPreset.value !== 'none') {
+    minDurationSeconds = Number(durationPreset.value)
+  }
   page.value = 1
   selection.value = {
     version_id: selectedVersion.value,
     from: start,
     to: end,
     channel: selectedChannel.value || null,
+    min_duration_seconds: minDurationSeconds,
   }
   appliedOutcome.value = selectedOutcome.value || null
 }
@@ -198,6 +249,8 @@ function resetFilters() {
   to.value = ''
   selectedChannel.value = ''
   selectedOutcome.value = ''
+  durationPreset.value = 'none'
+  customDurationSeconds.value = ''
   selectedVersion.value = metadata.data.value?.survey.current_version_id ?? ''
   apply()
 }
@@ -294,6 +347,28 @@ async function openReceipt(receipt: string) {
         </select>
       </label>
       <label class="field">
+        废卷过滤（最短耗时）
+        <select v-model="durationPreset">
+          <option value="none">不过滤</option>
+          <option value="5">排除 &lt; 5 秒</option>
+          <option value="15">排除 &lt; 15 秒</option>
+          <option value="30">排除 &lt; 30 秒</option>
+          <option value="custom">自定义秒数</option>
+        </select>
+      </label>
+      <label v-if="durationPreset === 'custom'" class="field duration-custom-field">
+        最短耗时阈值（秒）
+        <input
+          v-model="customDurationSeconds"
+          type="number"
+          inputmode="numeric"
+          min="1"
+          max="86400"
+          step="1"
+          placeholder="1–86400"
+        />
+      </label>
+      <label class="field">
         答卷状态（明细/导出）
         <select v-model="selectedOutcome">
           <option value="">全部状态</option>
@@ -304,7 +379,7 @@ async function openReceipt(receipt: string) {
       <button type="button" class="text-button danger-text" @click="resetFilters">重置筛选</button>
       <button class="button button-primary">应用筛选</button>
       <p class="hint" style="flex-basis: 100%">
-        时间均为北京时间（Asia/Shanghai）。「分发渠道」同步作用于统计、明细与导出；「答卷状态」仅用于答卷明细与
+        时间均为北京时间（Asia/Shanghai）。「分发渠道」与「废卷过滤」同步作用于统计、交叉分析、明细与导出；「答卷状态」仅用于答卷明细与
         CSV 导出，不改变统计概览漏斗。
       </p>
     </form>
@@ -313,10 +388,32 @@ async function openReceipt(receipt: string) {
         <button class="tab" :aria-pressed="tab === 'statistics'" @click="tab = 'statistics'">
           统计概览
         </button>
+        <button class="tab" :aria-pressed="tab === 'crosstab'" @click="tab = 'crosstab'">
+          交叉分析
+        </button>
         <button class="tab" :aria-pressed="tab === 'responses'" @click="tab = 'responses'">
           答卷明细
         </button>
       </div>
+    </div>
+    <div
+      v-if="
+        selection.min_duration_seconds &&
+        statistics.data.value &&
+        statistics.data.value.excluded_fast_count > 0
+      "
+      class="notice notice-amber mb"
+      role="status"
+    >
+      <Icon name="info" />
+      <div class="grow">
+        已自动排除
+        <strong class="mono">{{ statistics.data.value.excluded_fast_count }}</strong>
+        份耗时低于
+        <strong class="mono">{{ selection.min_duration_seconds }}</strong>
+        秒的疑似秒填答卷
+      </div>
+      <button type="button" class="text-button" @click="clearDurationFilter">取消耗时过滤</button>
     </div>
     <template v-if="tab === 'statistics'">
       <ErrorNotice :message="statistics.error.value" retry @retry="statistics.refresh" />
@@ -348,6 +445,33 @@ async function openReceipt(receipt: string) {
               </div>
               <strong class="metric-value">{{ statistics.data.value.screen_out_count }}</strong>
               <span class="hint">甄别淘汰率</span>
+            </div>
+            <div class="metric metric-duration">
+              <div class="metric-head">
+                <span class="hint">平均填答耗时</span>
+                <span
+                  v-if="statistics.data.value.duration_summary.count > 0"
+                  class="metric-badge is-indigo"
+                >
+                  {{ statistics.data.value.duration_summary.count }} 份有记录
+                </span>
+              </div>
+              <strong class="metric-value metric-value-compact">
+                {{ formatDuration(statistics.data.value.duration_summary.mean_ms) }}
+              </strong>
+              <span class="hint mono">
+                中位 {{ formatDuration(statistics.data.value.duration_summary.median_ms) }}
+                <template
+                  v-if="
+                    statistics.data.value.duration_summary.min_ms != null &&
+                    statistics.data.value.duration_summary.max_ms != null
+                  "
+                >
+                  · 区间 {{ formatDuration(statistics.data.value.duration_summary.min_ms) }}–{{
+                    formatDuration(statistics.data.value.duration_summary.max_ms)
+                  }}
+                </template>
+              </span>
             </div>
             <div class="metric">
               <span class="hint">当前版本</span>
@@ -473,6 +597,17 @@ async function openReceipt(receipt: string) {
         />
       </template>
     </template>
+    <template v-else-if="tab === 'crosstab'">
+      <ErrorNotice :message="statistics.error.value" retry @retry="statistics.refresh" />
+      <LoadingState v-if="statistics.loading.value && !statistics.data.value" />
+      <CrossTabPanel
+        v-if="statistics.data.value"
+        ref="crossTabPanel"
+        :survey-id="id"
+        :selection="selection"
+        :questions="statistics.data.value.questions"
+      />
+    </template>
     <template v-else>
       <ErrorNotice :message="responses.error.value" retry @retry="responses.refresh" />
       <LoadingState v-if="responses.loading.value" />
@@ -486,6 +621,9 @@ async function openReceipt(receipt: string) {
           <template v-if="selection.channel">
             · 渠道：{{ channelDisplay(selection.channel) }}
           </template>
+          <template v-if="selection.min_duration_seconds">
+            · 耗时 ≥ {{ selection.min_duration_seconds }} 秒
+          </template>
           · 时间包含开始、不包含结束
         </p>
         <div v-if="responses.data.value.items.length" class="table-container">
@@ -495,6 +633,7 @@ async function openReceipt(receipt: string) {
                 <th>回执编号</th>
                 <th>状态</th>
                 <th>分发渠道</th>
+                <th>填答耗时</th>
                 <th>提交时间（北京时间）</th>
                 <th>操作</th>
               </tr>
@@ -517,6 +656,7 @@ async function openReceipt(receipt: string) {
                     {{ channelDisplay(response.channel) }}
                   </span>
                 </td>
+                <td class="mono">{{ formatDuration(response.duration_ms, '未记录') }}</td>
                 <td>{{ dateTime(response.submitted_at) }}</td>
                 <td>
                   <button
@@ -555,6 +695,9 @@ async function openReceipt(receipt: string) {
         <code class="receipt">回执：{{ detail.receipt_id }}</code>
         <span class="channel-tag" :class="{ 'is-direct': !detail.channel }">
           渠道：{{ channelDisplay(detail.channel) }}
+        </span>
+        <span class="duration-tag mono">
+          填答耗时：{{ formatDuration(detail.duration_ms, '未记录') }}
         </span>
       </div>
       <div
