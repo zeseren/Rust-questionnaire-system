@@ -118,6 +118,52 @@ test('expected account header is omitted when unset and anonymous submissions ke
   assert.equal(calls.at(-1).headers['X-CSRF-Protection'], '1')
 })
 
+// 携带访问口令时附带 X-Survey-Access-Code，读写请求均保留既有安全头
+test('access code option attaches X-Survey-Access-Code for both read and write requests', async (t) => {
+  const env = installBrowserEnv(t)
+  const calls = []
+  env.fetch = async (path, init) => {
+    calls.push({ path, init })
+    return jsonResponse({ ok: true })
+  }
+
+  await api('/api/public/surveys/1', 'GET', undefined, { accessCode: ' CS2026 ' })
+  assert.equal(calls[0].path, '/api/public/surveys/1')
+  assert.equal(calls[0].init.method, 'GET')
+  assert.equal(calls[0].init.headers['X-Survey-Access-Code'], 'CS2026')
+  assert.equal(calls[0].init.headers['X-CSRF-Protection'], undefined)
+
+  const payload = { version_id: QUESTION_ID, idempotency_key: QUESTION_ID, answers: [] }
+  await api('/api/public/surveys/1/responses', 'POST', payload, {
+    expectedAccount: QUESTION_ID,
+    accessCode: 'CS2026',
+  })
+  assert.equal(calls[1].init.headers['X-Survey-Access-Code'], 'CS2026')
+  assert.equal(calls[1].init.headers['X-Expected-Account'], QUESTION_ID)
+  assert.equal(calls[1].init.headers['X-CSRF-Protection'], '1')
+  assert.equal(calls[1].init.headers['Content-Type'], 'application/json')
+})
+
+// 缺省或空白访问口令时不发送 X-Survey-Access-Code 请求头
+test('access code header is omitted when unset or blank', async (t) => {
+  const env = installBrowserEnv(t)
+  const calls = []
+  env.fetch = async (_path, init) => {
+    calls.push(init)
+    return jsonResponse({ ok: true })
+  }
+
+  await api('/api/public/surveys/1')
+  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined)
+
+  await api('/api/public/surveys/1', 'GET', undefined, { accessCode: '' })
+  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined, '空口令不得发送头')
+
+  await api('/api/public/surveys/1/responses', 'POST', {}, { accessCode: '   ' })
+  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined, '纯空白口令不得发送头')
+  assert.equal(calls.at(-1).headers['X-CSRF-Protection'], '1')
+})
+
 // 204 No Content 按无正文处理并返回 undefined
 test('204 No Content is treated as bodyless and returns undefined', async (t) => {
   const env = installBrowserEnv(t)

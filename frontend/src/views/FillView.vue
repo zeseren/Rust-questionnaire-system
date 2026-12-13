@@ -1,7 +1,7 @@
-<!-- [入口在哪] 公开填写链接 /s/:id；先展示免登录的问卷说明与隐私提示，再按模式加载题面。 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 底部固定栏左侧常驻「清空重填」；不可关闭的重新登录弹窗也提供「先返回首页」。 -->
-<!-- [主提交通道在哪] 底部固定栏右侧唯一主按钮：「下一步/提交答卷/重试原提交/加载最新题面重填」。 -->
-<!-- 提交结果未知时冻结原载荷与幂等标识，重试不会悄悄创建第二次提交；未提交的填写进度按版本暂存在本地。 -->
+<!-- [入口在哪] 公开填写链接 /s/:id（支持 ?ch= 渠道参数）；先展示免登录问卷说明，再按定时开放、登录与口令门禁逐级解锁题面。 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 门禁与重新登录弹窗常驻「返回首页」，题面底部固定栏左侧常驻「清空重填」。 -->
+<!-- [主提交通道在哪] 门禁解锁与题面底部固定栏右侧各自保持唯一主按钮：「验证口令并进入 / 下一步 / 提交答卷 / 重试原提交」。 -->
+<!-- 提交结果未知时冻结原载荷（含渠道标识）与幂等标识，重试不会悄悄创建第二次提交；未提交的填写进度按版本暂存在本地。 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave, RouterLink, useRoute } from 'vue-router'
@@ -13,6 +13,7 @@ import {
   draftKeyFor,
   freezePending,
   pendingKeyFor,
+  sanitizeChannel,
   scopeFor,
 } from '../pending-submission'
 import type { FrozenPending } from '../pending-submission'
@@ -28,6 +29,8 @@ import LoadingState from '../components/LoadingState.vue'
 const route = useRoute()
 const auth = useAuth()
 const id = String(route.params.id)
+/** 从 URL 查询参数 ?ch= 提取并清洗后的分发渠道标识；首次冻结提交时固化进载荷。 */
+const initialChannel = sanitizeChannel(route.query.ch)
 /** 本地暂存按问卷与发布版本隔离，换版本后不会把旧输入带到新题面。 */
 interface FillDraft {
   events?: unknown[]
@@ -44,6 +47,7 @@ const receiptPanel = ref<HTMLElement | null>(null)
 const flowDraft = ref<unknown[]>([])
 const errors = ref<Record<string, string>>({})
 const error = ref('')
+const errorCode = ref('')
 const loading = ref(true)
 const busy = ref(false)
 const loginNeeded = ref(false)
@@ -56,7 +60,17 @@ const pending = shallowRef<FrozenPending | null>(null)
 const loadedScope = shallowRef<LoadedScope | null>(null)
 const flowFields = ref<InstanceType<typeof FlowFields>>()
 const flowAnswered = ref(0)
+/** 服务端时间与本机时钟的偏移量（毫秒）：用于校准未开放倒计时，防止终端时钟不准。 */
+const clockOffsetMs = ref(0)
+const nowMs = ref(Date.now())
+/** 已验证通过的访问口令仅驻留内存，绝不写入 localStorage。 */
+const accessCode = ref('')
+const accessCodeInput = ref('')
+const accessCodeError = ref('')
+const unlocking = ref(false)
+const accessCodeModal = ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined
+let countdownTimer: ReturnType<typeof setInterval> | undefined
 /**
  * 「登录限次」且本次加载时没有会话：先展示上下文与登录引导，不直接撞 401。
  * 显隐只在加载流程与登录成功回调里切换，不随 auth.user 立即隐藏——auth.login 一赋值就
@@ -66,6 +80,91 @@ const loginPanel = ref(false)
 const draftKey = computed(() =>
   loadedScope.value ? draftKeyFor(id, loadedScope.value.versionId, loadedScope.value.scope) : '',
 )
+const openAtMs = computed(() => {
+  const raw = meta.value?.open_at
+  if (!raw) return null
+  const parsed = Date.parse(raw)
+  return Number.isNaN(parsed) ? null : parsed
+})
+const remainingOpenMs = computed(() =>
+  openAtMs.value == null ? 0 : Math.max(0, openAtMs.value - (nowMs.value + clockOffsetMs.value)),
+)
+const notYetOpen = computed(() => !!meta.value && !survey.value && remainingOpenMs.value > 0)
+const accessCodePanel = computed(
+  () =>
+    !!meta.value &&
+    !survey.value &&
+    !notYetOpen.value &&
+    !loginPanel.value &&
+    meta.value.requires_access_code,
+)
+const countdown = computed(() => {
+  const totalSeconds = Math.max(0, Math.ceil(remainingOpenMs.value / 1000))
+  const days = Math.floor(totalSeconds / 86400)
+  const hours = Math.floor((totalSeconds % 86400) / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const hms = `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`
+  return {
+    days,
+    hours: pad(hours),
+    minutes: pad(minutes),
+    seconds: pad(seconds),
+    text: days > 0 ? `${days} 天 ${hms}` : hms,
+  }
+})
+const maxResponses = computed(
+  () => survey.value?.max_responses ?? meta.value?.max_responses ?? null,
+)
+const remainingResponses = computed(
+  () => survey.value?.remaining_responses ?? meta.value?.remaining_responses ?? null,
+)
+const quotaTight = computed(() => {
+  if (maxResponses.value == null || remainingResponses.value == null) return false
+  return (
+    remainingResponses.value <= 10 ||
+    (maxResponses.value > 0 && remainingResponses.value / maxResponses.value <= 0.2)
+  )
+})
+const terminalStatus = computed(() => {
+  if (meta.value || survey.value) return null
+  if (errorCode.value === 'quota_reached') {
+    return {
+      eyebrow: '回收已满额 · QUOTA REACHED',
+      title: '有效回收份数已满',
+      detail: error.value || '这份问卷已达到设定的有效回收上限并自动停止采集，感谢你的关注。',
+      retry: false,
+    }
+  }
+  if (errorCode.value === 'not_yet_open') {
+    return {
+      eyebrow: '尚未开放 · NOT YET OPEN',
+      title: '问卷尚未到达开放时间',
+      detail: error.value || '当前未到发布者设定的开放时间，请稍后刷新状态。',
+      retry: true,
+    }
+  }
+  return null
+})
+function stopCountdown() {
+  if (countdownTimer !== undefined) {
+    clearInterval(countdownTimer)
+    countdownTimer = undefined
+  }
+}
+function startCountdown() {
+  stopCountdown()
+  nowMs.value = Date.now()
+  if (remainingOpenMs.value <= 0) return
+  countdownTimer = setInterval(() => {
+    nowMs.value = Date.now()
+    if (remainingOpenMs.value <= 0) {
+      stopCountdown()
+      void proceedAfterOpen()
+    }
+  }, 1000)
+}
 /** 当前要核对的账号：匿名始终 anonymous；登录限次缺账号时为 null，不降级为匿名。 */
 function currentScope(): string | null {
   return scopeFor(survey.value?.mode, auth.user?.id ?? null)
@@ -137,6 +236,7 @@ function readPending(scope: string): FrozenPending | null {
   return freezePending(readStored(pendingKeyFor(id, scope)), scope)
 }
 function writePending(frozen: FrozenPending) {
+  // 仅持久化提交载荷，访问口令只驻留内存绝不落盘。
   writeStored(pendingKeyFor(id, frozen.scope), frozen.payload)
 }
 function clearDraft() {
@@ -158,30 +258,86 @@ function applyStoredDraft(result: PublicSurvey, scope: string) {
   // 只交付事件；是否真正恢复由 FlowFields 的 replayed 事件决定，父端不提前宣告成功。
   flowDraft.value = draft.events
 }
+async function proceedAfterOpen() {
+  if (!meta.value) return
+  loginPanel.value = meta.value.mode === 'login_once' && !auth.user
+  if (loginPanel.value) return
+  if (meta.value.requires_access_code && !accessCode.value) return
+  await loadSurvey()
+}
 async function load() {
+  stopCountdown()
   loading.value = true
   error.value = ''
+  errorCode.value = ''
+  accessCodeError.value = ''
   loginNeeded.value = false
+  accessCodeModal.value = false
   survey.value = null
   receipt.value = null
   try {
-    meta.value = await api<PublicSurveyMeta>(`/api/public/surveys/${id}/meta`)
+    const result = await api<PublicSurveyMeta>(`/api/public/surveys/${id}/meta`)
+    meta.value = result
+    const serverMs = Date.parse(result.server_now)
+    clockOffsetMs.value = Number.isNaN(serverMs) ? 0 : serverMs - Date.now()
+    nowMs.value = Date.now()
   } catch (reason) {
-    error.value = message(reason)
+    meta.value = null
+    errorCode.value = reason instanceof ApiError ? reason.code : ''
+    error.value =
+      reason instanceof ApiError && reason.code === 'quota_reached'
+        ? '这份问卷的有效回收份数已达上限并自动结束采集，感谢你的关注。'
+        : reason instanceof ApiError && reason.code === 'not_yet_open'
+          ? '这份问卷尚未到达开放时间，请稍后点击刷新查看。'
+          : message(reason)
     loading.value = false
     return
   }
   loading.value = false
-  loginPanel.value = meta.value?.mode === 'login_once' && !auth.user
-  if (!loginPanel.value) await loadSurvey()
+  if (notYetOpen.value) {
+    loginPanel.value = false
+    startCountdown()
+    return
+  }
+  await proceedAfterOpen()
 }
-async function loadSurvey() {
-  loading.value = true
+async function unlockWithAccessCode() {
+  if (unlocking.value || busy.value) return
+  accessCodeError.value = ''
+  const trimmed = accessCodeInput.value.trim()
+  if (!trimmed) {
+    accessCodeError.value = '请输入访问口令。'
+    return
+  }
+  if (!/^[A-Za-z0-9]{4,16}$/.test(trimmed)) {
+    accessCodeError.value = '访问口令应为 4–16 位英文字母或数字，请核对后重试。'
+    return
+  }
+  accessCode.value = trimmed
+  if (accessCodeModal.value) {
+    if (pending.value) pending.value = { ...pending.value, accessCode: trimmed }
+    accessCodeModal.value = false
+    await submit()
+    return
+  }
+  await loadSurvey({ silentLoading: true })
+}
+async function loadSurvey(options: { silentLoading?: boolean } = {}) {
+  if (options.silentLoading) unlocking.value = true
+  else loading.value = true
   error.value = ''
+  errorCode.value = ''
+  accessCodeError.value = ''
   // 题面加载时冻结账号：此后即使 auth.user 变化，草稿与未决提交也不改作用域。
   const accountId = auth.user?.id ?? null
+  const requestCode = accessCode.value || undefined
   try {
-    const result = await api<PublicSurvey>(`/api/public/surveys/${id}`)
+    const result = await api<PublicSurvey>(
+      `/api/public/surveys/${id}`,
+      'GET',
+      undefined,
+      requestCode ? { accessCode: requestCode } : undefined,
+    )
     const scope = scopeFor(result.mode, accountId)
     if (!scope) {
       // 登录限次缺少账号时不能把题面落到 anonymous 作用域。
@@ -203,16 +359,36 @@ async function loadSurvey() {
     // 未决提交只在版本一致时回放，保证“重试原提交”沿用原来的幂等键。
     const storedPending = readPending(loadedScope.value.scope)
     if (storedPending && storedPending.payload.version_id === result.version_id) {
-      pending.value = storedPending
+      pending.value = requestCode ? { ...storedPending, accessCode: requestCode } : storedPending
       uncertain.value = true
     } else if (storedPending) {
       removeStored(pendingKeyFor(id, storedPending.scope))
     }
   } catch (reason) {
-    if (reason instanceof ApiError && reason.status === 401) loginNeeded.value = true
-    else error.value = message(reason)
+    if (reason instanceof ApiError) {
+      errorCode.value = reason.code
+      if (reason.status === 401) {
+        loginNeeded.value = true
+      } else if (reason.code === 'invalid_access_code' || reason.status === 403) {
+        accessCode.value = ''
+        accessCodeError.value = '访问口令错误，请核对大小写或向发布者确认后重试。'
+      } else if (reason.status === 429 || reason.code === 'rate_limited') {
+        const rateMessage = '口令验证尝试过于频繁，请稍等 1 分钟后再试。'
+        if (accessCodePanel.value || options.silentLoading) accessCodeError.value = rateMessage
+        else error.value = rateMessage
+      } else if (reason.code === 'not_yet_open') {
+        error.value = '问卷尚未到达开放时间，请稍候片刻或点击重新检查状态。'
+      } else if (reason.code === 'quota_reached') {
+        error.value = '这份问卷的有效回收份数已达上限，现已停止收集。'
+      } else {
+        error.value = message(reason)
+      }
+    } else {
+      error.value = message(reason)
+    }
   } finally {
     loading.value = false
+    unlocking.value = false
   }
 }
 function resetFill() {
@@ -257,7 +433,7 @@ async function loginSuccess() {
   }
   accountMismatch.value = false
   if (!survey.value) {
-    await loadSurvey()
+    await proceedAfterOpen()
     return
   }
   // 登录限次换成另一个账号后重新载入题面，避免继续显示上一账号的草稿。
@@ -273,6 +449,7 @@ async function focusError() {
 async function submit(flowAnswers?: Answer[]) {
   if (!survey.value || busy.value || receipt.value || versionChanged.value) return
   error.value = ''
+  errorCode.value = ''
   // 登录限次必须在首次冻结载荷前已有账号；未登录输入继续留在草稿，不冻结为匿名作用域。
   if (survey.value.mode === 'login_once' && !auth.user) {
     loginNeeded.value = true
@@ -295,6 +472,7 @@ async function submit(flowAnswers?: Answer[]) {
     errors.value = {}
     frozen = pending.value = {
       scope: loaded.scope,
+      accessCode: accessCode.value || undefined,
       payload: {
         version_id: survey.value.version_id,
         // UUIDv7 同样满足后端对幂等秘密的版本校验。
@@ -303,21 +481,23 @@ async function submit(flowAnswers?: Answer[]) {
           ...answer,
           value: Array.isArray(answer.value) ? [...answer.value] : answer.value,
         })),
+        ...(initialChannel ? { channel: initialChannel } : {}),
       },
     }
   }
   accountMismatch.value = false
-  // 请求发出前先冻结载荷：请求途中关闭页面也能用原幂等键重试。
+  // 请求发出前先冻结载荷：请求途中关闭页面也能用原幂等键与原渠道载荷重试。
   writePending(frozen)
   busy.value = true
   try {
     // 匿名不声明账号；登录限次把冻结账号交给后端核对真实 Cookie 身份。
     const expectedAccount = frozen.scope === ANONYMOUS_SCOPE ? undefined : frozen.scope
+    const requestAccessCode = frozen.accessCode || accessCode.value || undefined
     const result = await api<Receipt>(
       `/api/public/surveys/${id}/responses`,
       'POST',
       frozen.payload,
-      { expectedAccount },
+      { expectedAccount, accessCode: requestAccessCode },
     )
     if (result.status !== 'submitted')
       throw new ApiError(0, 'invalid_response', '尚未收到完整回执，请重试原提交。')
@@ -325,6 +505,7 @@ async function submit(flowAnswers?: Answer[]) {
     pending.value = null
     uncertain.value = false
     accountMismatch.value = false
+    accessCodeModal.value = false
     replayed.value = null
     // 成功清理使用冻结作用域，不随此后 auth.user 或题面状态改变。
     clearDraft()
@@ -342,12 +523,25 @@ async function submit(flowAnswers?: Answer[]) {
       error.value =
         '这次提交的标识此前已记录过另一份回答，原提交不会重复计入。请核对答案后重新提交。'
     if (reason instanceof ApiError) {
+      errorCode.value = reason.code
       if (reason.question_id) {
         errors.value = { [reason.question_id]: reason.message }
         await focusError()
       }
       if (reason.status === 401) loginNeeded.value = true
       if (reason.code === 'version_changed') versionChanged.value = true
+      if (reason.code === 'invalid_access_code' || reason.status === 403) {
+        accessCode.value = ''
+        accessCodeError.value = '访问口令无效或已被更新，请重新输入后提交；当前回答仍然保留。'
+        error.value = accessCodeError.value
+        accessCodeModal.value = true
+      } else if (reason.status === 429 || reason.code === 'rate_limited') {
+        error.value = '提交或口令校验过于频繁，请稍等片刻后重试。'
+      } else if (reason.code === 'not_yet_open') {
+        error.value = '这份问卷尚未到达开放时间，请稍后再试。'
+      } else if (reason.code === 'quota_reached') {
+        error.value = '很抱歉，这份问卷的有效回收份数刚刚已满并自动停止采集。'
+      }
     }
     // account_changed 是拒绝写入但必须保留原提交；其它拿不到明确结果的情况同样锁定。
     uncertain.value =
@@ -389,6 +583,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
+  stopCountdown()
   window.removeEventListener('beforeunload', leave)
 })
 </script>
@@ -404,30 +599,51 @@ onBeforeUnmount(() => {
       aria-live="polite"
     >
       <template v-if="receipt.outcome === 'screen_out'">
-        <span class="success-mark"><Icon name="info" /></span>
+        <span class="success-mark is-screen-out"><Icon name="info" /></span>
         <h1>本次填写已结束</h1>
         <p class="plain-text subtle mt">
-          根据你的回答，这份问卷进入了筛选结束分支。回执已记录，但这份回答不会计入答卷统计。
+          {{
+            receipt.message ||
+            '根据你的回答，这份问卷进入了筛选结束分支。回执已记录，但这份回答不会计入答卷统计。'
+          }}
         </p>
         <code class="receipt">回执编号：{{ receipt.receipt_id }}</code>
-        <p class="hint mt">无需其他操作，可以关闭此页面。</p>
+        <p class="hint mt">回执已记录，本回答不会计入各题统计。</p>
       </template>
       <template v-else>
         <span class="success-mark"><Icon name="check" /></span>
         <h1>回答已收到</h1>
         <p class="plain-text subtle mt">
-          {{ survey?.document.thank_you || '感谢你的认真回答。' }}
+          {{ receipt.message || survey?.document.thank_you || '感谢你的认真回答。' }}
         </p>
         <code class="receipt">回执编号：{{ receipt.receipt_id }}</code>
-        <p class="hint mt">你的回答已成功提交，可以关闭此页面。</p>
+        <p class="hint mt">你的回答已成功提交。</p>
       </template>
       <div v-if="auth.user" class="actions mt">
         <RouterLink class="button" to="/">返回工作台</RouterLink>
       </div>
-      <p v-else class="hint mt">可以关闭此页面。</p>
+      <p v-else class="hint mt">无需其他操作，可以关闭此页面。</p>
     </section>
     <template v-else>
-      <ErrorNotice :message="error" :retry="!survey && !loginPanel" @retry="load" />
+      <section v-if="terminalStatus" class="panel fill-status-panel" role="status">
+        <p class="eyebrow">{{ terminalStatus.eyebrow }}</p>
+        <h1>{{ terminalStatus.title }}</h1>
+        <p class="plain-text subtle mt">{{ terminalStatus.detail }}</p>
+        <div class="actions between mt">
+          <RouterLink class="text-button" to="/">
+            {{ auth.user ? '返回工作台' : '返回首页' }}
+          </RouterLink>
+          <button v-if="terminalStatus.retry" type="button" class="button" @click="load">
+            立即刷新状态
+          </button>
+        </div>
+      </section>
+      <ErrorNotice
+        v-else
+        :message="error"
+        :retry="!survey && !loginPanel && !notYetOpen && !accessCodePanel"
+        @retry="load"
+      />
       <section v-if="meta" class="panel public-survey-header">
         <p class="eyebrow">
           {{ meta.mode === 'anonymous' ? '匿名填写' : '登录限次' }} · 填写前须知
@@ -438,8 +654,25 @@ onBeforeUnmount(() => {
           <strong class="hint">数据收集目的</strong>
           <p class="plain-text subtle">{{ meta.purpose }}</p>
         </div>
+        <p v-if="meta.open_at && notYetOpen" class="hint mt">
+          开放时间：{{ dateTime(meta.open_at) }}（北京时间）
+        </p>
         <p v-if="meta.deadline" class="hint mt">
           截止时间：{{ dateTime(meta.deadline) }}（北京时间）
+        </p>
+        <div
+          v-if="quotaTight && maxResponses != null && remainingResponses != null"
+          class="quota-notice is-tight mt"
+        >
+          <Icon name="info" />
+          <span>
+            名额提醒：本问卷限量收集 {{ maxResponses }} 份有效答卷，当前仅剩
+            <strong>{{ remainingResponses }}</strong>
+            份名额，建议尽快完成提交。
+          </span>
+        </div>
+        <p v-else-if="maxResponses != null && remainingResponses != null" class="hint mt">
+          有效回收上限：{{ maxResponses }} 份（当前剩余 {{ remainingResponses }} 份）
         </p>
         <p class="hint mt">{{ meta.privacy.mode_notice }}</p>
         <details class="privacy-details">
@@ -449,19 +682,95 @@ onBeforeUnmount(() => {
           <p class="hint">{{ meta.privacy.public_link_notice }}</p>
         </details>
       </section>
-      <div v-if="loginPanel" class="panel">
+      <section
+        v-if="notYetOpen && meta"
+        class="panel countdown-stage mt"
+        role="timer"
+        aria-live="off"
+      >
+        <p class="eyebrow">定时开放 · OPENING COUNTDOWN</p>
+        <h2>问卷即将开放</h2>
+        <p class="subtle mt">倒计时归零后将自动解锁题面，请保持此页面开启。</p>
+        <div class="countdown-board" :aria-label="`距离开放还有 ${countdown.text}`">
+          <div v-if="countdown.days > 0" class="countdown-unit">
+            <span class="countdown-digits">{{ countdown.days }}</span>
+            <span class="countdown-label">天</span>
+          </div>
+          <div class="countdown-unit">
+            <span class="countdown-digits">{{ countdown.hours }}</span>
+            <span class="countdown-label">时</span>
+          </div>
+          <span class="countdown-sep" aria-hidden="true">:</span>
+          <div class="countdown-unit">
+            <span class="countdown-digits">{{ countdown.minutes }}</span>
+            <span class="countdown-label">分</span>
+          </div>
+          <span class="countdown-sep" aria-hidden="true">:</span>
+          <div class="countdown-unit">
+            <span class="countdown-digits">{{ countdown.seconds }}</span>
+            <span class="countdown-label">秒</span>
+          </div>
+        </div>
+        <p class="hint countdown-meta">
+          距离开放还有
+          <strong class="mono">{{ countdown.text }}</strong>
+          · 预计开放：{{ dateTime(meta.open_at) }}（北京时间）
+        </p>
+        <div class="actions between mt">
+          <RouterLink class="text-button" to="/">
+            {{ auth.user ? '返回工作台' : '返回首页' }}
+          </RouterLink>
+          <button type="button" class="button" @click="load">立即刷新状态</button>
+        </div>
+      </section>
+      <div v-else-if="loginPanel" class="panel mt">
         <h2>请先登录后填写</h2>
         <p class="subtle mt mb">
-          这份问卷采用「登录限次」模式：需要登录，每个账号跨版本仅限一次，不属于完全匿名。登录后会自动加载题面。
+          这份问卷采用「登录限次」模式：需要登录，每个账号跨版本仅限一次，不属于完全匿名。登录后会自动进入下一步。
         </p>
         <AuthForm @success="loginSuccess" />
         <p class="auth-switch">
           还没有账号？
-          <RouterLink :to="{ name: 'register', query: { redirect: `/s/${id}` } }">
+          <RouterLink :to="{ name: 'register', query: { redirect: route.fullPath } }">
             创建账号
           </RouterLink>
         </p>
       </div>
+      <form
+        v-else-if="accessCodePanel"
+        class="panel access-gate mt"
+        novalidate
+        @submit.prevent="unlockWithAccessCode"
+      >
+        <p class="eyebrow">访问门禁 · ACCESS CODE</p>
+        <h2>请输入访问口令</h2>
+        <p class="subtle mt">
+          发布者为这份问卷设置了口令保护，请输入 4–16
+          位英文字母或数字口令以解锁题面。口令仅用于本次页面会话，不会被本地保存。
+        </p>
+        <ErrorNotice :message="accessCodeError" class="mt" />
+        <label class="field mt access-code-field">
+          访问口令
+          <input
+            v-model="accessCodeInput"
+            type="text"
+            class="access-code-input"
+            maxlength="16"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="请输入 4–16 位字母或数字"
+            :disabled="unlocking"
+          />
+        </label>
+        <div class="actions between mt">
+          <RouterLink class="text-button" to="/">
+            {{ auth.user ? '返回工作台' : '返回首页' }}
+          </RouterLink>
+          <button type="submit" class="button button-primary" :disabled="unlocking">
+            {{ unlocking ? '正在验证…' : '验证口令并进入' }}
+          </button>
+        </div>
+      </form>
       <!-- 保持挂载以保留 A 的草稿与冻结状态，但账号不一致时不能透过弹窗背景看到原答案。 -->
       <form v-else-if="survey" v-show="!accountMismatch" novalidate @submit.prevent="submit()">
         <div v-if="replayNotice" class="notice mt">
@@ -541,7 +850,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </form>
-      <LoadingState v-else-if="!error" />
+      <LoadingState v-else-if="!error && !terminalStatus" />
     </template>
   </div>
   <Modal v-if="loginNeeded && meta" title="请重新登录后继续" :dismissible="false">
@@ -557,5 +866,30 @@ onBeforeUnmount(() => {
     <div class="actions between mt">
       <RouterLink class="text-button" to="/">先返回首页</RouterLink>
     </div>
+  </Modal>
+  <Modal v-if="accessCodeModal && meta" title="重新验证访问口令" @close="accessCodeModal = false">
+    <p class="subtle mb">当前填写内容仍然保留，请输入最新访问口令后继续提交。</p>
+    <ErrorNotice :message="accessCodeError" />
+    <form novalidate @submit.prevent="unlockWithAccessCode">
+      <label class="field">
+        访问口令
+        <input
+          v-model="accessCodeInput"
+          type="text"
+          class="access-code-input"
+          maxlength="16"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="请输入 4–16 位字母或数字"
+          :disabled="busy"
+        />
+      </label>
+      <div class="actions between mt">
+        <button type="button" class="text-button" @click="accessCodeModal = false">取消</button>
+        <button type="submit" class="button button-primary" :disabled="busy">
+          {{ busy ? '正在提交…' : '验证并继续提交' }}
+        </button>
+      </div>
+    </form>
   </Modal>
 </template>

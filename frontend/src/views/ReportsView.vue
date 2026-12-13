@@ -1,7 +1,7 @@
 <!-- [入口在哪] 问卷的答卷与统计页；顶栏常驻「刷新数据 / 查看问卷 / 导出 CSV」并标明当前筛选版本。 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间范围并恢复最新版本。 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间、渠道与状态条件并恢复最新版本。 -->
 <!-- [主提交通道在哪] 筛选栏右侧唯一主按钮「应用筛选」；长答卷详情弹窗底部固定「关闭」。 -->
-<!-- 统计、答卷列表与 CSV 使用同一组已应用的版本及时间筛选。 -->
+<!-- 统计、答卷列表与 CSV 共用已应用的版本、时间与渠道筛选；答卷状态筛选仅作用于答卷明细与 CSV 导出。 -->
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
@@ -10,6 +10,8 @@ import { answerText, dateTime, toTimestamp } from '../format'
 import { useResource } from '../resource'
 import { useNotice } from '../stores'
 import type {
+  DailyCount,
+  FlowOutcome,
   Page,
   ReportSelection,
   ResponseDetail,
@@ -25,6 +27,9 @@ import Pagination from '../components/Pagination.vue'
 import Modal from '../components/Modal.vue'
 import Icon from '../components/Icon.vue'
 import '../editor.css'
+
+const DIRECT_CHANNEL = '__direct__'
+
 const route = useRoute()
 const id = String(route.params.id)
 const notice = useNotice()
@@ -33,13 +38,24 @@ const page = ref(1)
 const selectedVersion = ref('')
 const from = ref('')
 const to = ref('')
+const selectedChannel = ref('')
+const selectedOutcome = ref<'' | FlowOutcome>('')
 const actionError = ref('')
 const exporting = ref(false)
-const selection = ref<Pick<ReportSelection, 'version_id' | 'from' | 'to'>>({
+/** 统计与逐题接口共用的筛选（不含 outcome，避免扭曲全局完成/甄别漏斗概览）。 */
+const selection = ref<
+  Pick<ReportSelection, 'version_id' | 'from' | 'to'> & { channel: string | null }
+>({
   version_id: '',
   from: null,
   to: null,
+  channel: null,
 })
+/** 仅作用于答卷明细与 CSV 导出的结果筛选。 */
+const appliedOutcome = ref<FlowOutcome | null>(null)
+/** 已观测到的具名渠道列表，避免筛选单一渠道后下拉框丢失其它渠道选项。 */
+const knownChannels = ref<string[]>([])
+
 async function versions() {
   const items: Version[] = []
   let number = 1
@@ -59,9 +75,16 @@ const metadata = useResource(async () => {
 watch(metadata.data, (value) => {
   if (value?.survey.current_version_id) {
     selectedVersion.value = value.survey.current_version_id
-    selection.value = { version_id: selectedVersion.value, from: null, to: null }
+    selection.value = { version_id: selectedVersion.value, from: null, to: null, channel: null }
+    appliedOutcome.value = null
   }
 })
+watch(
+  () => selection.value.version_id,
+  () => {
+    knownChannels.value = []
+  },
+)
 const statistics = useResource(
   () =>
     selection.value.version_id
@@ -69,18 +92,45 @@ const statistics = useResource(
       : Promise.resolve(null),
   [selection],
 )
+watch(statistics.data, (value) => {
+  if (!value?.channels.length) return
+  const merged = new Set(knownChannels.value)
+  for (const item of value.channels) {
+    if (item.channel) merged.add(item.channel)
+  }
+  knownChannels.value = [...merged]
+})
 const responses = useResource(
   () =>
     selection.value.version_id
       ? api<Page<ResponseSummary> & ReportSelection>(
-          `/api/surveys/${id}/responses${query({ ...selection.value, page: page.value, page_size: 20 })}`,
+          `/api/surveys/${id}/responses${query({
+            ...selection.value,
+            outcome: appliedOutcome.value,
+            page: page.value,
+            page_size: 20,
+          })}`,
         )
       : Promise.resolve(null),
-  [selection, page],
+  [selection, appliedOutcome, page],
 )
+const channelOptions = computed(() => {
+  const set = new Set(knownChannels.value)
+  if (selectedChannel.value && selectedChannel.value !== DIRECT_CHANNEL)
+    set.add(selectedChannel.value)
+  return [...set]
+})
 const maximum = computed(
   () => statistics.data.value?.trend.reduce((max, day) => Math.max(max, day.count), 1) ?? 1,
 )
+const channelTotal = computed(() => {
+  const stats = statistics.data.value
+  if (!stats) return 1
+  return Math.max(
+    1,
+    stats.total_count || stats.channels.reduce((sum, item) => sum + item.total_count, 0),
+  )
+})
 const exportLabel = computed(() => {
   const number = metadata.data.value?.history.find(
     (version) => version.id === selection.value.version_id,
@@ -91,6 +141,36 @@ const detailId = ref('')
 const detail = shallowRef<ResponseDetail | null>(null)
 const detailError = ref('')
 const detailBusy = ref(false)
+function formatRate(rate: number | null | undefined): string {
+  return rate == null ? '暂无' : `${(rate * 100).toFixed(1)}%`
+}
+function channelDisplay(channel: string | null | undefined): string {
+  if (!channel || channel === DIRECT_CHANNEL) return '直接访问'
+  return channel
+}
+function segmentHeight(count: number): string {
+  if (count <= 0) return '0px'
+  return `${Math.max(2, Math.round((count / maximum.value) * 92))}px`
+}
+function trendTitle(day: DailyCount): string {
+  return `${day.date}：总计 ${day.count} 份（有效完成 ${day.complete_count} 份，甄别结束 ${day.screen_out_count} 份）`
+}
+function channelWidth(count: number): string {
+  return `${Math.max(0, Math.min(100, (count / channelTotal.value) * 100))}%`
+}
+function isChannelActive(channel: string | null): boolean {
+  const target = channel ?? DIRECT_CHANNEL
+  return selection.value.channel === target
+}
+function selectChannel(channel: string | null) {
+  const target = channel ?? DIRECT_CHANNEL
+  selectedChannel.value = selection.value.channel === target ? '' : target
+  apply()
+}
+function clearChannelFilter() {
+  selectedChannel.value = ''
+  apply()
+}
 function refresh() {
   statistics.refresh()
   responses.refresh()
@@ -104,12 +184,20 @@ function apply() {
     return
   }
   page.value = 1
-  selection.value = { version_id: selectedVersion.value, from: start, to: end }
+  selection.value = {
+    version_id: selectedVersion.value,
+    from: start,
+    to: end,
+    channel: selectedChannel.value || null,
+  }
+  appliedOutcome.value = selectedOutcome.value || null
 }
 function resetFilters() {
   actionError.value = ''
   from.value = ''
   to.value = ''
+  selectedChannel.value = ''
+  selectedOutcome.value = ''
   selectedVersion.value = metadata.data.value?.survey.current_version_id ?? ''
   apply()
 }
@@ -118,7 +206,10 @@ async function exportCsv() {
   actionError.value = ''
   try {
     await download(
-      `/api/surveys/${id}/export.csv${query(selection.value)}`,
+      `/api/surveys/${id}/export.csv${query({
+        ...selection.value,
+        outcome: appliedOutcome.value,
+      })}`,
       `survey-${id}-${selection.value.version_id}.csv`,
     )
     notice.show('CSV 文件已下载。')
@@ -194,10 +285,27 @@ async function openReceipt(receipt: string) {
         结束时间（不含）
         <input v-model="to" type="datetime-local" />
       </label>
+      <label class="field">
+        分发渠道
+        <select v-model="selectedChannel">
+          <option value="">全部渠道</option>
+          <option :value="DIRECT_CHANNEL">直接访问（无渠道参数）</option>
+          <option v-for="ch in channelOptions" :key="ch" :value="ch">{{ ch }}</option>
+        </select>
+      </label>
+      <label class="field">
+        答卷状态（明细/导出）
+        <select v-model="selectedOutcome">
+          <option value="">全部状态</option>
+          <option value="complete">仅有效完成</option>
+          <option value="screen_out">仅甄别结束</option>
+        </select>
+      </label>
       <button type="button" class="text-button danger-text" @click="resetFilters">重置筛选</button>
       <button class="button button-primary">应用筛选</button>
       <p class="hint" style="flex-basis: 100%">
-        时间均为北京时间（Asia/Shanghai）。统计和导出使用已应用的筛选；刷新与稍后导出可能因新增答卷而不同。
+        时间均为北京时间（Asia/Shanghai）。「分发渠道」同步作用于统计、明细与导出；「答卷状态」仅用于答卷明细与
+        CSV 导出，不改变统计概览漏斗。
       </p>
     </form>
     <div class="toolbar">
@@ -219,51 +327,140 @@ async function openReceipt(receipt: string) {
             <div class="metric">
               <span class="hint">总收卷</span>
               <strong class="metric-value">{{ statistics.data.value.total_count }}</strong>
+              <span class="hint">全部有效与甄别回执</span>
             </div>
             <div class="metric">
-              <span class="hint">完整答卷</span>
+              <div class="metric-head">
+                <span class="hint">有效完成</span>
+                <span class="metric-badge is-jade">
+                  {{ formatRate(statistics.data.value.completion_rate) }}
+                </span>
+              </div>
               <strong class="metric-value">{{ statistics.data.value.complete_count }}</strong>
+              <span class="hint">有效完成率</span>
             </div>
             <div class="metric">
-              <span class="hint">甄别结束</span>
+              <div class="metric-head">
+                <span class="hint">甄别结束</span>
+                <span class="metric-badge is-amber">
+                  {{ formatRate(statistics.data.value.screen_out_rate) }}
+                </span>
+              </div>
               <strong class="metric-value">{{ statistics.data.value.screen_out_count }}</strong>
+              <span class="hint">甄别淘汰率</span>
             </div>
             <div class="metric">
-              <span class="hint">统计版本</span>
+              <span class="hint">当前版本</span>
               <strong class="metric-value">V{{ statistics.data.value.version_number }}</strong>
-            </div>
-            <div class="metric">
-              <span class="hint">题目数量</span>
-              <strong class="metric-value">{{ statistics.data.value.questions.length }}</strong>
+              <span class="hint">共 {{ statistics.data.value.questions.length }} 题</span>
             </div>
           </div>
           <p class="hint">
-            总收卷 = 完整答卷 + 甄别结束；题目的分布、均值与文本回答仅统计完整答卷。
+            总收卷 = 有效完成 + 甄别结束；下方逐题分布、均值与文本回答仅统计有效完成答卷。
           </p>
-          <h2>回收趋势</h2>
-          <p class="hint mt">按北京时间自然日统计，未列出的日期回收数为 0。</p>
+          <div class="trend-header mt">
+            <div>
+              <h2>回收趋势</h2>
+              <p class="hint">按北京时间自然日统计，未列出的日期回收数为 0。</p>
+            </div>
+            <div class="trend-legend" aria-label="图例">
+              <span class="legend-item">
+                <i class="legend-swatch is-jade" aria-hidden="true"></i>
+                有效完成
+              </span>
+              <span class="legend-item">
+                <i class="legend-swatch is-amber" aria-hidden="true"></i>
+                甄别结束
+              </span>
+            </div>
+          </div>
           <div
             v-if="statistics.data.value.trend.length"
             class="trend-chart"
-            aria-label="每日回收数量"
+            aria-label="每日有效完成与甄别结束叠柱趋势"
           >
             <div
               v-for="day in statistics.data.value.trend"
               :key="day.date"
               class="trend-day"
-              :title="`${day.date}：${day.count} 份`"
+              :title="trendTitle(day)"
+              :aria-label="trendTitle(day)"
             >
-              <span>{{ day.count }}</span>
-              <i :style="{ height: `${(day.count / maximum) * 92}px` }" aria-hidden="true"></i>
+              <span class="trend-total">{{ day.count }}</span>
+              <div class="trend-stack" aria-hidden="true">
+                <span
+                  v-if="day.screen_out_count > 0"
+                  class="trend-seg is-screen-out"
+                  :style="{ height: segmentHeight(day.screen_out_count) }"
+                ></span>
+                <span
+                  v-if="day.complete_count > 0"
+                  class="trend-seg is-complete"
+                  :style="{ height: segmentHeight(day.complete_count) }"
+                ></span>
+              </div>
               <span>{{ day.date.slice(5) }}</span>
             </div>
           </div>
           <div v-else class="actions mt">
-            <span class="hint">当前版本和时间范围内暂无答卷。</span>
+            <span class="hint">当前版本和筛选条件下暂无答卷。</span>
             <button type="button" class="text-button danger-text" @click="resetFilters">
               重置筛选
             </button>
           </div>
+        </section>
+        <section class="panel channel-panel">
+          <div class="panel-header">
+            <div>
+              <h2>分发渠道统计</h2>
+              <p class="hint">统计各 ?ch= 渠道及直接访问的回收构成，点击渠道一键带入筛选。</p>
+            </div>
+            <div v-if="selection.channel" class="actions">
+              <span class="channel-tag is-active">
+                当前筛选：{{ channelDisplay(selection.channel) }}
+              </span>
+              <button type="button" class="text-button" @click="clearChannelFilter">
+                查看全部渠道
+              </button>
+            </div>
+          </div>
+          <div v-if="statistics.data.value.channels.length" class="channel-list">
+            <button
+              v-for="item in statistics.data.value.channels"
+              :key="item.channel ?? DIRECT_CHANNEL"
+              type="button"
+              class="channel-row"
+              :class="{ 'is-active': isChannelActive(item.channel) }"
+              :aria-pressed="isChannelActive(item.channel)"
+              @click="selectChannel(item.channel)"
+            >
+              <div class="channel-row-head">
+                <span class="channel-name">
+                  <span class="channel-tag" :class="{ 'is-direct': !item.channel }">
+                    {{ channelDisplay(item.channel) }}
+                  </span>
+                </span>
+                <span class="channel-stats mono">
+                  总计 {{ item.total_count }} 份 · 有效 {{ item.complete_count }} · 甄别
+                  {{ item.screen_out_count }} ·
+                  {{ formatRate(item.total_count / channelTotal) }}
+                </span>
+              </div>
+              <div class="channel-bar-track" aria-hidden="true">
+                <span
+                  v-if="item.complete_count > 0"
+                  class="channel-bar-seg is-complete"
+                  :style="{ width: channelWidth(item.complete_count) }"
+                ></span>
+                <span
+                  v-if="item.screen_out_count > 0"
+                  class="channel-bar-seg is-screen-out"
+                  :style="{ width: channelWidth(item.screen_out_count) }"
+                ></span>
+              </div>
+            </button>
+          </div>
+          <p v-else class="hint">当前筛选范围内暂无渠道统计数据。</p>
         </section>
         <QuestionStats
           v-for="(question, index) in statistics.data.value.questions"
@@ -281,8 +478,15 @@ async function openReceipt(receipt: string) {
       <LoadingState v-if="responses.loading.value" />
       <template v-if="responses.data.value">
         <p class="hint mb">
-          V{{ responses.data.value.version_number }} ·
-          {{ responses.data.value.total }} 份回执（含甄别结束） · 时间包含开始、不包含结束
+          V{{ responses.data.value.version_number }} · {{ responses.data.value.total }} 份回执
+          <template v-if="appliedOutcome">
+            （{{ appliedOutcome === 'screen_out' ? '仅甄别结束' : '仅有效完成' }}）
+          </template>
+          <template v-else>（含甄别结束）</template>
+          <template v-if="selection.channel">
+            · 渠道：{{ channelDisplay(selection.channel) }}
+          </template>
+          · 时间包含开始、不包含结束
         </p>
         <div v-if="responses.data.value.items.length" class="table-container">
           <table>
@@ -290,6 +494,7 @@ async function openReceipt(receipt: string) {
               <tr>
                 <th>回执编号</th>
                 <th>状态</th>
+                <th>分发渠道</th>
                 <th>提交时间（北京时间）</th>
                 <th>操作</th>
               </tr>
@@ -300,7 +505,17 @@ async function openReceipt(receipt: string) {
                   <code>{{ response.receipt_id }}</code>
                 </td>
                 <td>
-                  {{ response.outcome === 'screen_out' ? '甄别结束' : '完整答卷' }}
+                  <span
+                    class="outcome-badge"
+                    :class="response.outcome === 'screen_out' ? 'is-screen-out' : 'is-complete'"
+                  >
+                    {{ response.outcome === 'screen_out' ? '甄别结束' : '有效完成' }}
+                  </span>
+                </td>
+                <td>
+                  <span class="channel-tag" :class="{ 'is-direct': !response.channel }">
+                    {{ channelDisplay(response.channel) }}
+                  </span>
                 </td>
                 <td>{{ dateTime(response.submitted_at) }}</td>
                 <td>
@@ -318,7 +533,7 @@ async function openReceipt(receipt: string) {
         </div>
         <div v-else class="empty-state">
           <h3>当前范围内暂无答卷</h3>
-          <p>可以调整版本或时间范围后再查看。</p>
+          <p>可以调整版本、时间范围、渠道或状态筛选后再查看。</p>
           <button type="button" class="text-button danger-text" @click="resetFilters">
             重置筛选
           </button>
@@ -333,10 +548,15 @@ async function openReceipt(receipt: string) {
     <template v-if="detail">
       <p class="eyebrow">
         V{{ detail.version_number }} · {{ dateTime(detail.submitted_at) }}（北京时间） ·
-        {{ detail.outcome === 'screen_out' ? '甄别结束（已作为正式记录计入总收卷）' : '完整答卷' }}
+        {{ detail.outcome === 'screen_out' ? '甄别结束（已作为正式记录计入总收卷）' : '有效完成' }}
       </p>
       <h2>{{ detail.document.title }}</h2>
-      <code class="receipt">回执：{{ detail.receipt_id }}</code>
+      <div class="actions detail-meta mt">
+        <code class="receipt">回执：{{ detail.receipt_id }}</code>
+        <span class="channel-tag" :class="{ 'is-direct': !detail.channel }">
+          渠道：{{ channelDisplay(detail.channel) }}
+        </span>
+      </div>
       <div
         v-for="(question, index) in detail.document.questions"
         :key="question.id"

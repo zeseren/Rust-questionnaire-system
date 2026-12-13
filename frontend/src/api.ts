@@ -29,10 +29,12 @@ export function query(values: Record<string, string | number | null | undefined>
   })
   return search.size ? `?${search}` : ''
 }
-/** 窄发送选项：只允许声明公开填写冻结的账号，不开放任意请求头覆盖认证标记。 */
+/** 窄发送选项：只允许声明公开填写冻结账号与访问口令，不开放任意请求头覆盖认证标记。 */
 export interface SendOptions {
   /** 浏览器冻结的原提交账号；服务端只在真实 Cookie 认证后核对，匿名不传。 */
   expectedAccount?: string
+  /** 公开问卷访问口令；仅在内存会话中提供，非空时随 X-Survey-Access-Code 发送。 */
+  accessCode?: string
 }
 // 截止时间由调用方在读完正文后清除；失败路径立即清除，不遗留定时器。
 // 否则响应头到达后正文可以无限期停留，界面既不超时也拿不到结果。
@@ -49,6 +51,8 @@ async function send(
     if (method !== 'GET') headers['X-CSRF-Protection'] = '1'
     if (body !== undefined) headers['Content-Type'] = 'application/json'
     if (options.expectedAccount) headers['X-Expected-Account'] = options.expectedAccount
+    const accessCode = options.accessCode?.trim()
+    if (accessCode) headers['X-Survey-Access-Code'] = accessCode
     const response = await fetch(path, {
       method,
       headers,

@@ -292,11 +292,20 @@ defineExpose({ submissionAnswers, focusQuestion, reset, events })
       </template>
       <section v-else class="panel mt" aria-live="polite">
         <h2>{{ snapshot.outcome === 'complete' ? '填写完成，请确认提交' : '本次填写已结束' }}</h2>
+        <p
+          v-if="snapshot.end_message"
+          class="plain-text end-message-note mt"
+          :class="{ 'is-screen-out': snapshot.outcome === 'screen_out' }"
+        >
+          {{ snapshot.end_message }}
+        </p>
         <p class="subtle mt">
           {{
             snapshot.outcome === 'complete'
               ? '可以返回核对或修改。确认提交后才会保存答卷。'
-              : '你的回答进入了筛选结束分支。确认提交后会生成回执，但不计入各题统计。'
+              : snapshot.end_message
+                ? '确认提交后会生成回执，本次回答不计入各题统计。'
+                : '你的回答进入了筛选结束分支。确认提交后会生成回执，但不计入各题统计。'
           }}
         </p>
         <dl v-if="snapshot.outcome === 'complete'" class="flow-review">
