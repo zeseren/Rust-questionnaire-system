@@ -32,6 +32,7 @@ import {
 } from '../survey-actions'
 import { useNotice } from '../stores'
 import type {
+  CollectionSettings,
   FillingMode,
   Preview,
   Question,
@@ -41,6 +42,7 @@ import type {
 } from '../types'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import QrShareModal from '../components/QrShareModal.vue'
 import SurveyActionDialog from '../components/SurveyActionDialog.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
@@ -93,10 +95,49 @@ const error = ref('')
 const fieldError = ref<{ id: string; message: string } | null>(null)
 const conflict = ref(false)
 const mode = ref<FillingMode | null>(null)
+const openAt = ref('')
 const deadline = ref('')
+const maxResponses = ref('')
+const accessCodeInput = ref('')
+const clearAccessCode = ref(false)
+const qrModal = ref(false)
 const editorForm = ref<HTMLFormElement>()
 const action = ref<SurveyLifecycleAction | null>(null)
 const textPending = ref(false)
+watch(accessCodeInput, (value) => {
+  if (value.trim()) clearAccessCode.value = false
+})
+function parseMaxResponses(raw: string): number | null | 'invalid' {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (!/^\d+$/.test(trimmed)) return 'invalid'
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) return 'invalid'
+  return parsed
+}
+const openAtError = computed(() => {
+  if (!openAt.value || !deadline.value) return ''
+  const openTs = toTimestamp(openAt.value)
+  const deadlineTs = toTimestamp(deadline.value)
+  if (!openTs || !deadlineTs) return ''
+  return new Date(openTs).getTime() >= new Date(deadlineTs).getTime()
+    ? '定时开放时间必须早于截止时间。'
+    : ''
+})
+const maxResponsesError = computed(() =>
+  parseMaxResponses(maxResponses.value) === 'invalid'
+    ? '有效回收份数上限需为 1 至 1,000,000 之间的整数。'
+    : '',
+)
+const accessCodeError = computed(() => {
+  const trimmed = accessCodeInput.value.trim()
+  if (!trimmed) return ''
+  return /^[A-Za-z0-9]{4,16}$/.test(trimmed) ? '' : '访问口令需为 4 至 16 位英文字母或数字。'
+})
+const quotaRatio = computed(() => {
+  if (!survey.value?.max_responses) return 0
+  return Math.min(100, Math.round((survey.value.complete_count / survey.value.max_responses) * 100))
+})
 type WorkspaceId = 'questions' | 'logic' | 'preview' | 'settings'
 const workspaceTabs: { id: WorkspaceId; label: string; icon: string }[] = [
   { id: 'questions', label: '题目设计', icon: 'document' },
@@ -109,11 +150,18 @@ const logicEditor = ref<InstanceType<typeof LogicEditor>>()
 const editorKey = ref(0)
 const templateDialog = ref(false)
 const selectedTemplate = ref<SurveyTemplateId | null>('feedback')
-const settingsDirty = computed(
-  () =>
-    !!survey.value &&
-    (mode.value !== survey.value.mode || deadline.value !== localInput(survey.value.deadline)),
-)
+const settingsDirty = computed(() => {
+  if (!survey.value) return false
+  const savedMax = survey.value.max_responses != null ? String(survey.value.max_responses) : ''
+  return (
+    mode.value !== survey.value.mode ||
+    openAt.value !== localInput(survey.value.open_at) ||
+    deadline.value !== localInput(survey.value.deadline) ||
+    maxResponses.value.trim() !== savedMax ||
+    accessCodeInput.value.trim().length > 0 ||
+    (clearAccessCode.value && survey.value.has_access_code)
+  )
+})
 const changed = computed(
   () =>
     textPending.value ||
@@ -147,7 +195,11 @@ function applySurveyDetail(result: SurveyDetail, resetDraft = true) {
   // 回收设置响应带回的修订号与本地不同，说明其他窗口已保存过草稿：不推进本地修订，交给冲突状态处理。
   else if (result.revision !== revision.value) conflict.value = true
   mode.value = result.mode
+  openAt.value = localInput(result.open_at)
   deadline.value = localInput(result.deadline)
+  maxResponses.value = result.max_responses != null ? String(result.max_responses) : ''
+  accessCodeInput.value = ''
+  clearAccessCode.value = false
   if (resetDraft) {
     draft.value = result.draft
     savedDraft.value = encode(result.draft)
@@ -215,12 +267,34 @@ async function commit() {
     form.reportValidity()
     return
   }
+  const settingsError = openAtError.value || maxResponsesError.value || accessCodeError.value
+  if (settingsDirty.value && settingsError) {
+    workspace.value = 'settings'
+    error.value = settingsError
+    return
+  }
   busy.value = true
   error.value = ''
   conflict.value = false
   fieldError.value = null
   // 回收设置的入参在草稿保存前固定，避免步骤间互相覆盖。
-  const collection = settingsDirty.value ? { mode: mode.value, deadline: deadline.value } : null
+  let collection: CollectionSettings | null = null
+  if (settingsDirty.value) {
+    const parsedMax = parseMaxResponses(maxResponses.value)
+    if (parsedMax === 'invalid') {
+      busy.value = false
+      return
+    }
+    collection = {
+      ...(mode.value ? { mode: mode.value } : {}),
+      open_at: toTimestamp(openAt.value),
+      deadline: toTimestamp(deadline.value),
+      max_responses: parsedMax,
+    }
+    const nextCode = accessCodeInput.value.trim()
+    if (nextCode) collection.access_code = nextCode
+    else if (clearAccessCode.value && survey.value?.has_access_code) collection.access_code = null
+  }
   let draftRevision = revision.value
   try {
     // 草稿 PUT 必须先用旧修订号检测其他窗口的编辑冲突；回收设置的响应不参与这一步。
@@ -231,7 +305,7 @@ async function commit() {
         revision: revision.value,
         document: draft.value,
       })
-      // 只确认草稿与修订号；模式与截止时间仍以用户当前输入为准，等 PATCH 成功再同步。
+      // 只确认草稿与修订号；回收设置仍以用户当前输入为准，等 PATCH 成功再同步。
       survey.value = result
       revision.value = result.revision
       draftRevision = result.revision
@@ -246,10 +320,7 @@ async function commit() {
     if (collection) {
       try {
         applySurveyDetail(
-          await api<SurveyDetail>(`/api/surveys/${id}/collection`, 'PATCH', {
-            mode: collection.mode,
-            deadline: toTimestamp(collection.deadline),
-          }),
+          await api<SurveyDetail>(`/api/surveys/${id}/collection`, 'PATCH', collection),
           false,
         )
       } catch (reason) {
@@ -463,6 +534,15 @@ onBeforeUnmount(() => {
           归档问卷
         </button>
         <button type="button" class="text-button" @click="exportDraft">导出草稿</button>
+        <button
+          v-if="survey.current_version_id && survey.status !== 'unpublished'"
+          type="button"
+          class="text-button"
+          @click="qrModal = true"
+        >
+          <Icon name="qr" />
+          二维码
+        </button>
         <button
           v-if="survey.current_version_id && survey.status !== 'unpublished'"
           type="button"
@@ -720,6 +800,14 @@ onBeforeUnmount(() => {
               }}首次发布后不能更改。
             </p>
             <label class="field">
+              定时开放时间（北京时间）
+              <input v-model="openAt" form="editor-form" type="datetime-local" :disabled="locked" />
+            </label>
+            <p v-if="openAtError" class="danger-text hint">{{ openAtError }}</p>
+            <p v-else class="hint">
+              留空表示发布后立即开放；到达开放时间前，受访端仅展示倒计时与收集说明，不暴露题面。
+            </p>
+            <label class="field">
               截止时间（北京时间）
               <input
                 v-model="deadline"
@@ -729,6 +817,116 @@ onBeforeUnmount(() => {
               />
             </label>
             <p class="hint">留空表示不设截止时间。延长截止时间后，已关闭问卷需手动恢复回收。</p>
+
+            <div class="collection-divider">
+              <label class="field">
+                有效回收份数上限
+                <input
+                  v-model="maxResponses"
+                  form="editor-form"
+                  type="number"
+                  min="1"
+                  max="1000000"
+                  step="1"
+                  inputmode="numeric"
+                  placeholder="留空表示不限份数"
+                  :disabled="locked"
+                />
+              </label>
+              <p v-if="maxResponsesError" class="danger-text hint">{{ maxResponsesError }}</p>
+              <div v-if="survey.max_responses != null" class="quota-progress-box">
+                <div class="actions between">
+                  <span class="mono">
+                    已收有效答卷 {{ survey.complete_count }} / {{ survey.max_responses }} 份
+                  </span>
+                  <span
+                    class="mono"
+                    :class="survey.complete_count >= survey.max_responses ? 'danger-text' : 'hint'"
+                  >
+                    {{ quotaRatio }}%
+                  </span>
+                </div>
+                <div class="quota-bar" aria-hidden="true">
+                  <div
+                    class="quota-bar-fill"
+                    :class="{ 'is-full': survey.complete_count >= survey.max_responses }"
+                    :style="{ width: `${quotaRatio}%` }"
+                  />
+                </div>
+              </div>
+              <p v-else-if="survey.current_version_id" class="hint mono">
+                当前已收有效答卷 {{ survey.complete_count }} 份（未设上限）。
+              </p>
+              <p class="hint">
+                仅统计正常完成答卷，甄别淘汰不占名额，满额自动关闭；如需继续回收，调高或清空上限后点击「恢复回收」。
+              </p>
+            </div>
+
+            <div class="collection-divider form-stack">
+              <div class="actions between access-code-header">
+                <div class="access-code-status">
+                  <Icon name="lock" />
+                  <span>访问口令门禁</span>
+                  <span
+                    class="access-status-pill"
+                    :class="{
+                      'is-active': survey.has_access_code && !clearAccessCode,
+                      'is-clearing': clearAccessCode,
+                    }"
+                  >
+                    {{
+                      clearAccessCode
+                        ? '待清除（保存后生效）'
+                        : survey.has_access_code
+                          ? '当前状态：已启用口令保护'
+                          : '当前状态：未启用'
+                    }}
+                  </span>
+                </div>
+                <button
+                  v-if="survey.has_access_code && !clearAccessCode"
+                  type="button"
+                  class="text-button danger-text"
+                  :disabled="locked"
+                  @click="
+                    clearAccessCode = true
+                    accessCodeInput = ''
+                  "
+                >
+                  清除口令
+                </button>
+                <button
+                  v-else-if="clearAccessCode"
+                  type="button"
+                  class="text-button"
+                  :disabled="locked"
+                  @click="clearAccessCode = false"
+                >
+                  撤销清除
+                </button>
+              </div>
+              <label class="field">
+                {{ survey.has_access_code ? '修改访问口令' : '设置访问口令' }}
+                <input
+                  v-model="accessCodeInput"
+                  form="editor-form"
+                  class="mono"
+                  maxlength="16"
+                  autocomplete="off"
+                  :placeholder="
+                    survey.has_access_code
+                      ? '输入新的 4–16 位字母或数字（留空保持原口令）'
+                      : '输入 4–16 位英文字母或数字（留空不启用）'
+                  "
+                  :disabled="locked"
+                />
+              </label>
+              <p v-if="accessCodeError" class="danger-text hint">{{ accessCodeError }}</p>
+              <p v-else class="hint">
+                服务端仅保存口令摘要，不回显明文；启用后填写者须输入正确口令方可读取题面与提交。
+              </p>
+            </div>
+
             <p v-if="changed" class="accent hint">保存修改后即可发布。</p>
           </div>
           <p class="hint">
@@ -743,7 +941,11 @@ onBeforeUnmount(() => {
               <input :value="shareLink(id)" readonly @focus="selectInputText" />
             </label>
             <div class="actions">
-              <button class="text-button accent" @click="copyLink">复制链接</button>
+              <button type="button" class="text-button accent" @click="qrModal = true">
+                <Icon name="qr" />
+                二维码与海报
+              </button>
+              <button type="button" class="text-button" @click="copyLink">复制链接</button>
               <a class="text-button" :href="shareLink(id)" target="_blank" rel="noopener">
                 打开填写页
                 <Icon name="up-right" />
@@ -806,4 +1008,15 @@ onBeforeUnmount(() => {
       将发布修订 {{ revision }}，共 {{ draft?.questions.length }} 道题。
     </p>
   </SurveyActionDialog>
+  <QrShareModal
+    v-if="qrModal && survey"
+    :survey-id="id"
+    :title="draft?.title || '无标题问卷'"
+    :open-at="survey.open_at"
+    :deadline="survey.deadline"
+    :has-access-code="survey.has_access_code"
+    :max-responses="survey.max_responses"
+    :complete-count="survey.complete_count"
+    @close="qrModal = false"
+  />
 </template>

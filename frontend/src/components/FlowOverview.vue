@@ -44,9 +44,14 @@ function target(id: string) {
         </span>
         <span class="flow-edge">否则 → {{ target(node.otherwise) }}</span>
       </template>
-      <span v-else class="flow-mini-description">
-        {{ node.outcome === 'complete' ? '完成填写' : '筛选结束' }}
-      </span>
+      <template v-else>
+        <span class="flow-mini-description">
+          {{ node.outcome === 'complete' ? '完成填写' : '筛选结束' }}
+        </span>
+        <span v-if="node.message" class="flow-edge flow-mini-message" :title="node.message">
+          “{{ node.message }}”
+        </span>
+      </template>
     </button>
   </nav>
 </template>

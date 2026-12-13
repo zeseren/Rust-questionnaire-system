@@ -12,6 +12,7 @@ import { useNotice } from '../stores'
 import type { Page, Status, SurveyCounts, SurveyDetail, SurveySummary } from '../types'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import QrShareModal from '../components/QrShareModal.vue'
 import SurveyActionDialog from '../components/SurveyActionDialog.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
@@ -139,6 +140,14 @@ async function performAction() {
   } finally {
     busy.value = false
   }
+}
+const qrTarget = ref<SurveySummary | null>(null)
+function scheduleNote(survey: SurveySummary) {
+  if (survey.open_at && survey.deadline)
+    return `${dateTime(survey.open_at)} 开放 · ${dateTime(survey.deadline)} 截止`
+  if (survey.open_at) return `定时开放于 ${dateTime(survey.open_at)}`
+  if (survey.deadline) return `截止于 ${dateTime(survey.deadline)}`
+  return survey.mode ? '未设置截止时间' : '完成编辑后，发布你的第一个版本。'
 }
 async function copySurveyLink(survey: SurveySummary) {
   try {
@@ -302,13 +311,7 @@ async function copySurveyLink(survey: SurveySummary) {
               </RouterLink>
             </h3>
             <p class="card-description">
-              {{
-                survey.deadline
-                  ? `截止于 ${dateTime(survey.deadline)}`
-                  : survey.mode
-                    ? '未设置截止时间'
-                    : '完成编辑后，发布你的第一个版本。'
-              }}
+              {{ scheduleNote(survey) }}
             </p>
           </div>
           <div class="card-meta">
@@ -324,6 +327,26 @@ async function copySurveyLink(survey: SurveySummary) {
             </span>
             <span class="meta-dot">·</span>
             <span>修订 {{ survey.revision }}</span>
+            <template v-if="survey.max_responses != null">
+              <span class="meta-dot">·</span>
+              <span
+                class="mono"
+                :class="{ 'danger-text': survey.complete_count >= survey.max_responses }"
+              >
+                有效 {{ survey.complete_count }} / {{ survey.max_responses }} 份
+              </span>
+            </template>
+            <template v-else-if="survey.current_version_id">
+              <span class="meta-dot">·</span>
+              <span class="mono">有效 {{ survey.complete_count }} 份</span>
+            </template>
+            <template v-if="survey.has_access_code">
+              <span class="meta-dot">·</span>
+              <span class="card-lock-tag">
+                <Icon name="lock" />
+                口令保护
+              </span>
+            </template>
           </div>
           <div v-if="survey.status !== 'archived'" class="card-actions">
             <button
@@ -334,6 +357,15 @@ async function copySurveyLink(survey: SurveySummary) {
               @click="confirmAction(survey, 'delete')"
             >
               删除草稿
+            </button>
+            <button
+              v-if="survey.current_version_id"
+              type="button"
+              class="text-button"
+              @click="qrTarget = survey"
+            >
+              <Icon name="qr" />
+              二维码
             </button>
             <button
               v-if="survey.current_version_id"
@@ -450,4 +482,15 @@ async function copySurveyLink(survey: SurveySummary) {
   >
     <p class="subtle mb">问卷：{{ pendingAction.survey.title || '无标题问卷' }}</p>
   </SurveyActionDialog>
+  <QrShareModal
+    v-if="qrTarget"
+    :survey-id="qrTarget.id"
+    :title="qrTarget.title"
+    :open-at="qrTarget.open_at"
+    :deadline="qrTarget.deadline"
+    :has-access-code="qrTarget.has_access_code"
+    :max-responses="qrTarget.max_responses"
+    :complete-count="qrTarget.complete_count"
+    @close="qrTarget = null"
+  />
 </template>

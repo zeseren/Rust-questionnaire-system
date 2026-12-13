@@ -92,6 +92,19 @@
         <circle cx="9" cy="7" r="3" fill="var(--surface)" />
         <circle cx="15" cy="17" r="3" fill="var(--surface)" />
       </symbol>
+      <symbol id="i-qr" viewBox="0 0 24 24">
+        <rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1" />
+        <rect x="14" y="3.5" width="6.5" height="6.5" rx="1" />
+        <rect x="3.5" y="14" width="6.5" height="6.5" rx="1" />
+        <path d="M14 14h2.5v2.5H14zM18 14h2.5M14 18.5h2.5M18 17.5v3h2.5" />
+      </symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 4v11m-4-4 4 4 4-4M4 19h16" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="5" y="10.5" width="14" height="10" rx="2" />
+        <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3" />
+      </symbol>
     </defs>
   </svg>
 </template>

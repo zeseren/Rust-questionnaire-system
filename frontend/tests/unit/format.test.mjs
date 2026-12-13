@@ -5,7 +5,9 @@ import {
   answerText,
   dateTime,
   exact,
+  formatCountdown,
   localInput,
+  sanitizeChannel,
   shareLink,
   toTimestamp,
 } from '../../src/format.ts'
@@ -67,11 +69,46 @@ test('localInput and toTimestamp round-trip at +08:00', () => {
   assert.equal(new Date(timestamp).toISOString(), '2024-01-02T03:04:00.000Z')
 })
 
-// shareLink 以当前站点来源拼接并转义身份
+// shareLink 以当前站点来源拼接并转义身份，附带合法渠道参数
 test('shareLink joins the current site origin and escapes the identity', (t) => {
   const env = installBrowserEnv(t)
   // 环境桩统一管理全局 `location`，这里固定一个带端口的来源验证拼接。
   env.location.origin = 'https://survey.example:8443'
   assert.equal(shareLink('abc'), 'https://survey.example:8443/s/abc')
   assert.equal(shareLink('a/b c'), 'https://survey.example:8443/s/a%2Fb%20c')
+  assert.equal(
+    shareLink('abc', '  302教室投屏  '),
+    `https://survey.example:8443/s/abc?ch=${encodeURIComponent('302教室投屏')}`,
+  )
+  assert.equal(shareLink('abc', '   '), 'https://survey.example:8443/s/abc')
+  assert.equal(shareLink('abc', 'bad\nchannel'), 'https://survey.example:8443/s/abc')
+})
+
+// sanitizeChannel 清洗合法 1..=32 标量渠道并拦截空串、控制字符与超长输入
+test('sanitizeChannel trims valid channels and rejects empty, control, or overlong values', () => {
+  for (const invalid of [null, undefined, '', '   ', 123, {}, [], [null]]) {
+    assert.equal(sanitizeChannel(invalid), null)
+  }
+  assert.equal(sanitizeChannel('  一食堂海报 '), '一食堂海报')
+  assert.equal(sanitizeChannel(['302教室投屏', '备用渠道']), '302教室投屏')
+  assert.equal(sanitizeChannel('a'.repeat(32)), 'a'.repeat(32))
+  assert.equal(sanitizeChannel('a'.repeat(33)), null)
+  // 按 Unicode 标量值计数，32 个代理对字符依然合法
+  assert.equal(sanitizeChannel('🎓'.repeat(32)), '🎓'.repeat(32))
+  assert.equal(sanitizeChannel('🎓'.repeat(33)), null)
+  assert.equal(sanitizeChannel('line1\nline2'), null)
+  assert.equal(sanitizeChannel('null\u0000byte'), null)
+  assert.equal(sanitizeChannel('tab\there'), null)
+})
+
+// formatCountdown 格式化毫秒倒计时并正确处理零值、负值、向上取整与跨天展示
+test('formatCountdown formats millisecond durations including clamping and multi-day spans', () => {
+  assert.equal(formatCountdown(0), '00:00:00')
+  assert.equal(formatCountdown(-5000), '00:00:00')
+  assert.equal(formatCountdown(Number.NaN), '00:00:00')
+  assert.equal(formatCountdown(1), '00:00:01')
+  assert.equal(formatCountdown(278_000), '00:04:38')
+  assert.equal(formatCountdown(3_661_000), '01:01:01')
+  assert.equal(formatCountdown(86_400_000), '1天 00:00:00')
+  assert.equal(formatCountdown(90_061_000), '1天 01:01:01')
 })

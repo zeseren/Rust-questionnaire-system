@@ -126,6 +126,10 @@ function removeFlow() {
   )
     flow.value = null
 }
+function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: string) {
+  if (value === '') delete node.message
+  else node.message = value
+}
 </script>
 <template>
   <div class="form-stack">
@@ -320,6 +324,25 @@ function removeFlow() {
           </label>
           <p v-if="node.outcome === 'screen_out'" class="hint">
             筛选结束同样返回回执并计入总收卷，但不计入各题统计与分母。
+          </p>
+          <label class="field">
+            自定义结束语（可选）
+            <textarea
+              :value="node.message ?? ''"
+              rows="2"
+              maxlength="1000"
+              :placeholder="
+                node.outcome === 'screen_out'
+                  ? '抱歉，本次调研仅面向大二选课同学，感谢参与。'
+                  : '留空则使用问卷默认结束语，例如：感谢完成问卷，请凭回执编号领取纪念品。'
+              "
+              @input="updateEndMessage(node, ($event.target as HTMLTextAreaElement).value)"
+            />
+          </label>
+          <p class="hint">
+            留空时自动回退到{{
+              node.outcome === 'screen_out' ? '系统默认甄别说明' : '问卷提交结束语'
+            }}（最多 1000 字）。
           </p>
         </template>
         <div v-if="node.type !== 'end'" class="node-insert actions">
