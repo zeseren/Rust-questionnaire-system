@@ -15,12 +15,12 @@
 | `backend/src/main.rs`、`lib.rs` | `questionnaire-api` | 二进制入口、组合根 `run()`、共享状态 `AppState`、OpenAPI 路由合并与 `/health` |
 | `backend/src/config.rs` | 配置边界 | 解析并校验环境变量（`DATABASE_URL`、`LISTEN_ADDR`、`PUBLIC_ORIGIN`、`COOKIE_SECURE` 等） |
 | `backend/src/error.rs`、`http.rs` | 协议边界 | 统一错误类型 `AppError`（含 500 `X-Error-Id` 追踪）；`ApiJson` / `ApiQuery` / `ApiPath` 抽取器與 `Pagination` |
-| `backend/src/security.rs`、`auth.rs` | 安全与鉴权 | 同源 `Origin` + `X-CSRF-Protection: 1` 写请求守卫、固定窗口限流、`no-store`/`nosniff` 响应头；Argon2id 密码哈希与 Cookie Session |
-| `backend/src/entities.rs`、`repository.rs` | 持久化与锁序 | 6 张表的 SeaORM Entity 定义；归属查询、只读快照与固定的「先 user 后 survey」行锁助手 |
-| `backend/src/migration.rs`、`schema.sql` | 迁移与 DDL | 唯一权威 PostgreSQL 建表 DDL（服务启动时自动执行 `Migrator::up`） |
-| `backend/src/surveys.rs` | 发布者生命周期 | 创建问卷、乐观锁草稿保存、预览、整卷复制、幂等发布、回收设置、关闭/恢复/归档与删除 |
-| `backend/src/submissions.rs` | 公开填写与提交 | 只读快照读取公开题面（`GET /api/public/surveys/{id}`）；加锁、重验 Session、路径重建与幂等提交（`POST .../responses`） |
-| `backend/src/reports.rs` | 报表与导出 | 按版本与 `[from, to)` 时间筛选的答卷分页列表、单份详情、三态统计聚合与防公式注入 CSV 导出 |
+| `backend/src/security.rs`、`auth.rs` | 安全与鉴权 | 同源 `Origin` + `X-CSRF-Protection: 1` 写请求守卫、认证/提交/口令三分桶盲化 IP 固定窗口限流（口令 20 次/分钟）、`ClientIp` 提取器、按问卷加域 SHA-256 口令摘要与常量时间校验、`no-store`/`nosniff` 响应头；Argon2id 密码哈希与 Cookie Session |
+| `backend/src/entities.rs`、`repository.rs` | 持久化与锁序 | 6 张表的 SeaORM Entity 定义；归属查询、`SurveyMetaRow` 元数据投影、剩余名额与回收资格校验、行锁助手 |
+| `backend/src/migration.rs`、`schema.sql` | 迁移与 DDL | 唯一权威 PostgreSQL 建表 DDL（服务启动时自动执行 `Migrator::up` 与结构指纹校验） |
+| `backend/src/surveys.rs` | 发布者生命周期 | 创建问卷、乐观锁草稿保存、预览、整卷复制、幂等发布、回收设置（`mode`/`open_at`/`deadline`/`max_responses`/`access_code` 三态更新）、关闭/恢复（含满额拦截）/归档与删除 |
+| `backend/src/submissions.rs` | 公开填写与提交 | 免口令元信息（`GET /api/public/surveys/{id}/meta`，附 `server_now` 与剩余名额）、公开题面读取（`open_at` 与 `X-Survey-Access-Code` 核验）；`FOR UPDATE` 排他行锁防超发、路径重建、渠道落库、满额自动关闭与节点结束语回执（`POST .../responses`） |
+| `backend/src/reports.rs` | 报表与导出 | 按版本、`[from, to)` 时间区间、渠道（含 `__direct__` 直达筛）与 `outcome` 筛选的答卷分页、单份详情、完成/甄别率与双序列趋势/渠道聚合统计、防公式注入 CSV 导出（含 `channel` 列） |
 | `backend/src/admin.rs` | 平台治理 | 管理员分页查看用户/问卷/审计日志，同事务执行账号禁用/启用与问卷下架/恢复并记录原因 |
 | `logic-core/src/*` | `questionnaire-logic` | 纯领域核心（`domain.rs`、`identity.rs`、`logic.rs`、`logic_document.rs`、`flow.rs`、`logic_text.rs`）；由 `backend/src/lib.rs` 通过 `pub use questionnaire_logic::domain;` 聚合再导出 |
 | `logic-core/tests/`、`logic-wasm/tests/`、`backend/src/tests/` | 测试分层 | 领域契约集成测试、WASM JSON 信封边界测试与后端模块化单元/HTTP 边界测试；全部纯内存运行 |
@@ -117,9 +117,9 @@ $Stats | Select-Object version_number, total_count, timezone
 | --- | --- |
 | `users` | `id` (UUID PK)、唯一小写 `username`、Argon2id `password_hash`、`role` (`user`/`admin`)、`disabled`、`created_at` |
 | `sessions` | `id_hash` (SHA-256 PK)、`user_id` (FK → `users`，级联删除)、`expires_at` |
-| `surveys` | `id` (UUID PK)、`owner_id` (FK → `users`)、`status` (`unpublished`/`collecting`/`closed`/`archived`)、`mode` (`anonymous`/`login_once`)、`deadline`、`taken_down`、`draft` (JSONB)、`revision` (乐观锁版本号)、`current_version_id` |
+| `surveys` | `id` (UUID PK)、`owner_id` (FK → `users`)、`status` (`unpublished`/`collecting`/`closed`/`archived`)、`mode` (`anonymous`/`login_once`)、`open_at`（定时开放，约束 `open_at < deadline`）、`deadline`、`max_responses`（`1..=1000000`）、`complete_count`（已收 `complete` 样本物化计数）、`access_code_hash`（64 位 SHA-256 摘要）、`taken_down`、`draft` (JSONB)、`revision` (乐观锁版本号)、`current_version_id` |
 | `versions` | `id` (UUID PK)、`survey_id` (FK → `surveys`)、`number` (递增版本号，`(survey_id, number)` 唯一)、不可变快照 `document` (JSONB)、`published_at`；与 `surveys(id, current_version_id)` 构成复合外键 |
-| `responses` | `id` (回执 UUID PK)、`survey_id`、`version_id`（复合外键 → `versions(survey_id, id)`）、`respondent_id`（部分唯一索引 `responses_once_per_account(survey_id, respondent_id) WHERE respondent_id IS NOT NULL`）、`scope`、`key_hash`（`UNIQUE (survey_id, scope, key_hash)`）、`payload_hash`、`answers` (JSONB)、`outcome`（`complete`/`screen_out`）、`question_states` (JSONB 三态)、`submitted_at` |
+| `responses` | `id` (回执 UUID PK)、`survey_id`、`version_id`（复合外键 → `versions(survey_id, id)`）、`respondent_id`（部分唯一索引 `responses_once_per_account(survey_id, respondent_id) WHERE respondent_id IS NOT NULL`）、`scope`、`key_hash`（`UNIQUE (survey_id, scope, key_hash)`）、`payload_hash`、`answers` (JSONB)、`outcome`（`complete`/`screen_out`）、`question_states` (JSONB 三态)、`channel`（`varchar(32)`，非空白且无控制字符，配部分索引 `responses_version_channel_time`）、`submitted_at` |
 | `audits` | `id` (UUID PK)、`actor_id`、`action` (`disable_user`/`enable_user`/`take_down`/`restore_survey`)、`target_id`、`reason` (1–500 字符)、`created_at` |
 
 ### 3.2 草稿 `revision` 与发布版本 `version`
@@ -127,24 +127,25 @@ $Stats | Select-Object version_number, total_count, timezone
 1. **草稿乐观锁**：`surveys.revision` 从 `1` 起始，每次 `PUT /api/surveys/{id}/draft` 保存成功后递增。保存与发布均需传入客户端持有的 `revision`，不匹配时返回 `409 revision_conflict`。
 2. **发布顺序与幂等重放**：`POST /api/surveys/{id}/publish` 在持锁事务内校验可编辑状态、`revision` 一致性及 `mode` 非空后，先比对当前草稿与 `current_version_id` 指向的版本内容——若完全相同则直接返回 `200 OK` 与当前版本（不新增版本号，且先于发布内容校验）；否则执行 `Document::prepare_publish()`，插入 `versions` 新行（`number = max + 1`）并更新 `current_version_id`，返回 `201 Created`。
 3. **状态正交性**：
-   - 截止时间（`deadline`）到期后问卷自动按 `closed` 处理；后续延长或清空 `deadline` 不会自动重开回收，必须显式调用 `POST .../resume`。
+   - 定时开放时间（`open_at > now`）**不改变**数据库 `surveys.status`（仍为 `collecting`）；`/meta` 正常返回 `200` 与 `server_now` 供前端倒计时，题面读取与首次提交拦截并返回 `409 not_yet_open`。
+   - 截止时间（`deadline <= now`）或有效份数满额（`complete_count >= max_responses`）后，问卷读取状态按 `closed` 处理；达到上限的最后一份 `complete` 提交会在同事务内将 `status` 落库置为 `closed`。后续延长/清空 `deadline` 或调高/清空 `max_responses` 不会自动重开回收，必须显式调用 `POST .../resume`（若仍过期或仍满额分别返回 `409 deadline_expired` / `409 quota_reached`）。
    - 管理员下架标志 `taken_down` 与发布者的 `status` 相互独立：发布者 `resume` 不会解除 `taken_down`，管理员恢复问卷也不会自动开启已关闭或已归档的问卷。
 
 ### 3.3 并发控制与无锁只读查询
 
-- **按需问卷行锁**：发布者修改问卷（保存草稿、发布、关闭/恢复/归档）在事务内通过 `repository::lock_owned_survey_meta` 直接对 `surveys` 元数据行加 `FOR UPDATE` 排他锁并核对归属；公开提交答卷对 `surveys` 行加 `FOR SHARE` 共享锁，既与关闭/下架互斥，又允许同一问卷的并发答卷提交并行执行。
-- **无锁只读查询**：公开读题面（`GET /api/public/surveys/{id}`）、问卷列表、答卷列表、统计、CSV 导出与管理员列表直接通过连接池执行普通只读查询，不开启长事务或持有行锁。列表查询通过 JSONB 字段投影（`cast_json_field("title")`）仅读取标题，不反序列化整份 `Document`。
+- **排他行锁与防超发**：发布者修改问卷（保存草稿、发布、更新回收设置、关闭/恢复/归档）与公开提交答卷均在事务内对目标 `surveys` 元数据行（`SurveyMetaRow`，不含 1 MiB `draft` 列）加 `FOR UPDATE` 排他锁。公开提交先 `INSERT INTO responses` 再在 `outcome == Complete` 时原子更新 `surveys.complete_count`（满额时同事务置 `status = 'closed'`），杜绝 PostgreSQL `Read Committed` 下的写偏斜超发，且唯一约束冲突回滚绝不污染计数。
+- **无锁只读查询**：公开元信息（`GET /api/public/surveys/{id}/meta`）、公开读题面（`GET /api/public/surveys/{id}`）、问卷列表、答卷列表、统计、CSV 导出与管理员列表直接通过连接池执行无锁查询（版本列表使用 `RepeatableRead + ReadOnly` 快照），不持有行锁。已发布版本命中进程内有界 LRU `VersionCache`，列表查询通过 JSONB 字段投影（`cast_json_field("title")`）仅读取标题，不反序列化整份 `Document`。
 
 ### 3.4 幂等提交判定流程
 
-`POST /api/public/surveys/{id}/responses` 在持锁事务内按以下顺序处理：
+`POST /api/public/surveys/{id}/responses` 按以下顺序处理：
 
-1. 对问卷元数据行加共享锁后，由真实 Cookie 得到认证身份：登录限次模式解析出 `respondent_id`，匿名模式固定为无账号；浏览器声明的 `X-Expected-Account` 只在认证之后做条件校验——存在该头时，其值必须是合法 UUID 且与真实 `respondent_id` 完全一致，否则返回 `409 account_changed`，不查询回执、不写入任何答卷数据。该头不是身份凭据、不能建立作用域，匿名填写不传；未带该头的既有客户端行为不变。
-2. 校验 `idempotency_key` 必须为标准随机 UUIDv4 或时间有序 UUIDv7（否则 `422`）。
+1. 先在边界校验 `idempotency_key` 必须为标准随机 UUIDv4 或时间有序 UUIDv7、以及可选 `channel` 为 `1..=32` 个非控制 Unicode 字符且首尾无空白（违例返回 `422`）。
+2. 开启事务并对 `surveys` 元数据行加 `FOR UPDATE` 排他锁后，由真实 Cookie 得到认证身份：登录限次模式解析出 `respondent_id`，匿名模式绝不解析 Cookie；浏览器声明的 `X-Expected-Account` 只在认证之后做条件校验——存在该头时，其值必须是合法 UUID 且与真实 `respondent_id` 完全一致，否则返回 `409 account_changed`，不查询回执、不写入任何答卷数据。
 3. 计算幂等作用域 `scope`（匿名模式固定为 `"anonymous"`，登录限次模式为认证后的填写者用户 UUID）与 `key_hash = SHA256(idempotency_key)`，查询 `(survey_id, scope, key_hash)` 是否已有历史记录。
-4. 若无历史记录，则校验问卷当前可回收状态、`version_id == current_version_id`（不一致返回 `409 version_changed`）及登录限次唯一资格；若已有历史记录且 `version_id` 一致，则允许进入重放比对（即使问卷此后已关闭或切换了新版本）。
-5. 使用目标版本的不可变 `Document` 校验并规范化答案（带规则版本通过 `FlowEvaluator` 从入口重建有效路径），计算规范化载荷哈希 `payload_hash`。
-6. 若命中历史记录且 `payload_hash` 一致，返回 `200 OK` 与原 `receipt_id`；若 `payload_hash` 不同，返回 `409 idempotency_conflict`；若为首次提交，则插入 `responses` 并返回 `201 Created`。
+4. **仅当无历史记录（首次新提交）时**：校验发布者未禁用、回收可用（未下架、`collecting`、未过 `deadline`、未达 `max_responses`）、已到 `open_at`（否则 `409 not_yet_open`）；若启用门禁口令，常量时间核验 `X-Survey-Access-Code`（失败先消费 `(盲化 IP, survey_id)` 每分钟 20 次的 `access_codes` 限流桶再返回 `403 invalid_access_code`）；校验 `login_once` 唯一资格与 `version_id == current_version_id`（不一致返回 `409 version_changed`）。已有历史记录且 `version_id` 一致的重放跳过口令、开放时间、截止、满额与关闭拦截。
+5. 使用目标版本的不可变 `PublishedVersion` 执行 `evaluate_submission`，得到规范化答案、三态 `question_states`、`outcome` 与节点结束语 `end_message`（按「节点自定义文案 > 问卷 `thank_you`（仅 `complete`）> 系统默认文案」解析为 `SubmissionReceipt.message`），将 `(version_id, answers, channel)` 流式计算 `payload_hash`。
+6. 若命中历史记录且 `payload_hash` 一致，返回 `200 OK` 与原 `receipt_id`、`outcome` 与 `message`；若 `payload_hash` 不同，返回 `409 idempotency_conflict`；若为首次提交，先执行 `INSERT INTO responses`，成功且 `outcome == Complete` 时同事务更新 `surveys.complete_count`（并在达 `max_responses` 时置 `status = 'closed'`），提交事务返回 `201 Created`。
 
 ### 3.5 结构指纹与启动期校验
 
@@ -170,20 +171,21 @@ $Stats | Select-Object version_number, total_count, timezone
 - **文本与空白**：长度按 Unicode 标量值（`str::chars().count()`）统计；空白判定遵循 Unicode `White_Space`（`U+0085` 为空白，`U+FEFF` 为非空白内容）；全面拒绝含 `U+0000` (NUL) 的字符串。
 - **数值语义**：统一使用有限 `f64`（IEEE 754 binary64），拒绝 `NaN` 与 `Infinity`；`1` 与 `1.0`、`-0.0` 与 `0.0` 归一为同一数值 `0.0`；评分题分值同时受 `i32` 与题面闭区间 `[min, max]` 约束。
 
-### 4.2 分版本三态统计口径
+### 4.2 分版本三态统计与渠道口径
 
-统计（`GET /api/surveys/{id}/statistics`）与导出一次只针对单个发布版本（默认当前版本）及左闭右开时间区间 `[from, to)`（RFC3339，精度至微秒；展示时区固定为 `Asia/Shanghai` `+08:00`）：
+统计（`GET /api/surveys/{id}/statistics`）与导出一次只针对单个发布版本（默认当前版本）、左闭右开时间区间 `[from, to)`（RFC3339，精度至微秒；展示时区固定为 `Asia/Shanghai` `+08:00`）与可选渠道筛选 `channel`（传 `__direct__` 匹配 `channel IS NULL` 的无渠道直达样本）；答卷分页列表与 CSV 导出额外支持按 `outcome`（`complete` / `screen_out`）筛选，统计概览忽略 `outcome` 以保持完整完成/甄别漏斗：
 
-- **三态恒等式**：通过该历史版本的 `FlowEvaluator` 重建每份答卷中各题的适用状态：
+- **完成/甄别漏斗与分日双序列**：`total_count = complete_count + screen_out_count`；`completion_rate` 与 `screen_out_rate` 在 `total_count == 0` 时为 `null`；`trend`（`DailyCount`）按上海自然日同时返回 `count`、`complete_count` 与 `screen_out_count`；`channels`（`ChannelCount`）按总提交数降序返回各渠道（含 `channel: null` 直达）的构成。
+- **三态恒等式**：直接读取提交时持久化的 `question_states`（不重算规则）：
   - `answered`（已答）、`unanswered`（路径内适用但未答）、`skipped`（被显示规则或分支跳过）。
-  - 恒满足：`applicable_count = answered_count + unanswered_count`，且 `total_count = applicable_count + skipped_count`。
+  - 各题仅统计 `outcome = complete` 样本，恒满足：`applicable_count = answered_count + unanswered_count`，且 `complete_count = applicable_count + skipped_count`。
 - **分母与空值**：选择题选项 `proportion = count / answered_count`（当 `answered_count == 0` 时返回 `null`）；数字题与评分题的均值/最值仅对 `answered` 样本计算（含合法 `0` 值，无有效回答时返回 `null`）。
 
 ### 4.3 CSV 导出与电子表格公式注入防护
 
-- 文件以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`version_id`、`version_number`、`submitted_at`，其中第二列 `outcome` 是该答卷的流程终点（`complete` / `screen_out`），随后为每道题的 `标题 [题目 UUID]`（有规则版本在每题后紧跟 `状态 [题目 UUID]` 列，取值为 `已答` / `适用未答` / `规则跳过`）。
+- 文件以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`channel`、`version_id`、`version_number`、`submitted_at (Asia/Shanghai +08:00)`，其中 `outcome` 是流程终点（`complete` / `screen_out`）、`channel` 为分发渠道标签（直达留空），随后为每道题的 `标题 [题目 UUID]`（有规则版本在每题后紧跟 `状态 [题目 UUID]` 列，取值为 `已答` / `适用未答` / `规则跳过`）。
 - 多选题答案在单个单元格内编码为 JSON 字符串数组（如 `["uuid1","uuid2"]`）。
-- **公式防护（`formula_safe`）**：任何单元格（含表头）若以 `=`、`+`、`-'、`@` 开头，或在前导空白/控制字符后出现上述字符，导出时自动在字段最前方前置单引号 `'`，防止 Excel / WPS 将用户文本作为公式执行。
+- **公式防护（`formula_safe`）**：任何单元格（含表头与 `channel` 列）若以 `=`、`+`、`-`、`@` 开头，或在前导空白/控制字符后出现上述字符，导出时自动在字段最前方前置单引号 `'`，防止 Excel / WPS 将用户文本作为公式执行。
 
 ---
 
@@ -198,15 +200,15 @@ $Stats | Select-Object version_number, total_count, timezone
 | 系统 | `GET` | `/health`、`/api/openapi.json` | 数据库就绪探针、OpenAPI 3.1 文档 |
 | 认证 | `POST` | `/api/auth/register`、`/api/auth/login`、`/api/auth/logout` | 注册普通用户、登录下发 Cookie、退出销毁当前 Session |
 | 认证 | `GET` / `PUT` | `/api/auth/me`、`/api/auth/password` | 获取当前登录用户、修改密码并撤销该账号全部 Session |
-| 问卷 | `GET` / `POST` | `/api/surveys` | 本人问卷分页列表（支持 `title`、`status`）/ 创建新问卷草稿 |
-| 问卷 | `GET` / `DELETE` | `/api/surveys/{id}` | 获取问卷详情與草稿 / 删除从未发布的草稿 |
+| 问卷 | `GET` / `POST` | `/api/surveys`、`/api/surveys/counts` | 本人问卷分页列表（支持 `title`、`status`）、四种有效状态聚合计数 / 创建新问卷草稿 |
+| 问卷 | `GET` / `DELETE` | `/api/surveys/{id}` | 获取问卷详情与草稿 / 删除从未发布的草稿 |
 | 问卷 | `PUT` / `GET` | `/api/surveys/{id}/draft`、`/api/surveys/{id}/preview` | 保存草稿（校验 `revision`）/ 预览已保存草稿与发布校验结果 |
 | 问卷 | `POST` | `/api/surveys/{id}/copy`、`/api/surveys/{id}/publish` | 复制为全新草稿 / 发布指定 `revision` 为不可变版本 |
-| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 更新填写模式（未发布前）与截止时间（`deadline` 三态语义） |
-| 问卷 | `POST` | `/api/surveys/{id}/close`、`.../resume`、`.../archive` | 关闭回收 / 显式恢复回收 / 不可撤销归档 |
-| 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、答卷分页列表、含原版本题面与三态的答卷详情 |
-| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../export.csv` | 分版本统计聚合、UTF-8 CSV 导出 |
-| 公开 | `GET` / `POST` | `/api/public/surveys/{id}`、`.../responses` | 读取当前可填题面与隐私说明 / 幂等提交答卷 |
+| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 三态增量更新 `mode`、`open_at`、`deadline`、`max_responses` 与 `access_code`（仅存摘要） |
+| 问卷 | `POST` | `/api/surveys/{id}/close`、`.../resume`、`.../archive` | 关闭回收 / 显式恢复回收（校验未到期且未满额）/ 不可撤销归档 |
+| 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、支持 `channel`/`outcome` 筛选的答卷分页、含原版本题面与渠道的答卷详情 |
+| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/趋势/渠道/逐题统计、文本题分页回答、含 `channel` 列的 UTF-8 CSV 导出 |
+| 公开 | `GET` / `POST` | `/api/public/surveys/{id}/meta`、`/api/public/surveys/{id}`、`.../responses` | 免口令元信息与 `server_now` / 校验开放时间与 `X-Survey-Access-Code` 后读取题面 / 防超发幂等提交 |
 | 治理 | `GET` / `PATCH` | `/api/admin/users`、`/api/admin/users/{id}` | 用户分页列表 / 禁用或启用账号（必填 `reason`） |
 | 治理 | `GET` / `PATCH` | `/api/admin/surveys`、`/api/admin/surveys/{id}` | 问卷治理列表、查看已发布题面 / 下架或恢复问卷（必填 `reason`） |
 | 治理 | `GET` | `/api/admin/audits` | 治理审计日志分页列表 |
@@ -219,12 +221,12 @@ $Stats | Select-Object version_number, total_count, timezone
 | --- | --- | --- |
 | `400 Bad Request` | `invalid_json`、`invalid_path`、`invalid_query` | JSON 语法/类型不匹配、包含未知字段、非规范 UUID |
 | `401 Unauthorized` | `unauthorized` | 未登录、Session 过期或被撤销、密码错误 |
-| `403 Forbidden` | `csrf_rejected`、`forbidden`、`account_disabled` | `Origin` 不匹配或缺少 `X-CSRF-Protection: 1`、非管理员访问 `/api/admin/*` |
+| `403 Forbidden` | `csrf_rejected`、`forbidden`、`account_disabled`、`invalid_access_code` | `Origin` 不匹配或缺少 `X-CSRF-Protection: 1`、非管理员访问 `/api/admin/*`、访问口令错误或未提供 |
 | `404 Not Found` | `not_found` | 资源不存在或不属于当前发布者 |
-| `409 Conflict` | `revision_conflict`、`mode_frozen`、`version_changed`、`idempotency_conflict`、`already_submitted`、`account_changed`、`survey_not_collecting` | 草稿修订号过期、首次发布后改模式、提交版本已过期、同幂等键载荷不同、登录限次已交过、浏览器声明账号与真实 Cookie 身份不一致、问卷已关闭/到期/下架 |
-| `413 Payload Too Large` | `body_too_large` | 请求体超过 `1 MiB`（`MAX_SUBMISSION_BYTES`） |
-| `422 Unprocessable Entity` | `validation_failed` | 题面/规则/流程/答案校验未通过（题目级错误携带 `question_id`） |
-| `429 Too Many Requests` | `rate_limited` | 触发认证或公开提交固定窗口限流 |
+| `409 Conflict` | `revision_conflict`、`mode_frozen`、`version_changed`、`idempotency_conflict`、`already_submitted`、`account_changed`、`not_yet_open`、`quota_reached`、`deadline_passed`、`collection_closed` | 草稿修订号过期、首次发布后改模式、提交版本已过期、同幂等键载荷不同、登录限次已交过、浏览器声明账号与真实 Cookie 身份不一致、未到开放时间、有效份数已满额或未扩容尝试恢复、已过截止时间或回收已关闭 |
+| `413 Payload Too Large` | `body_too_large` | 请求体超过 `1 MiB`（`MAX_SUBMISSION_BYTES`，草稿接口为 `8 MiB`） |
+| `422 Unprocessable Entity` | `validation_failed` | 题面/规则/流程/答案/时间窗/限额/口令格式/渠道校验未通过（题目级错误携带 `question_id`） |
+| `429 Too Many Requests` | `rate_limited` | 触发认证、公开提交或访问口令校验（20 次/分钟）固定窗口限流 |
 | `500 Internal Server Error` | `internal_error` | 内部异常（响应头附带 `X-Error-Id`，不泄露 SQL/ORM 原文） |
 | `503 Service Unavailable` | `not_ready` | `/health` 探测数据库不可达 |
 
@@ -246,8 +248,9 @@ $Stats | Select-Object version_number, total_count, timezone
 | `backend/src/tests/error_and_http.rs` | `AppError` 信封、状态码映射、抽取器与分页参数 |
 | `backend/src/tests/security_and_router.rs` | CSRF/Origin 守卫、固定窗口限流、安全响应头与路由合并 |
 | `backend/src/tests/auth_and_admin.rs` | 纯策略与 DTO 边界：用户名/密码规则、Argon2id 哈希验证、Session Cookie 解析与生成、管理员角色与治理原因校验 |
-| `backend/src/tests/surveys_and_submissions.rs` | 纯策略与契约：有效状态计算、实体枚举与 `schema.sql` 对齐、回收资格优先级、乐观锁与状态转移矩阵、模式冻结、UUIDv4 幂等键与提交载荷哈希 |
-| `backend/src/tests/reports.rs` | 三态统计恒等式、时间区间筛选与 CSV 公式注入防护 |
+| `backend/src/tests/surveys_and_submissions.rs` | 纯策略与契约：有效状态计算、实体枚举与 `schema.sql` 对齐、回收资格优先级、定时开放/满额/口令校验、乐观锁与状态转移矩阵、模式冻结、UUIDv4/UUIDv7 幂等键、渠道校验与提交载荷哈希 |
+| `backend/src/tests/reports.rs` | 三态统计恒等式、完成/甄别率、双序列趋势、渠道聚合与 `__direct__` 筛选、时间区间筛选与 CSV（含 `channel` 列）公式注入防护 |
+| `backend/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 集成测试：自动迁移、字面标题筛选、`login_once` + `screen_out` 唯一约束及高并发抢名额零超发（`max_responses` 与满额自动关闭） |
 
 编写约定：单元测试只验证本模块不变量，跨模块语义放进 `logic-core/tests/` 的契约集成测试，服务端真实 HTTP 路由与中间件行为在 `backend/src/tests/` 断言，避免同一路径被多层重复覆盖。
 

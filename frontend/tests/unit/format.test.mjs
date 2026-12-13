@@ -91,6 +91,7 @@ test('sanitizeChannel trims valid channels and rejects empty, control, or overlo
   }
   assert.equal(sanitizeChannel('  一食堂海报 '), '一食堂海报')
   assert.equal(sanitizeChannel(['302教室投屏', '备用渠道']), '302教室投屏')
+  assert.equal(sanitizeChannel([null, '一食堂海报']), '一食堂海报')
   assert.equal(sanitizeChannel('a'.repeat(32)), 'a'.repeat(32))
   assert.equal(sanitizeChannel('a'.repeat(33)), null)
   // 按 Unicode 标量值计数，32 个代理对字符依然合法

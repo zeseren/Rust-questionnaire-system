@@ -46,14 +46,14 @@
 | --- | --- | --- |
 | **FR-01** | 账号与认证 | 用户名与密码注册、登录、退出；查看当前账号资料；修改密码后在同一事务内撤销该账号全部设备的已有 Session |
 | **FR-02** | 问卷管理 | 创建草稿、分页查询本人问卷（按标题子串与状态筛选）、整卷复制为新草稿（重写全部配置 UUID）；未发布草稿可彻底删除，已发布问卷仅允许归档 |
-| **FR-03** | 问卷与规则编纂 | 编辑标题、说明、收集目的、结束语；增删、复制与排序六类题型；通过可视化构建器或文本 DSL 配置计算变量、题目显隐（`visible_if`）、动态必填（`required_if`）、自定义约束（`validate`）与前向页面分支流程（`flow`）；基于 `revision` 乐观锁保存草稿 |
-| **FR-04** | 预览与版本发布 | 未保存草稿在编辑器内直接内存试填（可切换桌面/手机视口）；服务端 `GET /api/surveys/{id}/preview` 仅保留为发布前对已保存草稿的校验（修订号与可发布性），不设独立的保存草稿预览页面；发布前执行完整结构、规则与流程拓扑校验；发布生成不可变版本快照，同内容重复发布幂等返回 `200 OK` |
-| **FR-05** | 回收生命周期 | 首次发布前设定填写模式（`anonymous` 或 `login_once`），发布后模式冻结；设置或调整截止时间（`deadline`）；手动关闭、显式恢复回收、不可撤销归档 |
-| **FR-06** | 受访者在线填写 | 展示调查说明、收集目的与隐私可见范围提示；按 WASM `FlowSession` 驱动：普通问卷隐式单页、一步完成必填与格式校验后直接提交，有规则问卷逐页分步渲染、回退沿历史前进、改答立即清理失效分支输入，抵达终点后展示核对清单并显式确认提交 |
-| **FR-07** | 幂等与原子提交 | 服务端按历史版本规则从入口重建有效路径，拒绝路径外、重复或越界答案；完整答卷原子入库；基于 UUIDv4 `idempotency_key` 实现同载荷幂等重放与异载荷 `409` 冲突拒绝 |
-| **FR-08** | 答卷明细查看 | 发布者按版本与 `[from, to)` 时间区间分页查看答卷列表及单份详情（附原版本题面与每题 `answered` / `unanswered` / `skipped` 状态） |
-| **FR-09** | 分版本统计分析 | 按版本与时间区间统计总答卷数、北京时间自然日回收趋势、每题三态计数、选择题选项占比、评分稀疏分布与均值、数字题均值/最值及文本回答列表 |
-| **FR-10** | 安全 CSV 导出 | 导出选定版本与时间范围内的 UTF-8 CSV（规则版本附每题状态列，多选存 JSON 数组）；对 `=`、`+`、`-`、`@` 开头字段自动前置 `'` 防护电子表格公式注入 |
+| **FR-03** | 问卷与规则编纂 | 编辑标题、说明、收集目的、结束语；增删、复制与排序六类题型；通过可视化构建器或文本 DSL 配置计算变量、题目显隐（`visible_if`）、动态必填（`required_if`）、自定义约束（`validate`）、前向页面分支流程（`flow`）及各 `end` 节点自定义结束语（支持 `complete` / `screen_out` 各自独立文案）；基于 `revision` 乐观锁保存草稿 |
+| **FR-04** | 预览与版本发布 | 未保存草稿在编辑器内直接内存试填（可切换桌面/手机视口）；服务端 `GET /api/surveys/{id}/preview` 仅保留为发布前对已保存草稿的校验（修订号与可发布性），不设独立的保存草稿预览页面；发布前执行完整结构、规则与流程拓扑校验（含 `screen_out` 节点问卷正式允许发布）；发布生成不可变版本快照，同内容重复发布幂等返回 `200 OK` |
+| **FR-05** | 回收生命周期与分发 | 首次发布前设定填写模式（`anonymous` 或 `login_once`），发布后模式冻结；支持定时开放（`open_at`，须早于 `deadline`）、截止时间（`deadline`）、有效回收份数上限（`max_responses`，仅统计 `complete` 样本，满额自动关闭）与可选访问口令门禁（4–16 位 ASCII 字母或数字，服务端仅存按问卷加域的 SHA-256 摘要，绝不回显明文）；支持手动关闭、显式恢复回收（已满额须先扩容或清空上限）、不可撤销归档，以及纯前端零依赖生成带 `?ch=` 渠道参数的矢量 SVG 二维码与纸墨高清海报 PNG |
+| **FR-06** | 受访者在线填写 | 公开元信息接口 `/meta` 免登录免口令返回标题、说明、收集目的、隐私提示、`open_at`、`server_now`、剩余名额与口令标志；未到 `open_at` 时按 `server_now` 校准倒计时并自动解锁（提前访问题面返回 `409 not_yet_open`）；启用口令门禁时通过内存会话与 `X-Survey-Access-Code` 头无 Cookie 核验并受独立限流保护；清洗并冻结 `?ch=` 渠道标签；按 WASM `FlowSession` 驱动作答与终点核对，展示节点自定义结束语与服务端 `SubmissionReceipt.message` |
+| **FR-07** | 幂等与并发防超发提交 | 服务端在 `surveys` 行级 `FOR UPDATE` 排他锁事务内按历史版本规则从入口重建有效路径，拒绝路径外、重复、越界答案或非法渠道；`complete` 与 `screen_out` 均持久化回执并共享 `login_once` 唯一约束；仅 `complete` 原子递增 `surveys.complete_count` 并在达到 `max_responses` 时同事务自动置为 `closed`；基于 UUIDv4/UUIDv7 `idempotency_key` 实现同载荷幂等重放（可跨越满额、口令变更、关闭与版本切换）与异载荷 `409` 冲突拒绝 |
+| **FR-08** | 答卷明细查看 | 发布者按版本、`[from, to)` 时间区间、分发渠道（`channel`，含 `__direct__` 匹配无渠道直达样本）与流程终点（`outcome`：`complete` / `screen_out`）分页查看答卷列表及单份详情（附原版本题面、渠道标记与每题 `answered` / `unanswered` / `skipped` 状态） |
+| **FR-09** | 分版本统计分析 | 按版本、时间区间与渠道统计总收卷、有效完成数/有效完成率、甄别结束数/甄别率、北京时间分日完成/甄别双序列趋势、分发渠道分布（支持点击渠道一键筛选）、每题三态计数、选择题选项占比、评分稀疏分布与均值、数字题均值/最值及文本回答分页列表 |
+| **FR-10** | 安全 CSV 导出 | 导出选定版本、时间区间、渠道与 `outcome` 筛选范围内的 UTF-8 CSV（固定前缀含 `receipt_id`、`outcome`、`channel`、`version_id`、`version_number`、`submitted_at`，规则版本附每题状态列，多选存 JSON 数组）；包括渠道在内的所有单元格统一前置 `'` 防护电子表格公式注入 |
 | **FR-11** | 平台治理与审计 | 管理员分页查看用户、问卷元数据（及已发布题面）与审计记录；禁用/启用用户或下架/恢复问卷必须填写原因并同事务写入 `audits` 表 |
 | **FR-12** | 隐私与知情提示 | 发布前强制要求填写收集目的；填写页明示匿名或登录限次规则；匿名模式绝不解析 Cookie 或记录账号 ID；日志与回执不泄露答案正文或秘密 |
 
@@ -73,14 +73,14 @@
 
 ## 4. 关键业务规则（BR）
 
-- **BR-01（可回收条件）**：新答卷入库必须同时满足：问卷状态为 `collecting`、未到 `deadline`、未归档、`taken_down == false`、发布者账号未禁用、提交 `version_id == current_version_id`。到期后自动视为 `closed`，延后或清空 `deadline` 后仍需显式调用 `resume` 才恢复回收。
-- **BR-02（固定锁序与重验）**：所有问卷写事务固定按「先锁发布者 `users`（`FOR SHARE` / `FOR NO KEY UPDATE`）→ 再锁 `surveys`（`FOR UPDATE`）」执行，并在持锁后重新验证当前操作者 Session；公开读题面与各类列表/报表查询统一使用 `RepeatableRead + ReadOnly` 快照，读写互不阻塞。
-- **BR-03（治理与业务状态正交）**：管理员解除下架（`taken_down = false`）或启用账号，绝不自动恢复已关闭、已到期或已归档的问卷；发布者恢复回收也无法绕过 `taken_down`。
-- **BR-04（版本不可变与复制隔离）**：每次发布生成不可变 `versions` 记录；复制问卷通过 `renew_ids` 生成全新题目、选项、变量与节点 UUID，不继承历史版本、答卷或限次记录。
+- **BR-01（可回收条件）**：新答卷入库必须同时满足：问卷状态为 `collecting`、已到 `open_at`（未到返回 `409 not_yet_open`）、未到 `deadline`（已到返回 `409 deadline_passed`）、有效份数未达 `max_responses`（已满返回 `409 quota_reached`）、未归档、`taken_down == false`、发布者账号未禁用、启用口令时通过 `X-Survey-Access-Code` 核验（失败返回 `403 invalid_access_code`）、提交 `version_id == current_version_id`。到期或满额后自动视为 `closed`，延长截止时间或调高/清空 `max_responses` 后仍需显式调用 `resume` 才恢复回收；`open_at > now` 不改变数据库 `status`。
+- **BR-02（固定锁序与无锁读路径）**：认证与用户治理写操作锁 `users`（`FOR NO KEY UPDATE`）；问卷发布者写操作、管理员下架与公开提交统一对目标 `surveys` 行加 `FOR UPDATE` 排他锁（绝不反向先锁 `surveys` 再锁 `users`），以此确保 `max_responses` 并发零超发且先 `INSERT INTO responses` 再累加 `complete_count`；公开读元信息/题面、分页列表、统计与 CSV 导出走无锁只读查询或 `RepeatableRead + ReadOnly` 快照。
+- **BR-03（治理与业务状态正交）**：管理员解除下架（`taken_down = false`）或启用账号，绝不自动恢复已关闭、已到期、已满额或已归档的问卷；发布者恢复回收也无法绕过 `taken_down` 或已满额限制。
+- **BR-04（版本不可变与复制隔离）**：每次发布生成不可变 `versions` 记录；复制问卷通过 `renew_ids` 生成全新题目、选项、变量与节点 UUID，不继承历史版本、答卷、有效计数、口令或限次记录。
 - **BR-05（幂等重放与跨版本限次）**：
-  - 匿名幂等键作用域为 `(survey_id, "anonymous", key_hash)`；登录限次幂等键作用域为 `(survey_id, respondent_id, key_hash)`。
-  - 登录限次由数据库部分唯一索引 `responses_once_per_account(survey_id, respondent_id)` 强制保证，同一账号跨所有发布版本最多成功提交一次。
-- **BR-06（三态统计恒等式）**：带规则版本按提交所属版本的 `FlowEvaluator` 重建路径，每题状态分为 `answered`、`unanswered`、`skipped`，严格满足 `applicable_count = answered_count + unanswered_count` 与 `total_count = applicable_count + skipped_count`。
+  - 匿名幂等键作用域为 `(survey_id, "anonymous", key_hash)`；登录限次幂等键作用域为 `(survey_id, respondent_id, key_hash)`；`channel` 纳入 `payload_hash` 计算。
+  - 登录限次由数据库部分唯一索引 `responses_once_per_account(survey_id, respondent_id)` 强制保证，同一账号跨所有发布版本最多成功提交一次（`complete` 与 `screen_out` 共享该约束）。
+- **BR-06（三态统计恒等式）**：提交时按所属版本的 `FlowEvaluator` 重建路径并持久化 `outcome` 与 `question_states`，总收卷 `total_count = complete_count + screen_out_count`；各题三态统计仅纳入 `outcome = complete` 样本，严格满足 `applicable_count = answered_count + unanswered_count` 与 `complete_count = applicable_count + skipped_count`。
 
 ---
 
@@ -103,6 +103,6 @@
 
 | 验证层级 | 覆盖范围与执行方式 |
 | --- | --- |
-| Rust 领域与 WASM 边界测试 | `cargo test --locked --workspace`：`logic-core/src/tests/{identity,domain,logic,logic_document,flow,logic_text}.rs` 模块化单元测试、`logic-core/tests/{domain,logic,flow,logic_text}.rs` 领域契约集成测试（与 `fixtures/survey-logic/` 共读人工预期）、`logic-wasm/tests/smoke.rs` WASM JSON 信封边界测试，以及 `backend/src/tests/{config,error_and_http,security_and_router,auth_and_admin,surveys_and_submissions,reports}.rs` 模块化单元与 HTTP 边界测试；无需数据库即可验证题型边界、三值逻辑、变量拓扑、前向流程、文本 DSL、错误信封与路由安全 |
-| 前端回归与类型/构建检查 | `pnpm run test:regression` 递归执行 `frontend/tests/{contract,unit,integration}/`：`contract/` 共读 `fixtures/survey-logic/` 并加载真实入库 WASM；`unit/` 覆盖 17 个模块（`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`）；`integration/` 覆盖 `editor-workflow`、`flow-inputs`；共享 `frontend/tests/helpers/{fixtures,documents,browser}.mjs` 夹具缓存、固定身份构造器与浏览器环境桩。另有 `pnpm run build`（`vue-tsc --noEmit` + Vite 生产打包）与 `pnpm run format:check` |
+| Rust 领域、WASM 与真实 DB 测试 | `cargo test --locked --workspace`：`logic-core/src/tests/{identity,domain,logic,logic_document,flow,logic_text}.rs` 模块化单元测试、`logic-core/tests/{domain,logic,flow,logic_text}.rs` 领域契约集成测试（与 `fixtures/survey-logic/` 共读人工预期）、`logic-wasm/tests/smoke.rs` WASM JSON 信封边界测试，以及 `backend/src/tests/{config,error_and_http,security_and_router,auth_and_admin,surveys_and_submissions,reports}.rs` 模块化单元与 HTTP 边界测试（无需数据库）；另有由 `TEST_DATABASE_URL` 门控的 `backend/tests/pg_integration.rs`，验证真实 PostgreSQL 18 迁移、字面标题筛选、`login_once` + `screen_out` 唯一约束及高并发抢名额零超发 |
+| 前端回归与类型/构建检查 | `pnpm run test:regression` 递归执行 `frontend/tests/{contract,unit,integration}/`：`contract/` 共读 `fixtures/survey-logic/` 并加载真实入库 WASM；`unit/` 覆盖 19 个模块（`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`、`uuid`、`qr`）；`integration/` 覆盖 `editor-workflow`、`flow-inputs`；共享 `frontend/tests/helpers/{fixtures,documents,browser}.mjs` 夹具缓存、固定身份构造器与浏览器环境桩。另有 `pnpm run build`（`vue-tsc --noEmit` + Vite 生产打包）与 `pnpm run format:check` |
 | 真实服务与浏览器端到端验证 | 基于 PostgreSQL 18 实例、Rust API 与 Chromium 浏览器完成注册登录、四工作区编纂、可视化与文本 DSL 切换、草稿预览、分步填写与幂等提交、三态统计与 CSV 导出、管理员治理审计，以及浅色/深色主题与 `375px` 移动视口渲染验证 |

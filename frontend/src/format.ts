@@ -50,7 +50,7 @@ export function toTimestamp(value: string): string | null {
 }
 /** 清洗渠道参数：去首尾空白，校验 1..=32 个 Unicode 标量值且不含控制字符，非法返回 null。 */
 export function sanitizeChannel(raw: unknown): string | null {
-  const candidate = Array.isArray(raw) ? raw[0] : raw
+  const candidate = Array.isArray(raw) ? raw.find((item) => typeof item === 'string') : raw
   if (typeof candidate !== 'string') return null
   const trimmed = candidate.trim()
   if (!trimmed) return null

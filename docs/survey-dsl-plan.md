@@ -109,7 +109,7 @@ logic-core/src/
 | --- | --- | --- |
 | `page` | `id`, `question_ids`, `next` | 页面节点：展示本页内可见题目，当前页无校验错误时按 `next` 推进 |
 | `branch` | `id`, `branches` (`1..=16` 条 `{when, target}`), `otherwise` | 条件分支：按顺序匹配第一条求值为 `true` 的 `when`；遇到 `unknown` 报错停止；全为 `false` 走 `otherwise` |
-| `end` | `id`, `outcome` (`complete` \| `screen_out`) | 结束节点：`complete` 表示可提交；含 `screen_out` 的草稿仅支持预览试填，禁止发布 |
+| `end` | `id`, `outcome` (`complete` \| `screen_out`), `message?` | 结束节点：`complete` 与 `screen_out` 均支持发布并持久化回执；`screen_out` 计入总收卷、分日趋势与登录限次，但不计入各题统计分母与有效回收上限。可选 `message` 为节点级自定义结束语（≤ 1000 个 Unicode 标量值，禁 `\0`），缺省时由服务端回退到问卷级 `thank_you`（仅 `complete`）或系统默认文案 |
 
 - **前向无环图（DAG）**：`entry` 必须是首个节点且为 `page`；所有跳转边（`next`、`target`、`otherwise`）只能指向数组中下标更大的后续节点。
 - **题目全覆盖且保序**：所有 `page` 节点的 `question_ids` 按节点顺序拼接后，必须恰好等于 `Document.questions` 的题目 ID 序列（不重、不漏、不乱序）。
@@ -119,11 +119,11 @@ logic-core/src/
 
 - **交互式会话（`FlowSession`）**：
   - `change(question_id, value)`：仅允许修改当前页可见题；就地更新输入后从入口重算有效路径，自动清理不再适用分支上的输入并记录在快照 `cleared` 中。
-  - `next`：校验当前页可见题的必填与 `validate` 约束，通过后沿有效边推进至下一非空可见页或 `end` 节点，并记录访问历史 `history`。
+  - `next`：校验当前页可见题的必填与 `validate` 约束，通过后沿有效边推进至下一非空可见页或 `end` 节点，并记录访问历史 `history`；抵达 `end` 节点时，快照 `FlowSnapshot.end_message` 透传该节点的自定义结束语（未配置时为 `null`）。
   - `previous`：沿 `history` 回退至上一实际访问页面。
 - **服务端提交重建（`FlowEvaluator`）**：
-  - 服务端不信任客户端上传的路径或历史，仅接收 `{ version_id, idempotency_key, answers }`。
-  - 从入口按历史版本规则逐步推进：拒绝任何隐藏题或未途经分支题目的答案（即使为 `null`），仅将已校验通过的路径内答案纳入上下文，最终生成规范化 `answers` 与覆盖全卷题目的三态表 `question_states`（`answered` / `unanswered` / `skipped`）。
+  - 服务端不信任客户端上传的路径或历史，仅接收 `{ version_id, idempotency_key, answers, channel? }`。
+  - 从入口按历史版本规则逐步推进：拒绝任何隐藏题或未途经分支题目的答案（即使为 `null`），仅将已校验通过的路径内答案纳入上下文，最终生成规范化 `answers`、覆盖全卷题目的三态表 `question_states`（`answered` / `unanswered` / `skipped`）、流程终点 `outcome` 以及命中终点的自定义文案 `EvaluatedResponse.end_message`（供 `SubmissionReceipt.message` 按「节点结束语 > 问卷 `thank_you` > 默认文案」解析）。
 
 ---
 
@@ -148,10 +148,10 @@ validate q2 = answer(q2) == q2_o1;
 
 entry n1;
 page n1 [q1, q2] -> finish;
-end finish = complete;
+end finish = complete "感谢完成本次调研！";
 ```
 
-- **绑定与声明顺序**：所有 `bind <question|option|variable|node> <alias> = "<uuid>";` 位于文件头部，随后声明 `let`、`visible`、`required`、`validate` 以及 `entry`、`page`、`branch`、`end`。
+- **绑定与声明顺序**：所有 `bind <question|option|variable|node> <alias> = "<uuid>";` 位于文件头部，随后声明 `let`、`visible`、`required`、`validate` 以及 `entry`、`page`、`branch`、`end`。其中 `end` 支持可选字符串结束语：`end <node> = <complete|screen_out> ["自定义结束语"];`。
 - **别名与保留字**：别名必须是合法标识符（ASCII 字母或 `_` 开头，后续为字母、数字或 `_`），不能与保留字重名：`dsl`、`semantics`、`bind`、`question`、`option`、`variable`、`node`、`let`、`visible`、`required`、`validate`、`entry`、`page`、`branch`、`when`、`if`、`then`、`else`、`end`、`complete`、`screen_out`、`true`、`false`、`boolean`、`number`、`text`、`choice`、`choices`、`answer`、`answered`、`selected`、`contains_any`、`contains_all`、`contains`、`starts_with`、`matches`、`coalesce`、`length`、`all`、`any`、`round`、`floor`、`ceil`。`parse` 产出的 `aliases` 只保存格式化器无法自行还原的 `bind` 别名：既不是该实体的默认名，也不是默认名让位于其它自定义别名后追加的后缀名，保证 `parse(format(parse(t))) == parse(t)`。
 - **运算符优先级（PrattParser，从低到高）**：
   1. `||`
@@ -163,4 +163,4 @@ end finish = complete;
 - **同运算符链扁平化**：`a && b && c` / `a || b || c` 生成单个 `all` / `any` 节点；左操作数已是同名节点时直接追加右操作数。预算按 `depth = max(左.depth, 右.depth + 1)`、`nodes = 左.nodes + 右.nodes` 逐次检查。
 - **条件选择**：三元条件必须显式闭合：`if 条件 then 真值 else 假值 end`，缺少 `end` 报语法错误。
 - **内置函数**：`call` 只接受内置函数名。`matches(文本, "正则")` 的第二个参数必须是字符串字面量；`round(x)` / `round(x, 2)`、`floor(...)`、`ceil(...)` 的 `digits` 必须是非负整数字面量（省略即 0），JSON 始终写出 `digits`。变量与选项在表达式位置直接裸写别名。
-- **确定性格式化（`format_logic_text`）**：唯一实现在 `logic-core/src/logic_text.rs`。别名优先取 `logic.aliases` 中该 ID 的值，否则按位置生成默认名 `q{n}`、`q{n}_o{m}`、`v{n}`、`n{n}`；默认名与已占用别名冲突时追加 `_2`、`_3`… 直到不冲突（已删除实体的别名忽略）。`variable` / `option` 写裸别名；`if` 写 `if c then a else b end`；`all` / `any` 仍写函数形式；`matches` / `round` / `floor` / `ceil` 写回对应函数，`digits` 为 0 时省略第二参数。保留数字常量原文，严格满足往返等价 `parse(format(parse(t))) == parse(t)`。
+- **确定性格式化（`format_logic_text`）**：唯一实现在 `logic-core/src/logic_text.rs`。别名优先取 `logic.aliases` 中该 ID 的值，否则按位置生成默认名 `q{n}`、`q{n}_o{m}`、`v{n}`、`n{n}`；默认名与已占用别名冲突时追加 `_2`、`_3`… 直到不冲突（已删除实体的别名忽略）。`variable` / `option` 写裸别名；`if` 写 `if c then a else b end`；`all` / `any` 仍写函数形式；`matches` / `round` / `floor` / `ceil` 写回对应函数，`digits` 为 0 时省略第二参数；`end` 节点在 `message` 为 `None` 时输出 `end n = outcome;`，为 `Some(msg)` 时以标准 JSON 转义双引号字面量输出 `end n = outcome "...";`。保留数字常量原文，严格满足往返等价 `parse(format(parse(t))) == parse(t)`。

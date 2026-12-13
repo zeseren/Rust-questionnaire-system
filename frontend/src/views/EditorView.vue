@@ -107,6 +107,10 @@ const textPending = ref(false)
 watch(accessCodeInput, (value) => {
   if (value.trim()) clearAccessCode.value = false
 })
+function requestClearAccessCode() {
+  clearAccessCode.value = true
+  accessCodeInput.value = ''
+}
 function parseMaxResponses(raw: string): number | null | 'invalid' {
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -888,10 +892,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="text-button danger-text"
                   :disabled="locked"
-                  @click="
-                    clearAccessCode = true
-                    accessCodeInput = ''
-                  "
+                  @click="requestClearAccessCode"
                 >
                   清除口令
                 </button>

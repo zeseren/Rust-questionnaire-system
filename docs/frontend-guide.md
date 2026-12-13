@@ -8,11 +8,11 @@
 
 | 路由路径 | 视图组件 | 核心流程与职责 |
 | --- | --- | --- |
-| `/`、`/surveys`、`/archive` | `DashboardView.vue` | **工作台与案卷库**：展示核心指标账本栏（全部、回收中、草稿、已归档）、案卷列表/卡片视图切换、按状态与标题搜索、新建问卷（空白或三套内置规则模板）、复制问卷 |
+| `/`、`/surveys`、`/archive` | `DashboardView.vue` | **工作台与案卷库**：展示核心指标账本栏（全部、回收中、草稿、已归档）、案卷列表/卡片视图切换、开放/截止时间摘要、有效限额进度与口令保护标牌、已发布卡片行「二维码」快捷入口、按状态与标题搜索、新建问卷（空白或三套内置规则模板）、复制问卷 |
 | `/login`、`/register` | `AuthView.vue` | **认证入口**：普通用户注册、全角色统一登录（管理员登录后侧边栏自动展示「平台管理」入口），支持安全站内跳转 `redirect` |
-| `/surveys/:id/edit` | `EditorView.vue` | **四工作区编纂台**：<br>1. **题目设计**：问卷标题、说明、收集目的、结束语及六类题型配置；<br>2. **规则与跳题**：可视化条件/变量/页面流程编辑与松烟墨文本 DSL 控制台双向切换；<br>3. **试填预览**：基于内存会话直接试填当前未保存草稿，可切换桌面/手机宽度；<br>4. **回收设置**：填写模式（公开匿名 / 登录限次）、截止时间、发布、关闭/恢复、归档、删除草稿与分享链接复制 |
-| `/s/:id` | `FillView.vue` | **受访者沉浸填写页**：公开匿名直接作答，登录限次模式先认证；所有问卷统一由 WASM `FlowSession` 驱动，普通问卷为隐式单页、无核对页、一步提交，有规则问卷分步渲染、回退自动清理失效分支答案、抵达终点后进入核对页确认提交；首次提交由 `newId()` 生成 UUIDv7 幂等键并在重试时原样冻结 |
-| `/surveys/:id/reports` | `ReportsView.vue` | **分版本报表与导出**：按发布版本与北京时间 `[from, to)` 范围筛选；展示回收汇总、自然日趋势、各题三态计数（已答 / 适用未答 / 规则跳过）、选项占比、评分分布、数值统计、答卷明细弹窗与 CSV 下载 |
+| `/surveys/:id/edit` | `EditorView.vue` | **四工作区编纂台**：<br>1. **题目设计**：问卷标题、说明、收集目的、结束语及六类题型配置；<br>2. **规则与跳题**：可视化条件/变量/页面流程（含 `end` 节点自定义结束语编辑与概览预览）与松烟墨文本 DSL 控制台双向切换；<br>3. **试填预览**：基于内存会话直接试填当前未保存草稿，可切换桌面/手机宽度；<br>4. **回收设置**：填写模式（公开匿名 / 登录限次）、定时开放（`open_at`）、截止时间（`deadline`）、有效回收份数上限（`max_responses`）与进度条、访问口令状态/设置/清除、发布、关闭/恢复、归档、删除草稿，以及顶栏/回收设置「二维码与海报」弹窗（`QrShareModal.vue`） |
+| `/s/:id` | `FillView.vue` | **受访者沉浸填写页**：支持 `?ch=` 渠道参数清洗与冻结；先拉取免登录 `/meta`，未开放时基于 `server_now` 展示精准倒计时并自动解锁，启用口令时展示内存态口令门禁（经 `X-Survey-Access-Code` 发送），登录限次先认证，名额紧张时展示余量提醒；所有问卷统一由 WASM `FlowSession` 驱动，抵达终点确认页优先展示 `snapshot.end_message`，提交回执直接展示服务端 `receipt.message`；首次提交由 `newId()` 生成 UUIDv7 幂等键并在重试时原样冻结 |
+| `/surveys/:id/reports` | `ReportsView.vue` | **分版本报表与导出**：按发布版本、北京时间 `[from, to)`、分发渠道（含 `__direct__` 直达筛）与答卷状态（`outcome`，作用于明细与导出）筛选；展示有效完成率/甄别率漏斗徽章、分日完成/甄别双色叠柱趋势、分发渠道统计面板与一键筛选、各题三态计数、选项占比、评分分布、数值统计、答卷明细/详情渠道标记与 CSV 下载 |
 | `/admin` | `AdminView.vue` | **平台治理**（仅管理员）：用户分页列表与禁用/启用、问卷治理列表与下架/恢复（可查看当前已发布题面，不暴露他人答卷）、操作审计日志列表 |
 | `/settings` | `SettingsView.vue` | **账户设置**：查看账户角色、切换外观主题（浅色 / 深色 / 跟随系统）、修改密码（成功后全设备会话失效并跳转登录） |
 | `/:pathMatch(.*)*` | `NotFoundView.vue` | **404 页面**：提供返回工作台出口 |
@@ -47,10 +47,13 @@ frontend/
 └── src/
     ├── main.ts / App.vue       # 应用挂载、左侧编辑部导航栏、顶栏、全局提示与会话过期弹窗
     ├── router.ts / stores.ts   # 路由守卫与 Pinia 状态（useAuth、useAppearance、useNotice）
-    ├── api.ts / resource.ts    # Fetch 封装（含 CSRF 头与覆盖正文读取的 30s 超时）、带序号防竞态的异步资源加载器
+    ├── api.ts / resource.ts    # Fetch 封装（含 CSRF、X-Expected-Account 与 X-Survey-Access-Code 头及 30s 超时）、防竞态异步资源加载器
     ├── json.ts / types.ts      # JSON 编解码助手与完整 API / 领域 TypeScript 类型定义
     ├── value-contract.ts       # Unicode 空白判定（U+0085 为空白、U+FEFF 为内容）与标量计数校验
-    ├── numbers.ts / format.ts  # 数字输入清洗与数字文法判定；北京时间格式化、状态名与分享链接
+    ├── numbers.ts / format.ts  # 数字输入清洗与文法判定；北京时间格式化、倒计时格式化、sanitizeChannel、状态名与带渠道分享链接
+    ├── qr.ts                   # 零外部依赖 ISO/IEC 18004 Byte UTF-8 V1–V12 ECC-M 二维码矩阵与单 <path> 矢量 SVG 生成器
+    ├── pending-submission.ts   # 填报草稿与未决提交冻结作用域（载荷持久化，访问口令仅驻留内存不落盘）
+    ├── uuid.ts                 # 浏览器与 Node 共用的 RFC 4122 UUIDv7 生成器
     ├── documents.ts / answers.ts # 新题与复制题身份生成、文本上限常量；作答输入类型、是否已答判定与本地提交载荷校验
     ├── survey-templates.ts     # 三套内置规则问卷模板（满意度回访、产品体验调研、活动报名）
     ├── logic.ts                # LogicError / LogicTextError 错误类型与中文文案映射
@@ -60,10 +63,10 @@ frontend/
     ├── logic-text-tools.ts     # 文本 DSL 签名比对、可读别名绑定提取与 Unicode 行列偏移换算
     ├── wasm/                   # index.ts 引擎包装层与 pkg/ 入库 WASM 五件套
     ├── styles.css              # Editorial Craft 设计令牌、字体阶梯、侧边栏、刊头与概览卡片样式
-    ├── application.css         # 表单控件、面板、公开填写纸张舞台、报表图表、治理表格与认证页样式
-    ├── editor.css              # 四工作区切换栏、可视化规则卡片、流程概览节点与松烟墨 DSL 控制台样式
+    ├── application.css         # 表单控件、面板、公开填写纸张舞台（倒计时、口令门禁）、报表漏斗/双色叠柱/渠道图、治理表格与认证页样式
+    ├── editor.css              # 四工作区切换栏、回收限额/口令控件、二维码纸墨海报弹窗、可视化规则卡片与松烟墨 DSL 控制台样式
     ├── views/                  # 8 个路由页面组件
-    └── components/             # 19 个业务与基础 UI 组件
+    └── components/             # 20 个业务与基础 UI 组件（含 QrShareModal.vue 纸墨二维码海报弹窗）
 ```
 
 ---
@@ -88,9 +91,10 @@ frontend/
 
 ### 4.4 填写会话与幂等提交重试
 
-- **WASM 会话驱动**：填写页与编辑器试填预览共用 `FlowFields.vue` + `FlowInputs` + WASM `FlowSession`。普通问卷以隐式单页呈现，提交时临时前进完成本页必填与格式校验，通过后直接提交、不进入核对页；有规则问卷修改答案（`change`）会从入口重算有效路径并立即清理被跳过分支上的旧输入，抵达 `complete` 终点后展示核对清单，须显式确认才发起提交。`FlowSnapshot` 同时返回稳定错误码 `errors` 与题级可修正说明 `error_messages`；数字输入停留在未完成的过渡前缀（如 `-`、`12.`、`1e-`）时不提前判错，失焦结算后才显示结果。界面文案优先使用服务端题级错误，其次使用引擎 `error_messages`，最后才回退 `errors` 的稳定错误码文案。
+- **定时开放、口令门禁与渠道采集**：进入 `/s/:id` 时经 `format.ts` 的 `sanitizeChannel` 清洗 `?ch=` 渠道参数；先读取 `/meta` 并以 `Date.parse(server_now) - Date.now()` 校准本地时钟，未到 `open_at` 时渲染翻页式倒计时牌并在归零瞬间自动解锁；启用口令时渲染门禁卡片，输入口令仅保存在组件内存与内存态 `FrozenPending.accessCode`（绝不写入 `localStorage`），经 `X-Survey-Access-Code` 请求头发送并在 403/429 时给出明确反馈。
+- **WASM 会话与节点结束语驱动**：填写页与编辑器试填预览共用 `FlowFields.vue` + `FlowInputs` + WASM `FlowSession`。普通问卷以隐式单页呈现，提交时临时前进完成本页必填与格式校验，通过后直接提交、不进入核对页；有规则问卷修改答案（`change`）会从入口重算有效路径并立即清理被跳过分支上的旧输入，抵达终点后在核对页优先展示 `snapshot.end_message`，须显式确认才发起提交；提交成功回执直接展示服务端解析后的 `receipt.message`。`FlowSnapshot` 同时返回稳定错误码 `errors` 与题级可修正说明 `error_messages`；数字输入停留在未完成的过渡前缀（如 `-`、`12.`、`1e-`）时不提前判错，失焦结算后才显示结果。界面文案优先使用服务端题级错误，其次使用引擎 `error_messages`，最后才回退 `errors` 的稳定错误码文案。
 - **暂存进度恢复**：未提交进度按问卷与发布版本写入本地；重新打开时按顺序回放事件，只应用形状有效且当前路径可用的成功前缀（普通问卷只认改答），跳过页或损坏事件不会被当作已恢复。`FlowFields` 通过 `replayed(applied, total)` 通知父级展示全成功、部分恢复或全失败反馈；重置与空草稿不会重新弹出恢复提示。
-- **冻结载荷与幂等重放**：点击提交时由 `newId()` 生成一次 UUIDv7 作为 `idempotency_key`，随后将原版本、原答案与该键一起冻结，重试不会再生成新键。若遇到网络中断、30 秒读取超时或 `5xx` 错误，页面仅展示「重试原提交」按钮。`login_once` 模式重试时携带 `X-Expected-Account: <首次提交的账号 ID>` 条件头；后端先按 Cookie 认证，再核对声明账号与真实身份一致，不一致返回 `409 account_changed`，声明头绝不能覆盖认证结果。匿名模式完全不采集、不发送账号 ID。
+- **冻结载荷与幂等重放**：点击提交时由 `newId()` 生成一次 UUIDv7 作为 `idempotency_key`，随后将原版本、原答案、渠道标签 `channel` 与该键一起冻结，重试不会再生成新键（访问口令仅留在内存不落盘）。若遇到网络中断、30 秒读取超时或 `5xx` 错误，页面仅展示「重试原提交」按钮。`login_once` 模式重试时携带 `X-Expected-Account: <首次提交的账号 ID>` 条件头；后端先按 Cookie 认证，再核对声明账号与真实身份一致，不一致返回 `409 account_changed`，声明头绝不能覆盖认证结果。匿名模式完全不采集、不发送账号 ID。
 - **版本更新保护**：若提交时返回 `409 version_changed`，页面保留用户已填内容并提示在新窗口打开最新题面核对，绝不把旧答案静默映射到新版本。
 
 ---
@@ -146,7 +150,7 @@ frontend/
 | 目录 / 文件 | 覆盖内容 |
 | --- | --- |
 | `tests/contract/` | 与 Rust 共读 `fixtures/survey-logic/` 中 `flows`、`input-contracts` 与 `texts` 三份夹具的跨端语义契约 |
-| `tests/unit/`（17 个模块） | 纯函数与基础设施契约：`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope` |
+| `tests/unit/`（19 个模块） | 纯函数与基础设施契约：`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`、`uuid`、`qr` |
 | `tests/integration/` | 跨模块流程：`editor-workflow`、`flow-inputs`，组合编辑器工具、`FlowSession` 与页面级输入适配 |
 | `tests/helpers/fixtures.mjs` | `fixtures/survey-logic/` 的进程内只读缓存与命名夹具读取 |
 | `tests/helpers/documents.mjs` | 固定 v4 UUID 的问卷/题目构造器，断言可直接引用常量 |

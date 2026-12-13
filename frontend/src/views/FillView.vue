@@ -6,14 +6,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave, RouterLink, useRoute } from 'vue-router'
 import { api, ApiError, message } from '../api'
-import { dateTime, shareLink } from '../format'
+import { dateTime, sanitizeChannel, shareLink } from '../format'
 import { decode } from '../json'
 import {
   ANONYMOUS_SCOPE,
   draftKeyFor,
   freezePending,
   pendingKeyFor,
-  sanitizeChannel,
   scopeFor,
 } from '../pending-submission'
 import type { FrozenPending } from '../pending-submission'
@@ -369,7 +368,7 @@ async function loadSurvey(options: { silentLoading?: boolean } = {}) {
       errorCode.value = reason.code
       if (reason.status === 401) {
         loginNeeded.value = true
-      } else if (reason.code === 'invalid_access_code' || reason.status === 403) {
+      } else if (reason.code === 'invalid_access_code') {
         accessCode.value = ''
         accessCodeError.value = '访问口令错误，请核对大小写或向发布者确认后重试。'
       } else if (reason.status === 429 || reason.code === 'rate_limited') {
@@ -530,7 +529,7 @@ async function submit(flowAnswers?: Answer[]) {
       }
       if (reason.status === 401) loginNeeded.value = true
       if (reason.code === 'version_changed') versionChanged.value = true
-      if (reason.code === 'invalid_access_code' || reason.status === 403) {
+      if (reason.code === 'invalid_access_code') {
         accessCode.value = ''
         accessCodeError.value = '访问口令无效或已被更新，请重新输入后提交；当前回答仍然保留。'
         error.value = accessCodeError.value
@@ -787,7 +786,7 @@ onBeforeUnmount(() => {
         <div v-if="versionChanged" class="notice mt">
           <div>
             问卷已经更新，当前输入已保留供核对。
-            <a :href="shareLink(id)" target="_blank" rel="noopener" class="accent">
+            <a :href="shareLink(id, initialChannel)" target="_blank" rel="noopener" class="accent">
               在新窗口打开最新题面
             </a>
             ，请按新题面重新填写。
@@ -825,7 +824,7 @@ onBeforeUnmount(() => {
           <div class="actions fill-footer-left">
             <a
               v-if="versionChanged"
-              :href="shareLink(id)"
+              :href="shareLink(id, initialChannel)"
               target="_blank"
               rel="noopener"
               class="text-button accent"
