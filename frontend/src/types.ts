@@ -10,6 +10,8 @@ export interface Choice {
 interface QuestionBase {
   id: string
   title: string
+  /** 题目补充说明（为空时省略，最多 1000 个 Unicode 字符）。 */
+  description?: string
   required: boolean
 }
 export type Question = QuestionBase &
@@ -133,7 +135,10 @@ export interface Submission {
   idempotency_key: string
   answers: Answer[]
   channel?: string | null
+  /** 填答耗时（毫秒，0..=604_800_000），可选。 */
+  duration_ms?: number | null
 }
+export type SubmitRequest = Submission
 export interface Receipt {
   status: 'submitted'
   receipt_id: string
@@ -149,19 +154,23 @@ export interface ReportSelection {
   from: string | null
   to: string | null
 }
-/** 报表筛选参数：版本、时间区间、可选渠道及答卷结果。 */
+/** 报表筛选参数：版本、时间区间、可选渠道、答卷结果与最短耗时阈值。 */
 export interface ReportFilter {
   version_id?: string
   from?: string | null
   to?: string | null
   channel?: string | null
   outcome?: FlowOutcome | null
+  /** 最短填答耗时过滤阈值（秒，0..=86_400）。 */
+  min_duration_seconds?: number | null
 }
 export interface ResponseSummary {
   receipt_id: string
   submitted_at: string
   outcome: FlowOutcome
   channel: string | null
+  /** 填答耗时（毫秒）；未上报时为 null。 */
+  duration_ms: number | null
 }
 export interface ResponseDetail extends Omit<ReportSelection, 'from' | 'to'>, ResponseSummary {
   document: SurveyDocument
@@ -214,15 +223,94 @@ export interface ChannelCount {
   complete_count: number
   screen_out_count: number
 }
+export interface DurationSummary {
+  count: number
+  mean_ms: number | null
+  median_ms: number | null
+  min_ms: number | null
+  max_ms: number | null
+}
 export interface Statistics extends ReportSelection {
   total_count: number
   complete_count: number
   screen_out_count: number
   completion_rate: number | null
   screen_out_rate: number | null
+  /** 因未达到最短耗时阈值被排除的正式提交份数。 */
+  excluded_fast_count: number
+  /** 过滤后有效完成样本的填答耗时摘要。 */
+  duration_summary: DurationSummary
   trend: DailyCount[]
   channels: ChannelCount[]
   questions: QuestionStatistics[]
+}
+export interface CrossTabQuery extends ReportFilter {
+  row_question_id: string
+  col_question_id: string
+}
+export interface CrossTabSampleSummary {
+  complete_count: number
+  excluded_skipped_count: number
+  both_applicable_count: number
+  unanswered_either_count: number
+  joint_answered_count: number
+}
+export interface CrossTabQuestionMeta {
+  question_id: string
+  title: string
+  type: Question['type']
+  multiple: boolean
+}
+export interface CrossTabColumn {
+  key: string
+  label: string
+}
+export interface CrossTabCell {
+  col_key: string
+  count: number
+  row_proportion: number | null
+  col_proportion: number | null
+  total_proportion: number | null
+  expected_count: number | null
+}
+export interface CrossTabNumericSummary {
+  count: number
+  mean: number | null
+  std_dev: number | null
+  median: number | null
+  min: number | null
+  max: number | null
+}
+export interface CrossTabRow {
+  key: string
+  label: string
+  row_answered_count: number
+  cells: CrossTabCell[]
+  numeric_summary: CrossTabNumericSummary | null
+}
+export interface CrossTabColumnTotal {
+  col_key: string
+  count: number
+  proportion: number | null
+}
+export interface CrossTabChiSquare {
+  value: number
+  degrees_of_freedom: number
+  p_value: number
+  cramers_v: number | null
+  min_expected: number
+  low_expected_ratio: number
+  warning: string | null
+}
+export interface CrossTabResponse extends ReportSelection {
+  sample_summary: CrossTabSampleSummary
+  row_question: CrossTabQuestionMeta
+  col_question: CrossTabQuestionMeta
+  columns: CrossTabColumn[]
+  rows: CrossTabRow[]
+  column_totals: CrossTabColumnTotal[]
+  chi_square: CrossTabChiSquare | null
+  chi_square_note: string | null
 }
 export interface AdminUser extends User {
   disabled: boolean
@@ -312,4 +400,10 @@ export interface FlowSnapshot {
   error_messages: Record<string, string>
   route_error: LogicErrorCode | null
   cleared: string[]
+  /** 含动态插值模板的可见题目渲染后标题；无模板问卷为空对象。 */
+  rendered_titles: Record<string, string>
+  /** 含动态插值模板的可见题目渲染后说明；无模板问卷为空对象。 */
+  rendered_descriptions: Record<string, string>
+  /** 抵达终点时经动态插值后的最终结束语（含回退到问卷级 thank_you 的结果）。 */
+  rendered_end_message: string | null
 }

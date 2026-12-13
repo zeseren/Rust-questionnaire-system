@@ -89,6 +89,30 @@ export class FlowSession {
 if (Symbol.dispose) FlowSession.prototype[Symbol.dispose] = FlowSession.prototype.free;
 
 /**
+ * 完整文档编译预检：同时校验规则、流程与全部动态插值模板（含无 `logic` 文档及 `thank_you`）。
+ * @param {string} document_json
+ * @returns {string}
+ */
+export function compile_document(document_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        const ptr0 = passStringToWasm0(document_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.compile_document(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        deferred2_0 = r0;
+        deferred2_1 = r1;
+        return getStringFromWasm0(r0, r1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export3(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * 保存前的诊断预检：编译整份规则，只关心错误里的 `path` / `question_id`。
  *
  * 成功信封同时返回 `variable_order`：计算变量的拓扑顺序，供前端在编译期展示

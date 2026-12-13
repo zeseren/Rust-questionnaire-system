@@ -285,5 +285,61 @@
         }
       }
     }
+  ],
+  "piping_cases": [
+    {
+      "name": "单选与多选默认别名在后续题干中合法引用",
+      "question_index": 3,
+      "field": "title",
+      "template": "选择 {{ q1 }}，多选 {{ q2 | \"未选\" }}",
+      "expected_error": null
+    },
+    {
+      "name": "计算变量别名在后续题目说明中合法引用",
+      "question_index": 3,
+      "field": "description",
+      "template": "统计值 {{ v2 }}（含转义 \\{{ 演示 }}）",
+      "expected_error": null
+    },
+    {
+      "name": "题干前向引用后续题目被拒绝",
+      "question_index": 0,
+      "field": "title",
+      "template": "不能前向引用 {{ q2 }}",
+      "expected_error": {
+        "code": "forward_reference",
+        "path": "$.questions[0].title",
+        "question_id": "00000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "name": "题目说明引用选项别名被拒绝",
+      "question_index": 3,
+      "field": "description",
+      "template": "选项不可插值 {{ q1_o1 }}",
+      "expected_error": {
+        "code": "invalid_reference",
+        "path": "$.questions[3].description",
+        "question_id": "00000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "name": "未闭合占位符报语法错误并定位到题目说明",
+      "question_index": 3,
+      "field": "description",
+      "template": "未闭合 {{ q1",
+      "expected_error": {
+        "code": "invalid_syntax",
+        "path": "$.questions[3].description",
+        "question_id": "00000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "name": "纯转义字面量双花括号合法通过编译",
+      "question_index": 0,
+      "field": "title",
+      "template": "字面 \\{{ 不解析 }}",
+      "expected_error": null
+    }
   ]
 }

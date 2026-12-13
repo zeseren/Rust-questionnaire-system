@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { decode } from '../../src/json.ts'
 import { LogicError } from '../../src/logic.ts'
-import { FlowSession, compileDocumentLogic } from '../../src/wasm/index.ts'
+import { FlowSession, compileDocument } from '../../src/wasm/index.ts'
 import { applyEdits, loadFixture, readFlowDocument } from '../helpers/fixtures.mjs'
 
 const fixtures = loadFixture('flows')
@@ -14,7 +14,7 @@ test('shared flow compilation fixtures keep topology error codes consistent', ()
     const document = applyEdits(readFlowDocument(item.document), item.edits)
     let code = null
     try {
-      compileDocumentLogic(document.logic, document.questions)
+      compileDocument(document)
     } catch (error) {
       assert.ok(error instanceof LogicError, item.name)
       code = error.code

@@ -3,7 +3,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { LogicError, LogicTextError } from '../../src/logic.ts'
-import { FlowSession, formatLogicText, parseLogicText } from '../../src/wasm/index.ts'
+import {
+  FlowSession,
+  compileDocument,
+  formatLogicText,
+  parseLogicText,
+} from '../../src/wasm/index.ts'
 
 const Q_NAME = '00000000-0000-4000-8000-000000000001'
 const Q_SCORE = '00000000-0000-4000-8000-000000000002'
@@ -110,4 +115,61 @@ test('FlowSession snapshot, reanswer and illegal rollback follow the contract', 
     },
   )
   assert.deepEqual(session.snapshot().answers, changed.answers)
+})
+
+// compileDocument 与 FlowSession 穿透动态插值校验与稀疏渲染快照字段
+test('compileDocument and FlowSession expose piping validation and sparse rendered snapshot fields', () => {
+  const pipingDoc = {
+    title: '动态插值包装层契约',
+    description: '',
+    purpose: '验证完整文档编译与快照插值字段',
+    thank_you: '感谢 {{ q1 | "受访者" }}！',
+    questions: [
+      { id: Q_NAME, title: '姓名', required: true, type: 'text', max_length: 200 },
+      {
+        id: Q_SCORE,
+        title: '{{ q1 | "您" }}的评分',
+        description: '字面 \\{{ 示例 }}',
+        required: false,
+        type: 'number',
+        integer: false,
+        min: null,
+        max: null,
+      },
+    ],
+  }
+
+  const compiled = compileDocument(pipingDoc)
+  assert.deepEqual(compiled.variableOrder, [])
+
+  const session = new FlowSession(pipingDoc)
+  const initial = session.snapshot()
+  assert.deepEqual(initial.rendered_titles, { [Q_SCORE]: '您的评分' })
+  assert.deepEqual(initial.rendered_descriptions, { [Q_SCORE]: '字面 {{ 示例 }}' })
+  assert.equal(initial.rendered_end_message, null)
+
+  session.dispatch({ type: 'change', question_id: Q_NAME, value: '李明' })
+  const afterChange = session.snapshot()
+  assert.deepEqual(afterChange.rendered_titles, { [Q_SCORE]: '李明的评分' })
+
+  session.dispatch({ type: 'next' })
+  const end = session.snapshot()
+  assert.equal(end.outcome, 'complete')
+  assert.equal(end.rendered_end_message, '感谢 李明！')
+
+  // 非法前向引用由 compileDocument 抛出 LogicError 并保留路径与题目 ID。
+  const invalidDoc = {
+    ...pipingDoc,
+    questions: [{ ...pipingDoc.questions[0], title: '前向 {{ q2 }}' }, pipingDoc.questions[1]],
+  }
+  assert.throws(
+    () => compileDocument(invalidDoc),
+    (error) => {
+      assert.ok(error instanceof LogicError)
+      assert.equal(error.code, 'forward_reference')
+      assert.equal(error.path, '$.questions[0].title')
+      assert.equal(error.question_id, Q_NAME)
+      return true
+    },
+  )
 })

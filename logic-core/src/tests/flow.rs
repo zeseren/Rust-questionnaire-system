@@ -16,6 +16,7 @@ fn 单选题(value: u128, options: &[u128]) -> Question {
     Question {
         id: id(value),
         title: format!("题目 {value}"),
+        description: String::new(),
         required: false,
         kind: QuestionKind::SingleChoice {
             options: options.iter().map(|option| 选项(*option)).collect(),
@@ -27,6 +28,7 @@ fn 文本题(value: u128) -> Question {
     Question {
         id: id(value),
         title: format!("文本题 {value}"),
+        description: String::new(),
         required: false,
         kind: QuestionKind::Text { max_length: 200 },
     }

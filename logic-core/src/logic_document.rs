@@ -116,6 +116,7 @@ pub struct CompiledDocumentLogic {
     rule_indices: BTreeMap<Uuid, usize>,
     question_dependencies: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pub(crate) flow: Option<crate::flow::CompiledFlow>,
+    pub(crate) piping: crate::piping::CompiledPiping,
 }
 
 impl CompiledDocumentLogic {
@@ -127,6 +128,7 @@ impl CompiledDocumentLogic {
             rule_indices: BTreeMap::new(),
             question_dependencies: BTreeMap::new(),
             flow: None,
+            piping: crate::piping::CompiledPiping::default(),
         }
     }
 
@@ -137,6 +139,11 @@ impl CompiledDocumentLogic {
     /// 已编译的计算变量表达式；流程编译按 `variable_order` 逐个展开依赖。
     pub(crate) fn variable_expression(&self, id: Uuid) -> &CompiledExpression {
         &self.variables[&id].expression
+    }
+
+    /// 计算变量传递依赖的全部题目身份。
+    pub(crate) fn variable_question_dependencies(&self, id: Uuid) -> &BTreeSet<Uuid> {
+        &self.question_dependencies[&id]
     }
 
     /// 已编译的题目规则，保持文档声明顺序。
@@ -169,7 +176,7 @@ impl CompiledDocumentLogic {
         })
     }
 
-    fn evaluate_variable(
+    pub(crate) fn evaluate_variable(
         &self,
         id: Uuid,
         answers: &BTreeMap<Uuid, Value>,
@@ -194,13 +201,21 @@ impl CompiledDocumentLogic {
         &self.order
     }
 
-    /// 取出文档实际生效的流程：配置了流程时移出编译产物，否则构建隐式单页流程。
-    pub(crate) fn into_flow(mut self, questions: &[Question]) -> (Self, crate::flow::CompiledFlow) {
+    /// 取出文档实际生效的流程与动态插值编译产物：配置了流程时移出编译产物，否则构建隐式单页流程。
+    pub(crate) fn into_flow_and_piping(
+        mut self,
+        questions: &[Question],
+    ) -> (
+        Self,
+        crate::flow::CompiledFlow,
+        crate::piping::CompiledPiping,
+    ) {
         let flow = self
             .flow
             .take()
             .unwrap_or_else(|| crate::flow::CompiledFlow::implicit(questions));
-        (self, flow)
+        let piping = std::mem::take(&mut self.piping);
+        (self, flow, piping)
     }
 
     /// 对已规范化且已排除不适用答案的上下文计算规则；不代替流程或答案校验。
@@ -262,11 +277,20 @@ fn expand_dependencies(
 }
 
 impl DocumentLogic {
-    /// 检查规则总容量、引用、类型、变量循环和间接前向依赖。
+    /// 检查规则总容量、引用、类型、变量循环、间接前向依赖与题面动态插值模板。
     ///
     /// # Errors
-    /// 不接受未知版本、重复身份、空规则、类型错误、环或非法题目顺序。
+    /// 不接受未知版本、重复身份、空规则、类型错误、环、非法题目顺序或非法插值模板。
     pub fn compile(&self, questions: &[Question]) -> Result<CompiledDocumentLogic, LogicError> {
+        self.compile_with_thank_you(questions, None)
+    }
+
+    /// 与 [`Self::compile`] 相同，同时对文档级 `thank_you` 执行动态插值语法与合流支配性校验。
+    pub(crate) fn compile_with_thank_you(
+        &self,
+        questions: &[Question],
+        thank_you: Option<&str>,
+    ) -> Result<CompiledDocumentLogic, LogicError> {
         self.check_aliases()?;
         if self.variables.len() > MAX_QUESTIONS || self.rules.len() > MAX_QUESTIONS {
             return Err(error(LogicErrorCode::LimitExceeded, "$.logic", None));
@@ -279,7 +303,10 @@ impl DocumentLogic {
                 questions,
                 &BTreeMap::new(),
             )?;
-            return Ok(CompiledDocumentLogic::empty());
+            let mut compiled = CompiledDocumentLogic::empty();
+            compiled.piping =
+                crate::piping::compile_piping(questions, thank_you, Some(self), None, None)?;
+            return Ok(compiled);
         }
         self.check_expression_budget()?;
         let positions: BTreeMap<_, _> = questions
@@ -345,13 +372,23 @@ impl DocumentLogic {
             rule_indices,
             question_dependencies,
             flow: None,
+            piping: crate::piping::CompiledPiping::default(),
         };
+        let mut flow_structure = None;
         if let Some(flow) = &self.flow {
             // 题目、选项与变量身份已在上面登记，流程节点身份直接续用同一集合。
-            compiled.flow = Some(crate::flow::compile_flow(
-                flow, occupied, &compiled, questions, &context,
-            )?);
+            let (compiled_flow, structure) =
+                crate::flow::compile_flow(flow, occupied, &compiled, questions, &context)?;
+            compiled.flow = Some(compiled_flow);
+            flow_structure = Some(structure);
         }
+        compiled.piping = crate::piping::compile_piping(
+            questions,
+            thank_you,
+            Some(self),
+            Some(&compiled),
+            flow_structure.as_ref(),
+        )?;
         Ok(compiled)
     }
 

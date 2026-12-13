@@ -26,6 +26,7 @@ interface WasmEngine {
   inspect_logic_text(source: string, questions_json: string): string
   format_logic_text(logic_json: string, questions_json: string): string
   compile_document_logic(logic_json: string, questions_json: string): string
+  compile_document(document_json: string): string
   FlowSession: new (document_json: string) => WasmFlowSession
 }
 interface WasmFlowSession {
@@ -173,6 +174,12 @@ export function compileDocumentLogic(
   const compiled = unwrap<{ variable_order: string[] }>(
     engine.compile_document_logic(encode(logic), encode(questions)),
   )
+  return { variableOrder: compiled.variable_order }
+}
+
+/** 完整文档编译预检：校验规则、流程与全部动态插值模板（含无 `logic` 文档及 `thank_you`）。 */
+export function compileDocument(document: SurveyDocument): CompiledDocumentLogic {
+  const compiled = unwrap<{ variable_order: string[] }>(engine.compile_document(encode(document)))
   return { variableOrder: compiled.variable_order }
 }
 

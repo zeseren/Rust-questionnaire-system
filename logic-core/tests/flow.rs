@@ -645,6 +645,85 @@ fn multi_end_flow_keeps_custom_end_messages_consistent_between_session_and_evalu
     }
 }
 
+/// 动态插值结束语在节点文案与回退问卷结束语两种路径下与快照保持一致
+#[test]
+fn piping_end_message_and_thank_you_interpolation_consistent_between_session_and_evaluator() {
+    // 1. 节点自定义结束语含模板：EvaluatedResponse.end_message 与 FlowSnapshot.rendered_end_message 一致。
+    let piping_doc = document("piping");
+    let evaluator = FlowEvaluator::new(&piping_doc).unwrap();
+    let evaluated = evaluator
+        .evaluate_answers(vec![
+            Answer {
+                question_id: id(1),
+                value: json!(id(101).to_string()),
+            },
+            Answer {
+                question_id: id(3),
+                value: json!(92),
+            },
+        ])
+        .unwrap();
+    assert_eq!(evaluated.outcome, FlowOutcome::Complete);
+    assert_eq!(
+        evaluated.end_message.as_deref(),
+        Some("感谢来自计算机学院的同学！最终评分 92（优秀）。")
+    );
+
+    // 2. 节点未设 message 且回退到带模板的 Document.thank_you：两者均返回插值结果。
+    let mut fallback_doc = document("piping");
+    fallback_doc.thank_you = "感谢 {{ q1 }}，本次评分 {{ total }}。".into();
+    if let FlowNode::End { message, .. } = &mut fallback_doc
+        .logic
+        .as_mut()
+        .unwrap()
+        .flow
+        .as_mut()
+        .unwrap()
+        .nodes[2]
+    {
+        *message = None;
+    }
+    let evaluated = FlowEvaluator::new(&fallback_doc)
+        .unwrap()
+        .evaluate_answers(vec![
+            Answer {
+                question_id: id(1),
+                value: json!(id(102).to_string()),
+            },
+            Answer {
+                question_id: id(3),
+                value: json!(75.5),
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        evaluated.end_message.as_deref(),
+        Some("感谢 数学学院，本次评分 75.5。")
+    );
+
+    let mut session = FlowSession::new(&fallback_doc).unwrap();
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!(id(102).to_string()),
+        })
+        .unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(3),
+            value: json!(75.5),
+        })
+        .unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.end_message, None);
+    assert_eq!(
+        snapshot.rendered_end_message.as_deref(),
+        Some("感谢 数学学院，本次评分 75.5。")
+    );
+}
+
 // JSON 的整数与浮点表示不影响数值语义，其他字段仍严格比较。
 fn equivalent(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {

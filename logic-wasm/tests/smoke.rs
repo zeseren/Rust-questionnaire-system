@@ -257,3 +257,22 @@ fn end_node_custom_message_passes_through_wasm_parse_format_and_limit_error_enve
     assert!(error["line"].as_u64().is_some_and(|line| line >= 1));
     assert_eq!(error["column"], 21, "{error}");
 }
+
+/// 完整文档编译入口穿透动态插值成功与结束语不可用依赖错误信封
+#[test]
+fn compile_document_passes_through_piping_ok_and_thank_you_unavailable_dependency_envelope() {
+    let piping = support::flow_document("piping");
+    let compiled = ok_envelope(&logic_wasm::compile_document(&piping.to_string()));
+    assert_eq!(compiled["variable_order"].as_array().unwrap().len(), 2);
+
+    // 边界错误：非法 JSON 指向 document_json 参数。
+    boundary_envelope(&logic_wasm::compile_document("{ 非法"), "document_json");
+
+    // 领域错误：菱形流程 thank_you 引用未受保护分支题目穿透 unavailable_dependency。
+    let mut diamond = diamond();
+    diamond["thank_you"] = json!("得分 {{ q2 }}");
+    let error = domain_envelope(&logic_wasm::compile_document(&diamond.to_string()));
+    assert_eq!(error["code"], "unavailable_dependency", "{error}");
+    assert_eq!(error["path"], "$.thank_you", "{error}");
+    assert!(error["question_id"].is_null(), "{error}");
+}

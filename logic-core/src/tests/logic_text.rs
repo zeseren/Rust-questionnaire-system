@@ -152,6 +152,7 @@ fn inspection_still_returns_scanned_bindings_after_later_syntax_error() {
     let question = Question {
         id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
         title: "文本".into(),
+        description: String::new(),
         required: false,
         kind: QuestionKind::Text { max_length: 10 },
     };
@@ -174,6 +175,7 @@ fn end_message_parsing_distinguishes_empty_from_omitted_and_locates_invalid_mess
     let questions = [Question {
         id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
         title: "文本".into(),
+        description: String::new(),
         required: false,
         kind: QuestionKind::Text { max_length: 10 },
     }];

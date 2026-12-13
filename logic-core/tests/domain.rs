@@ -19,6 +19,7 @@ fn question(value: u128, required: bool, kind: QuestionKind) -> Question {
     Question {
         id: id(value),
         title: "题目".into(),
+        description: String::new(),
         required,
         kind,
     }
@@ -1049,6 +1050,54 @@ fn end_node_message_obeys_draft_limits_and_survives_document_copy() {
         })
         .collect();
     assert_eq!(actual_messages, expected_messages);
+}
+
+/// 题目补充说明空串跳过序列化并遵循_1000_字符与禁空字符边界且无规则文档发布时校验插值
+#[test]
+fn question_description_omits_empty_enforces_limits_and_plain_publish_validates_piping() {
+    let mut doc = document(vec![
+        question(1, true, QuestionKind::Text { max_length: 200 }),
+        question(2, false, QuestionKind::Text { max_length: 200 }),
+    ]);
+
+    // 空说明不输出到 JSON，保持与既有文档逐字节兼容。
+    let raw = serde_json::to_value(&doc).unwrap();
+    assert!(
+        raw["questions"][0].get("description").is_none(),
+        "空 description 不应出现在序列化 JSON 中：{raw}"
+    );
+
+    // 非空说明往返无损；恰好 1000 个字符允许，1001 个字符和空字符均拒绝。
+    doc.questions[0].description = "说明".repeat(500);
+    doc.validate_draft()
+        .expect("1000 字符题目说明应通过草稿校验");
+    let roundtrip: Document = serde_json::from_value(serde_json::to_value(&doc).unwrap()).unwrap();
+    assert_eq!(
+        roundtrip.questions[0].description,
+        doc.questions[0].description
+    );
+
+    doc.questions[0].description = "超".repeat(1_001);
+    let error = doc.validate_draft().unwrap_err();
+    assert_eq!(error.question_id, Some(id(1)));
+    assert_eq!(error.message, "题目说明最多允许 1000 个 Unicode 字符");
+
+    doc.questions[0].description = "含\0空字符".into();
+    let error = doc.validate_draft().unwrap_err();
+    assert_eq!(error.question_id, Some(id(1)));
+    assert_eq!(error.message, "题目说明不能包含 U+0000 空字符");
+
+    // 无 logic 文档允许草稿暂存未写完的插值，但发布时必须通过动态插值静态校验。
+    doc.questions[0].description = "引用未来 {{ q2 }}".into();
+    doc.validate_draft()
+        .expect("草稿允许暂存未完成的动态插值模板");
+    let error = doc.validate_publish().unwrap_err();
+    assert_eq!(error.question_id, Some(id(1)));
+    assert!(
+        error.message.contains("$.questions[0].description"),
+        "发布校验必须定位到出错说明路径：{}",
+        error.message
+    );
 }
 
 /// 读取选择题选项身份；其他题型没有选项。

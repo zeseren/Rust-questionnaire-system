@@ -29,6 +29,11 @@ export class FlowSession {
 }
 
 /**
+ * 完整文档编译预检：同时校验规则、流程与全部动态插值模板（含无 `logic` 文档及 `thank_you`）。
+ */
+export function compile_document(document_json: string): string;
+
+/**
  * 保存前的诊断预检：编译整份规则，只关心错误里的 `path` / `question_id`。
  *
  * 成功信封同时返回 `variable_order`：计算变量的拓扑顺序，供前端在编译期展示

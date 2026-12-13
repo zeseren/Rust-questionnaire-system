@@ -91,6 +91,33 @@ fn document_shared_fixtures_keep_variable_ordering_and_indirect_dependency_rules
         normalize_expected_numbers(&mut expected);
         assert_eq!(actual, expected, "文档语义样例：{}", case["name"]);
     }
+
+    // documents.json 同时覆盖文档级动态插值契约（默认别名、变量、前向引用、选项拒绝与转义）。
+    let base_logic: DocumentLogic =
+        serde_json::from_value(Value::Object(base_logic.clone())).unwrap();
+    for case in documents["piping_cases"].as_array().unwrap() {
+        let mut questions = fixtures.questions.clone();
+        let index = usize::try_from(case["question_index"].as_u64().unwrap()).unwrap();
+        let template = case["template"].as_str().unwrap().to_owned();
+        match case["field"].as_str().unwrap() {
+            "title" => questions[index].title = template,
+            "description" => questions[index].description = template,
+            other => panic!("未知插值字段：{other}"),
+        }
+        let actual = match base_logic.compile(&questions) {
+            Ok(_) => Value::Null,
+            Err(error) => json!({
+                "code": error.code,
+                "path": error.path,
+                "question_id": error.question_id,
+            }),
+        };
+        assert_eq!(
+            actual, case["expected_error"],
+            "文档插值样例：{}",
+            case["name"]
+        );
+    }
 }
 
 fn normalize_expected_numbers(value: &mut Value) {
@@ -296,6 +323,7 @@ fn empty_rule_pack_compilation_still_rejects_duplicate_or_all_zero_question_and_
     let text = |id: Uuid| Question {
         id,
         title: "题".into(),
+        description: String::new(),
         required: false,
         kind: QuestionKind::Text { max_length: 20 },
     };
@@ -312,6 +340,7 @@ fn empty_rule_pack_compilation_still_rejects_duplicate_or_all_zero_question_and_
             vec![Question {
                 id: duplicate_question,
                 title: "单选".into(),
+                description: String::new(),
                 required: false,
                 kind: QuestionKind::SingleChoice {
                     options: vec![
@@ -542,6 +571,7 @@ fn option_literal_matching_and_rounding_operators_follow_cross_module_contract()
     let 单选 = |id_value: u128, option_value: u128| Question {
         id: Uuid::from_u128(id_value),
         title: "单选".into(),
+        description: String::new(),
         required: false,
         kind: QuestionKind::SingleChoice {
             options: vec![Choice {

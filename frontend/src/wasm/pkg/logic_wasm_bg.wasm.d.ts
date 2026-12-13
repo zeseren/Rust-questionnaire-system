@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_flowsession_free: (a: number, b: number) => void;
+export const compile_document: (a: number, b: number, c: number) => void;
 export const compile_document_logic: (a: number, b: number, c: number, d: number, e: number) => void;
 export const flowsession_dispatch: (a: number, b: number, c: number, d: number) => void;
 export const flowsession_new: (a: number, b: number, c: number) => void;

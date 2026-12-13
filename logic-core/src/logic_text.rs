@@ -1330,6 +1330,59 @@ fn unique_alias(base: String, taken: impl Fn(&str) -> bool) -> String {
         .expect("后缀序列无限，必然找到未占用的别名")
 }
 
+/// 别名解析结果：区分实体类别，供动态文本插值等下游校验复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedAlias {
+    Question(Uuid),
+    Variable(Uuid),
+    Option(Uuid),
+    Node(Uuid),
+}
+
+/// 解析文档内全部生效别名（别名字符串 → 实体类别与稳定身份）。
+///
+/// 若文档配置了 `logic`，沿用 `assign_aliases` 的完整映射（自定义别名优先，默认名冲突追加后缀）；
+/// 若未配置 `logic`，按题目与选项顺序生成默认位置名（`q1..qN`、`q1_o1..`）。
+pub(crate) fn resolve_document_aliases(
+    logic: Option<&DocumentLogic>,
+    questions: &[Question],
+) -> Result<BTreeMap<String, ResolvedAlias>, LogicError> {
+    let mut resolved = BTreeMap::new();
+    match logic {
+        Some(logic) => {
+            let targets = binding_targets(logic, questions);
+            let aliases = assign_aliases(logic, &targets)?;
+            for target in &targets {
+                let name = aliases[&target.id].clone();
+                let entry = match target.category {
+                    "question" => ResolvedAlias::Question(target.id),
+                    "option" => ResolvedAlias::Option(target.id),
+                    "variable" => ResolvedAlias::Variable(target.id),
+                    _ => ResolvedAlias::Node(target.id),
+                };
+                resolved.insert(name, entry);
+            }
+        }
+        None => {
+            for (index, question) in questions.iter().enumerate() {
+                resolved.insert(
+                    DefaultAlias::Question(index + 1).name(),
+                    ResolvedAlias::Question(question.id),
+                );
+                if let Some(options) = question.kind.options() {
+                    for (order, option) in options.iter().enumerate() {
+                        resolved.insert(
+                            DefaultAlias::Option(index + 1, order + 1).name(),
+                            ResolvedAlias::Option(option.id),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// 分派最终别名：自定义别名优先，默认名与自定义别名冲突时追加后缀。
 fn assign_aliases(
     logic: &DocumentLogic,

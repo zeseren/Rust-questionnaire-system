@@ -17,6 +17,7 @@ fn 题目(value: u128, kind: QuestionKind) -> Question {
     Question {
         id: id(value),
         title: format!("题目 {value}"),
+        description: String::new(),
         required: false,
         kind,
     }

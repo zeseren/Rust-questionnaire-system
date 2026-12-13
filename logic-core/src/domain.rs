@@ -79,9 +79,12 @@ pub struct Question {
     pub id: Uuid,
     /// 题目标题，最多 500 个 Unicode 标量值；发布时不能为空白。
     pub title: String,
+    /// 题目补充说明（最多 1000 个 Unicode 标量值；为空时不输出到 JSON，保持既有文档逐字节兼容）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// 是否必须作答；空答案不会自动转换成零分或默认选项。
     pub required: bool,
-    /// 题型配置在 JSON 中与 `id`、`title`、`required` 位于同一层。
+    /// 题型配置在 JSON 中与 `id`、`title`、`description`、`required` 位于同一层。
     #[serde(flatten)]
     pub kind: QuestionKind,
 }
@@ -96,6 +99,8 @@ impl<'de> Deserialize<'de> for Question {
             #[serde(deserialize_with = "crate::identity::deserialize")]
             id: Uuid,
             title: String,
+            #[serde(default)]
+            description: String,
             required: bool,
             // 题型枚举自带 `deny_unknown_fields`，拼错的配置项仍会被拒绝而不是丢弃；
             // 这里不能用 `deny_unknown_fields`，Serde 不允许它与 `flatten` 同时出现。
@@ -107,6 +112,7 @@ impl<'de> Deserialize<'de> for Question {
         Ok(Self {
             id: wire.id,
             title: wire.title,
+            description: wire.description,
             required: wire.required,
             kind: wire.kind,
         })
@@ -243,10 +249,13 @@ impl Document {
         self.validate_draft_fields()
     }
 
-    /// 草稿字段校验通过后编译规则，供发布校验与发布态文档使用。
-    fn validate_compiled(&self) -> Result<Option<CompiledDocumentLogic>, ValidationError> {
+    /// 草稿字段校验通过后编译规则与动态插值模板，供发布校验与发布态文档使用。
+    fn validate_compiled(
+        &self,
+    ) -> Result<(Option<CompiledDocumentLogic>, crate::piping::CompiledPiping), ValidationError>
+    {
         self.validate_draft_fields()?;
-        self.compile_logic()
+        self.compile_logic_and_piping()
             .map_err(|error| ValidationError::new(error.question_id, error.to_string()))
     }
 
@@ -287,6 +296,7 @@ impl Document {
                 return Err(ValidationError::new(id, "题目 ID 不能为空或重复"));
             }
             check_length(&question.title, MAX_QUESTION_TITLE_LENGTH, id, "题目标题")?;
+            check_length(&question.description, MAX_THANK_YOU_LENGTH, id, "题目说明")?;
             if let Some(options) = question.kind.options() {
                 if options.len() > MAX_CHOICES {
                     return Err(ValidationError::new(
@@ -351,15 +361,24 @@ impl Document {
         Ok(())
     }
 
-    /// 编译文档规则；未配置 `logic` 的文档返回 None。
+    /// 编译文档规则与动态文本插值；未配置 `logic` 的文档仍会校验题面与结束语插值模板并返回 `None`。
     ///
     /// # Errors
-    /// 规则类型、引用、容量或依赖关系不合法时返回定位信息。
+    /// 规则类型、引用、容量、依赖关系或动态插值模板不合法时返回定位信息。
     pub fn compile_logic(&self) -> Result<Option<CompiledDocumentLogic>, LogicError> {
-        self.logic
-            .as_ref()
-            .map(|logic| logic.compile(&self.questions))
-            .transpose()
+        self.compile_logic_and_piping().map(|(logic, _)| logic)
+    }
+
+    pub(crate) fn compile_logic_and_piping(
+        &self,
+    ) -> Result<(Option<CompiledDocumentLogic>, crate::piping::CompiledPiping), LogicError> {
+        match &self.logic {
+            Some(logic) => logic
+                .compile_with_thank_you(&self.questions, Some(&self.thank_you))
+                .map(|compiled| (Some(compiled), crate::piping::CompiledPiping::default())),
+            None => crate::piping::compile_plain_document(&self.questions, &self.thank_you)
+                .map(|piping| (None, piping)),
+        }
     }
 
     /// 在草稿基本校验之上检查问卷是否已完整到可以发布。
@@ -373,8 +392,11 @@ impl Document {
         self.validate_publish_compiled().map(|_| ())
     }
 
-    fn validate_publish_compiled(&self) -> Result<Option<CompiledDocumentLogic>, ValidationError> {
-        let logic = self.validate_compiled()?;
+    fn validate_publish_compiled(
+        &self,
+    ) -> Result<(Option<CompiledDocumentLogic>, crate::piping::CompiledPiping), ValidationError>
+    {
+        let compiled = self.validate_compiled()?;
         if self.title.trim().is_empty() {
             return Err(ValidationError::new(None, "发布前请填写问卷标题"));
         }
@@ -436,7 +458,7 @@ impl Document {
                 }
             }
         }
-        Ok(logic)
+        Ok(compiled)
     }
 
     /// 为复制出的问卷重新生成所有题目和选项的 UUIDv7，并按映射重写规则引用。
@@ -481,10 +503,10 @@ impl Document {
         // 提交先校验草稿结构与容量，再复用规则的编译结果与同一段流程求值；
         // 发布态文案校验只发生在发布时。
         self.validate_draft_fields()?;
-        let logic = self
-            .compile_logic()
+        let (logic, piping) = self
+            .compile_logic_and_piping()
             .map_err(|error| ValidationError::new(error.question_id, error.to_string()))?;
-        CompiledPlan::from_compiled(self, logic)
+        CompiledPlan::from_compiled(self, logic, piping)
             .validate_answers_only(self, answers)
             .map_err(|error| ValidationError::new(error.question_id, error.to_string()))
     }
@@ -514,8 +536,8 @@ impl PreparedDocument {
     /// # Errors
     /// 草稿字段、规则或流程不合法时返回可定位的校验错误。
     pub fn new(document: Document) -> Result<Self, ValidationError> {
-        let logic = document.validate_compiled()?;
-        Ok(Self::from_compiled(document, logic))
+        let (logic, piping) = document.validate_compiled()?;
+        Ok(Self::from_compiled(document, logic, piping))
     }
 
     /// 执行完整发布校验并一次性编译规则、流程与题目索引。
@@ -523,12 +545,16 @@ impl PreparedDocument {
     /// # Errors
     /// 草稿不合法、内容未补全、范围矛盾或题型没有合法答案时返回错误。
     pub fn publish(document: Document) -> Result<Self, ValidationError> {
-        let logic = document.validate_publish_compiled()?;
-        Ok(Self::from_compiled(document, logic))
+        let (logic, piping) = document.validate_publish_compiled()?;
+        Ok(Self::from_compiled(document, logic, piping))
     }
 
-    fn from_compiled(document: Document, logic: Option<CompiledDocumentLogic>) -> Self {
-        let plan = CompiledPlan::from_compiled(&document, logic);
+    fn from_compiled(
+        document: Document,
+        logic: Option<CompiledDocumentLogic>,
+        piping: crate::piping::CompiledPiping,
+    ) -> Self {
+        let plan = CompiledPlan::from_compiled(&document, logic, piping);
         Self {
             document: Arc::new(document),
             plan,

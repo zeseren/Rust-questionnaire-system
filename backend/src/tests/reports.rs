@@ -208,6 +208,7 @@ fn 题目(id: Uuid, title: &str, kind: QuestionKind) -> Question {
     Question {
         id,
         title: title.to_owned(),
+        description: String::new(),
         required: false,
         kind,
     }

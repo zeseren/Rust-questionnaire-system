@@ -14,12 +14,12 @@
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
-#[cfg(target_arch = "wasm32")]
-use questionnaire_logic::domain::{Document, FlowEvent, FlowSession as CoreFlowSession};
 use questionnaire_logic::domain::{
-    DocumentLogic, Question, format_logic_text as core_format_logic_text,
+    Document, DocumentLogic, Question, format_logic_text as core_format_logic_text,
     inspect_logic_text as core_inspect_logic_text, parse_logic_text as core_parse_logic_text,
 };
+#[cfg(target_arch = "wasm32")]
+use questionnaire_logic::domain::{FlowEvent, FlowSession as CoreFlowSession};
 use questionnaire_logic::identity::Uuid;
 
 /// 边界自身的诊断（非领域错误）：入参反序列化失败等。
@@ -110,6 +110,21 @@ pub fn compile_document_logic(logic_json: &str, questions_json: &str) -> String 
         Ok(CompiledDocumentLogicResponse {
             variable_order: compiled.variable_order().to_vec(),
         })
+    })();
+    envelope_generic(result)
+}
+
+/// 完整文档编译预检：同时校验规则、流程与全部动态插值模板（含无 `logic` 文档及 `thank_you`）。
+#[wasm_bindgen]
+#[must_use]
+pub fn compile_document(document_json: &str) -> String {
+    let result = (|| {
+        let document: Document = decode(document_json, "document_json")?;
+        let compiled = document.compile_logic().map_err(domain_error)?;
+        let variable_order = compiled
+            .map(|logic| logic.variable_order().to_vec())
+            .unwrap_or_default();
+        Ok(CompiledDocumentLogicResponse { variable_order })
     })();
     envelope_generic(result)
 }

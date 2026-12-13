@@ -33,6 +33,7 @@ pub(crate) fn 数字题(
     Question {
         id: id(value),
         title: format!("数字题 {value}"),
+        description: String::new(),
         required: false,
         kind: QuestionKind::Number { integer, min, max },
     }

@@ -7,6 +7,7 @@ mod flow;
 mod logic;
 mod logic_document;
 mod logic_text;
+mod piping;
 
 pub mod domain;
 pub mod identity;

@@ -14,6 +14,7 @@ use crate::logic::{
     error,
 };
 use crate::logic_document::{CompiledDocumentLogic, rewrite};
+use crate::piping::CompiledPiping;
 
 /// 流程节点总数上限。
 const MAX_FLOW_NODES: usize = 256;
@@ -246,11 +247,11 @@ fn invalid_flow() -> LogicError {
 }
 
 /// 校验后的流程索引与依赖事实：页面归属、支配关系和变量必然读取集合。
-struct FlowStructure {
+pub(crate) struct FlowStructure {
     indices: BTreeMap<Uuid, usize>,
-    pages: BTreeMap<Uuid, usize>,
-    dominators: Vec<BTreeSet<usize>>,
-    variable_reads: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    pub(crate) pages: BTreeMap<Uuid, usize>,
+    pub(crate) dominators: Vec<BTreeSet<usize>>,
+    pub(crate) variable_reads: BTreeMap<Uuid, BTreeSet<Uuid>>,
 }
 
 impl FlowStructure {
@@ -429,7 +430,7 @@ pub(crate) fn compile_flow(
     logic: &CompiledDocumentLogic,
     questions: &[Question],
     context: &CompilationContext,
-) -> Result<CompiledFlow, LogicError> {
+) -> Result<(CompiledFlow, FlowStructure), LogicError> {
     let structure = FlowStructure::build(flow, occupied, logic, questions)?;
     let mut nodes = Vec::with_capacity(flow.nodes.len());
     for (index, node) in flow.nodes.iter().enumerate() {
@@ -467,9 +468,12 @@ pub(crate) fn compile_flow(
             },
         });
     }
-    Ok(CompiledFlow {
-        nodes: nodes.into(),
-    })
+    Ok((
+        CompiledFlow {
+            nodes: nodes.into(),
+        },
+        structure,
+    ))
 }
 
 /// 校验结束节点自定义文案：拒绝空字符与超过 1000 个 Unicode 标量值的文本。
@@ -570,6 +574,12 @@ pub struct FlowSnapshot<'a> {
     pub route_error: Option<LogicErrorCode>,
     /// 最近一次改答清除的题目身份。
     pub cleared: &'a [Uuid],
+    /// 含动态插值模板的可见题目渲染后标题；无模板题目不写入。
+    pub rendered_titles: BTreeMap<Uuid, String>,
+    /// 含动态插值模板的可见题目渲染后说明；无模板题目不写入。
+    pub rendered_descriptions: BTreeMap<Uuid, String>,
+    /// 抵达终点时经动态插值后的最终结束语（含回退到 `Document.thank_you` 的结果）；未抵达终点时为 `None`。
+    pub rendered_end_message: Option<String>,
 }
 
 /// 某题在最终有效路径上的适用性；跳过与可选未答不可混用。
@@ -611,6 +621,7 @@ pub(crate) struct CompiledPlan {
     questions: BTreeMap<Uuid, usize>,
     logic: CompiledDocumentLogic,
     flow: CompiledFlow,
+    piping: CompiledPiping,
 }
 
 /// 持有共享文档句柄与编译计划；交互会话和服务端重建共用同一段顺序求值。
@@ -637,8 +648,8 @@ impl FlowEvaluator {
         document
             .validate_draft_fields()
             .map_err(|failure| error(LogicErrorCode::InvalidFlow, "$", failure.question_id))?;
-        let logic = document.compile_logic()?;
-        let plan = CompiledPlan::from_compiled(&document, logic);
+        let (logic, piping) = document.compile_logic_and_piping()?;
+        let plan = CompiledPlan::from_compiled(&document, logic, piping);
         Ok(Self {
             document: Arc::new(document),
             plan,
@@ -677,17 +688,35 @@ impl FlowEvaluator {
     }
 }
 
+/// 通过校验的投影结果：可见题目集合、终点节点下标、终点结果与可选终点文案。
+struct CheckedProjection<'a> {
+    visible: BTreeSet<Uuid>,
+    end_index: usize,
+    outcome: FlowOutcome,
+    end_message: Option<&'a str>,
+}
+
 impl CompiledPlan {
     /// 调用方保证文档已通过草稿字段校验（发布版本在发布边界已完成校验），
-    /// 并传入该文档的编译结果；未配置规则时为 `None`。
-    pub(crate) fn from_compiled(document: &Document, logic: Option<CompiledDocumentLogic>) -> Self {
-        let (logic, flow) = logic
-            .unwrap_or_else(CompiledDocumentLogic::empty)
-            .into_flow(&document.questions);
+    /// 并传入该文档的编译结果与动态插值产物；未配置规则时 `logic` 为 `None`。
+    pub(crate) fn from_compiled(
+        document: &Document,
+        logic: Option<CompiledDocumentLogic>,
+        plain_piping: CompiledPiping,
+    ) -> Self {
+        let (logic, flow, piping) = match logic {
+            Some(compiled) => compiled.into_flow_and_piping(&document.questions),
+            None => (
+                CompiledDocumentLogic::empty(),
+                CompiledFlow::implicit(&document.questions),
+                plain_piping,
+            ),
+        };
         Self {
             questions: index_questions(&document.questions),
             logic,
             flow,
+            piping,
         }
     }
 
@@ -723,8 +752,8 @@ impl CompiledPlan {
         answers: &BTreeMap<Uuid, Value>,
     ) -> Result<StoredStates, LogicError> {
         let projection = self.project(document, answers);
-        let (visible, _, _) = self.check_projection(document, &projection, answers)?;
-        let states = Self::question_states(&document.questions, &projection, &visible);
+        let checked = self.check_projection(document, &projection, answers)?;
+        let states = Self::question_states(&document.questions, &projection, &checked.visible);
         Ok((projection.answers, states))
     }
 
@@ -755,25 +784,32 @@ impl CompiledPlan {
         inputs: &BTreeMap<Uuid, Value>,
     ) -> Result<EvaluatedResponse, LogicError> {
         let projection = self.project(document, inputs);
-        let (visible, outcome, end_message) =
-            self.check_projection(document, &projection, inputs)?;
-        let question_states = Self::question_states(&document.questions, &projection, &visible);
+        let checked = self.check_projection(document, &projection, inputs)?;
+        let question_states =
+            Self::question_states(&document.questions, &projection, &checked.visible);
+        let end_message = self.render_evaluated_end_message(
+            document,
+            checked.end_index,
+            checked.outcome,
+            checked.end_message,
+            &projection.answers,
+        );
         Ok(EvaluatedResponse {
             answers: projection.answers,
             question_states,
             path: self.flow.ids(&projection.path),
-            outcome,
-            end_message: end_message.map(str::to_owned),
+            outcome: checked.outcome,
+            end_message,
         })
     }
 
-    /// 校验投影，错误顺序与提交路径完全一致；返回可见题目集合、终点结果与可选终点文案。
+    /// 校验投影，错误顺序与提交路径完全一致；返回可见题目集合、终点节点下标、终点结果与可选终点文案。
     fn check_projection(
         &self,
         document: &Document,
         projection: &Projection,
         inputs: &BTreeMap<Uuid, Value>,
-    ) -> Result<(BTreeSet<Uuid>, FlowOutcome, Option<&str>), LogicError> {
+    ) -> Result<CheckedProjection<'_>, LogicError> {
         for question in &document.questions {
             if let Some(failure) = projection.answer_error(question.id) {
                 return Err(failure);
@@ -792,14 +828,129 @@ impl CompiledPlan {
                 ));
             }
         }
-        let (outcome, end_message) =
-            match projection.path.last().map(|index| &self.flow.nodes[*index]) {
-                Some(Node::End {
+        let (end_index, outcome, end_message) = match projection
+            .path
+            .last()
+            .copied()
+            .map(|index| (index, &self.flow.nodes[index]))
+        {
+            Some((
+                index,
+                Node::End {
                     outcome, message, ..
-                }) => (*outcome, message.as_deref()),
-                _ => return Err(error(LogicErrorCode::UnknownCondition, "$.route", None)),
-            };
-        Ok((visible, outcome, end_message))
+                },
+            )) => (index, *outcome, message.as_deref()),
+            _ => return Err(error(LogicErrorCode::UnknownCondition, "$.route", None)),
+        };
+        Ok(CheckedProjection {
+            visible,
+            end_index,
+            outcome,
+            end_message,
+        })
+    }
+
+    /// 渲染提交求值结果的最终结束语。
+    ///
+    /// - 节点配置了非空 `message` 时优先渲染节点模板（无模板时原样返回）；
+    /// - 否则在 `Complete` 终点下，若问卷级 `Document.thank_you` 含插值模板，返回插值结果供回执展示；
+    /// - 若无节点文案且 `thank_you` 不含模板，保持 `None` 以与无模板提交契约及服务端回退逻辑一致。
+    fn render_evaluated_end_message(
+        &self,
+        document: &Document,
+        end_index: usize,
+        outcome: FlowOutcome,
+        raw_end_message: Option<&str>,
+        answers: &BTreeMap<Uuid, Value>,
+    ) -> Option<String> {
+        let mut variables = BTreeMap::new();
+        if let Some(raw) = raw_end_message.filter(|text| !text.is_empty()) {
+            return Some(
+                self.piping
+                    .render_end_message(
+                        end_index,
+                        &document.questions,
+                        &self.questions,
+                        &self.logic,
+                        answers,
+                        &mut variables,
+                    )
+                    .unwrap_or_else(|| raw.to_owned()),
+            );
+        }
+        if outcome == FlowOutcome::Complete {
+            return self.piping.render_thank_you(
+                &document.questions,
+                &self.questions,
+                &self.logic,
+                answers,
+                &mut variables,
+            );
+        }
+        None
+    }
+
+    /// 渲染会话快照的稀疏动态题干、说明与抵达终点时的最终结束语。
+    fn render_snapshot_piping(
+        &self,
+        document: &Document,
+        current: usize,
+        visible: &[Uuid],
+        answers: &BTreeMap<Uuid, Value>,
+    ) -> (
+        BTreeMap<Uuid, String>,
+        BTreeMap<Uuid, String>,
+        Option<String>,
+    ) {
+        let mut variables = BTreeMap::new();
+        let (rendered_titles, rendered_descriptions) = if self.piping.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            self.piping.render_visible_questions(
+                &document.questions,
+                &self.questions,
+                &self.logic,
+                visible,
+                answers,
+                &mut variables,
+            )
+        };
+        let rendered_end_message = match &self.flow.nodes[current] {
+            Node::End {
+                outcome, message, ..
+            } => {
+                if let Some(raw) = message.as_deref().filter(|text| !text.is_empty()) {
+                    Some(
+                        self.piping
+                            .render_end_message(
+                                current,
+                                &document.questions,
+                                &self.questions,
+                                &self.logic,
+                                answers,
+                                &mut variables,
+                            )
+                            .unwrap_or_else(|| raw.to_owned()),
+                    )
+                } else if *outcome == FlowOutcome::Complete && !document.thank_you.is_empty() {
+                    Some(
+                        self.piping
+                            .render_thank_you(
+                                &document.questions,
+                                &self.questions,
+                                &self.logic,
+                                answers,
+                                &mut variables,
+                            )
+                            .unwrap_or_else(|| document.thank_you.clone()),
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        (rendered_titles, rendered_descriptions, rendered_end_message)
     }
 
     fn question_states(
@@ -1040,6 +1191,13 @@ impl FlowSession {
             } => (Some(*outcome), message.as_deref()),
             _ => (None, None),
         };
+        let (rendered_titles, rendered_descriptions, rendered_end_message) =
+            self.evaluator.plan.render_snapshot_piping(
+                &self.evaluator.document,
+                current,
+                &self.projection.visible,
+                &self.projection.answers,
+            );
         FlowSnapshot {
             current_node: self.evaluator.plan.flow.id(current),
             outcome,
@@ -1053,6 +1211,9 @@ impl FlowSession {
             error_messages: &self.projection.error_messages,
             route_error: self.projection.route_error,
             cleared: &self.cleared,
+            rendered_titles,
+            rendered_descriptions,
+            rendered_end_message,
         }
     }
 
