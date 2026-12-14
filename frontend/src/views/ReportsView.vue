@@ -64,6 +64,12 @@ const selection = ref<
 const appliedOutcome = ref<FlowOutcome | null>(null)
 /** 已观测到的具名渠道列表，避免筛选单一渠道后下拉框丢失其它渠道选项。 */
 const knownChannels = ref<string[]>([])
+/** 同版本刷新或筛选时保留交叉分析题面，避免面板卸载丢失行列与百分比口径。 */
+const crossTabSnapshot = shallowRef<Pick<Statistics, 'version_id' | 'questions'> | null>(null)
+const crossTabContext = computed(() => {
+  const snapshot = crossTabSnapshot.value
+  return snapshot && snapshot.version_id === selection.value.version_id ? snapshot : null
+})
 
 async function versions() {
   const items: Version[] = []
@@ -108,7 +114,9 @@ const statistics = useResource(
   [selection],
 )
 watch(statistics.data, (value) => {
-  if (!value?.channels.length) return
+  if (!value) return
+  crossTabSnapshot.value = { version_id: value.version_id, questions: value.questions }
+  if (!value.channels.length) return
   const merged = new Set(knownChannels.value)
   for (const item of value.channels) {
     if (item.channel) merged.add(item.channel)
@@ -233,13 +241,22 @@ function apply() {
   } else if (durationPreset.value !== 'none') {
     minDurationSeconds = Number(durationPreset.value)
   }
-  page.value = 1
-  selection.value = {
+  const next: typeof selection.value = {
     version_id: selectedVersion.value,
     from: start,
     to: end,
     channel: selectedChannel.value || null,
     min_duration_seconds: minDurationSeconds,
+  }
+  page.value = 1
+  if (
+    selection.value.version_id !== next.version_id ||
+    selection.value.from !== next.from ||
+    selection.value.to !== next.to ||
+    selection.value.channel !== next.channel ||
+    selection.value.min_duration_seconds !== next.min_duration_seconds
+  ) {
+    selection.value = next
   }
   appliedOutcome.value = selectedOutcome.value || null
 }
@@ -360,11 +377,8 @@ async function openReceipt(receipt: string) {
         最短耗时阈值（秒）
         <input
           v-model="customDurationSeconds"
-          type="number"
+          type="text"
           inputmode="numeric"
-          min="1"
-          max="86400"
-          step="1"
           placeholder="1–86400"
         />
       </label>
@@ -599,18 +613,13 @@ async function openReceipt(receipt: string) {
     </template>
     <template v-else-if="tab === 'crosstab'">
       <ErrorNotice :message="statistics.error.value" retry @retry="statistics.refresh" />
-      <LoadingState
-        v-if="
-          statistics.loading.value &&
-          (!statistics.data.value || statistics.data.value.version_id !== selection.version_id)
-        "
-      />
+      <LoadingState v-if="statistics.loading.value && !crossTabContext" />
       <CrossTabPanel
-        v-if="statistics.data.value && statistics.data.value.version_id === selection.version_id"
+        v-if="crossTabContext"
         ref="crossTabPanel"
         :survey-id="id"
         :selection="selection"
-        :questions="statistics.data.value.questions"
+        :questions="crossTabContext.questions"
       />
     </template>
     <template v-else>

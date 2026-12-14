@@ -3,7 +3,7 @@
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
 
-use crate::domain::{Document, Question, QuestionKind, ValidationError, check_length};
+use crate::domain::{Document, Question, QuestionKind, ValidationError, check_input_length};
 use crate::tests::support::{id, 数字题, 选项};
 
 fn 问卷(questions: Vec<Question>) -> Document {
@@ -35,28 +35,28 @@ fn 数值(answer: Result<Option<Value>, ValidationError>) -> f64 {
 #[test]
 fn length_check_counts_unicode_scalars_and_reports_question_location() {
     assert!(
-        check_length("abcde", 5, None, "文本").is_ok(),
+        check_input_length("abcde", 5, None, "文本").is_ok(),
         "精确等于上限应通过"
     );
-    let 错误 = check_length("abcdef", 5, None, "文本").unwrap_err();
+    let 错误 = check_input_length("abcdef", 5, None, "文本").unwrap_err();
     assert_eq!(错误.question_id, None);
     assert_eq!(错误.message, "文本最多允许 5 个 Unicode 字符");
 
     // 中文与四字节 Emoji 都只占一个 Unicode 标量，不按 UTF-8 字节数计算。
     assert!(
-        check_length("中", 1, None, "文本").is_ok(),
+        check_input_length("中", 1, None, "文本").is_ok(),
         "三字节字符仍只算一个标量"
     );
     assert!(
-        check_length("😀", 1, None, "文本").is_ok(),
+        check_input_length("😀", 1, None, "文本").is_ok(),
         "四字节字符仍只算一个标量"
     );
-    let 错误 = check_length("中文", 1, Some(id(7)), "题目标题").unwrap_err();
+    let 错误 = check_input_length("中文", 1, Some(id(7)), "题目标题").unwrap_err();
     assert_eq!(错误.question_id, Some(id(7)));
     assert_eq!(错误.message, "题目标题最多允许 1 个 Unicode 字符");
 
     // U+0000 即使没有超长也必须拒绝。
-    let 错误 = check_length("a\0b", 10, Some(id(8)), "调查说明").unwrap_err();
+    let 错误 = check_input_length("a\0b", 10, Some(id(8)), "调查说明").unwrap_err();
     assert_eq!(错误.question_id, Some(id(8)));
     assert_eq!(错误.message, "调查说明不能包含 U+0000 空字符");
 }

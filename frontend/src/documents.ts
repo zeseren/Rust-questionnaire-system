@@ -1,5 +1,7 @@
 //! 新题目与复制题目生成独立身份，调整顺序不改变已有身份。
 import { copy } from './json.ts'
+import { resolvePipingAliases } from './editor-logic.ts'
+import { pipingRewriter } from './wasm/index.ts'
 import { newId } from './uuid.ts'
 import type { FlowNode, Question, SurveyDocument } from './types.ts'
 type PageNode = Extract<FlowNode, { type: 'page' }>
@@ -48,6 +50,38 @@ export function newQuestion<T extends Question['type']>(type: T): QuestionOf<T> 
   // 运行时分派已按 T 穷尽，但泛型无法自动映射到对应分支，故此处断言一次。
   return question as QuestionOf<T>
 }
+/** 编辑前后通过身份对应别名。删除的目标保留失效引用，防止新题接管它的答案。 */
+export function editWithPiping(document: SurveyDocument, edit: () => void): void {
+  const hasTemplates =
+    document.thank_you.includes('{{') ||
+    document.questions.some((q) => q.title.includes('{{') || q.description?.includes('{{')) ||
+    document.logic?.flow?.nodes.some((node) => node.type === 'end' && node.message?.includes('{{'))
+  if (!hasTemplates) return edit()
+  const before = resolvePipingAliases(document.questions, document.logic)
+  edit()
+  const after = resolvePipingAliases(document.questions, document.logic)
+  const changes = new Map<string, string>()
+  for (const kind of ['questionAliases', 'variableAliases'] as const) {
+    for (const [id, alias] of before[kind]) {
+      const next = after[kind].get(id) ?? `_deleted_${id.replaceAll('-', '')}`
+      if (next !== alias) changes.set(alias, next)
+    }
+  }
+  if (!changes.size) return
+  const rewriteTemplate = pipingRewriter(changes)
+  for (const question of document.questions) {
+    if (question.title.includes('{{')) question.title = rewriteTemplate(question.title)
+    if (question.description?.includes('{{'))
+      question.description = rewriteTemplate(question.description)
+  }
+  for (const node of document.logic?.flow?.nodes ?? []) {
+    if (node.type === 'end' && node.message?.includes('{{'))
+      node.message = rewriteTemplate(node.message)
+  }
+  if (document.thank_you.includes('{{')) document.thank_you = rewriteTemplate(document.thank_you)
+}
+
+/** 复制题目并插入来源题之后。 */
 export function duplicateQuestion(question: Question, document: SurveyDocument) {
   const duplicated = copy(question)
   duplicated.id = newId()
@@ -55,7 +89,12 @@ export function duplicateQuestion(question: Question, document: SurveyDocument) 
     duplicated.options.forEach((option) => {
       option.id = newId()
     })
-  duplicateQuestionRule(document, question, duplicated)
+  const index = document.questions.findIndex((item) => item.id === question.id)
+  if (index < 0) throw new Error('找不到待复制的题目')
+  editWithPiping(document, () => {
+    document.questions.splice(index + 1, 0, duplicated)
+    duplicateQuestionRule(document, question, duplicated)
+  })
   return duplicated
 }
 
@@ -108,9 +147,10 @@ export function moveQuestion(document: SurveyDocument, index: number, direction:
   const questions = document.questions
   const next = index + direction
   if (index < 0 || index >= questions.length || next < 0 || next >= questions.length) return
-  const [question] = questions.splice(index, 1)
-  if (!question) return
-  questions.splice(next, 0, question)
+  editWithPiping(document, () => {
+    const [question] = questions.splice(index, 1)
+    if (question) questions.splice(next, 0, question)
+  })
   syncFlowOrder(document)
 }
 
@@ -118,7 +158,8 @@ export function moveQuestion(document: SurveyDocument, index: number, direction:
  * 表达式中的间接引用交给编译诊断，不在此改写。 */
 export function removeQuestion(document: SurveyDocument, questionId: string) {
   const index = document.questions.findIndex((question) => question.id === questionId)
-  if (index >= 0) document.questions.splice(index, 1)
+  if (index < 0) return
+  editWithPiping(document, () => document.questions.splice(index, 1))
   const logic = document.logic
   if (!logic) return
   logic.rules = logic.rules.filter((entry) => entry.question_id !== questionId)
@@ -130,11 +171,7 @@ export function removeQuestion(document: SurveyDocument, questionId: string) {
 }
 
 /** 单题复制保留外部依赖，并将直接引用自身的约束指向新题目。 */
-export function duplicateQuestionRule(
-  document: SurveyDocument,
-  source: Question,
-  duplicated: Question,
-) {
+function duplicateQuestionRule(document: SurveyDocument, source: Question, duplicated: Question) {
   for (const node of document.logic?.flow?.nodes ?? []) {
     if (node.type !== 'page') continue
     const position = node.question_ids.indexOf(source.id)
@@ -158,9 +195,7 @@ export function duplicateQuestionRule(
       rewrite(expression, questions, options, new Map())
     logic.rules.push(copied)
   }
-  // duplicateQuestion 的调用方在返回后才把新题插入 questions；仅在新题已就位时同步，
-  // 否则同步会把刚插入页面的身份当作失效引用过滤掉。
-  if (document.questions.some((question) => question.id === duplicated.id)) syncFlowOrder(document)
+  syncFlowOrder(document)
 }
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {

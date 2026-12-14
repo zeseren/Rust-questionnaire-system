@@ -3,9 +3,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   ANONYMOUS_SCOPE,
+  MAX_DURATION_MS,
   draftKeyFor,
   freezePending,
+  isRestorablePendingScope,
   pendingKeyFor,
+  pendingScopeFromKey,
   scopeFor,
 } from '../../src/pending-submission.ts'
 
@@ -69,5 +72,79 @@ test('storage payload accepts only a complete Submission and scope comes from th
     { version_id: VERSION_ID, idempotency_key: 'x', answers: [{ question_id: 1, value: null }] },
   ]) {
     assert.equal(freezePending(broken, ACCOUNT_A), null, JSON.stringify(broken))
+  }
+})
+
+// 未决存储键只解析同问卷的 pending 作用域
+test('pending scope keys parse only pending entries of the same survey', () => {
+  assert.equal(
+    pendingScopeFromKey(SURVEY_ID, pendingKeyFor(SURVEY_ID, ANONYMOUS_SCOPE)),
+    ANONYMOUS_SCOPE,
+  )
+  assert.equal(pendingScopeFromKey(SURVEY_ID, pendingKeyFor(SURVEY_ID, ACCOUNT_A)), ACCOUNT_A)
+  assert.equal(
+    pendingScopeFromKey(SURVEY_ID, draftKeyFor(SURVEY_ID, VERSION_ID, ANONYMOUS_SCOPE)),
+    null,
+  )
+  assert.equal(
+    pendingScopeFromKey(SURVEY_ID, pendingKeyFor(`${SURVEY_ID}0`, ANONYMOUS_SCOPE)),
+    null,
+  )
+  assert.equal(pendingScopeFromKey(SURVEY_ID, `wenxu:fill-draft:${SURVEY_ID}:pending:`), null)
+})
+
+// 只允许匿名作用域或与当前账号匹配的未决作用域恢复
+test('restorable pending scopes allow anonymous or the matching account only', () => {
+  assert.equal(isRestorablePendingScope(ANONYMOUS_SCOPE, null), true)
+  assert.equal(isRestorablePendingScope(ANONYMOUS_SCOPE, ACCOUNT_A), true)
+  assert.equal(isRestorablePendingScope(ACCOUNT_A, ACCOUNT_A), true)
+  assert.equal(isRestorablePendingScope(ACCOUNT_A, ACCOUNT_B), false)
+  assert.equal(isRestorablePendingScope(ACCOUNT_A, null), false)
+})
+
+// 本地未决恢复校验渠道与耗时并剥离存储中的额外字段
+test('frozen pending restores valid channel and duration while rejecting reserved or malformed values', () => {
+  const restored = {
+    ...submission,
+    channel: '一食堂海报',
+    duration_ms: 18500,
+  }
+  assert.deepEqual(freezePending(restored, ANONYMOUS_SCOPE), {
+    scope: ANONYMOUS_SCOPE,
+    payload: restored,
+  })
+  const withNulls = { ...submission, channel: null, duration_ms: null }
+  assert.deepEqual(freezePending(withNulls, ACCOUNT_A), {
+    scope: ACCOUNT_A,
+    payload: withNulls,
+  })
+  const withSecret = { ...restored, accessCode: 'secret-code' }
+  const cleaned = freezePending(withSecret, ANONYMOUS_SCOPE)
+  assert.ok(cleaned)
+  assert.deepEqual(cleaned.payload, restored)
+  assert.equal('accessCode' in cleaned.payload, false)
+
+  for (const channel of [
+    '__direct__',
+    '  __direct__  ',
+    ' leading',
+    'bad\uD800',
+    'bad\uDC00',
+    '\uD83C',
+    '控制\n字符',
+    123,
+  ]) {
+    assert.equal(
+      freezePending({ ...submission, channel }, ANONYMOUS_SCOPE),
+      null,
+      JSON.stringify(channel),
+    )
+  }
+  for (const duration_ms of [-1, 1.5, MAX_DURATION_MS + 1, '18500', Number.NaN]) {
+    assert.equal(
+      freezePending({ ...submission, duration_ms }, ANONYMOUS_SCOPE),
+      null,
+      String(duration_ms),
+    )
   }
 })

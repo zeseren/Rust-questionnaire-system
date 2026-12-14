@@ -28,7 +28,7 @@ use uuid::Uuid;
 const WINDOW: Duration = Duration::from_secs(60);
 /// 单桶映射的条目上限；超过后先淘汰过期窗口，仍超出时淘汰最早开始的那个窗口，避免内存无界增长。
 const MAX_TRACKED_BUCKETS: usize = 10_000;
-/// 访问口令核验按（客户端 IP 摘要，问卷 ID）分桶的每分钟上限。
+/// 访问口令门禁按（客户端 IP 摘要，问卷 ID）分桶的每分钟上限；GET 题面与首次提交共用，先占配额再核验。
 pub(crate) const ACCESS_CODE_ATTEMPTS_PER_MINUTE: u32 = 20;
 
 pub(crate) struct Limits {
@@ -179,7 +179,8 @@ fn client_ip(request: &Request, trust_proxy: bool) -> Option<IpAddr> {
     client_ip_from_headers(request.headers(), peer, trust_proxy)
 }
 
-/// 按（盲化客户端 IP，问卷 ID）对访问口令核验执行 20 次/分钟固定窗口限流。
+/// 按（盲化客户端 IP，问卷 ID）对访问口令门禁执行 20 次/分钟固定窗口限流；
+/// 调用方必须先占用配额再核验口令，使正确口令也不能绕过已耗尽的守卫。
 pub(crate) fn admit_access_code(
     limits: &Limits,
     client: Option<IpAddr>,

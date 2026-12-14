@@ -1071,6 +1071,8 @@ pub struct LogicTextBinding {
 /// 即使后续语句编译失败，也尽量返回已经扫描到的绑定，避免前端在报错时清空速查栏。
 #[derive(Debug, Serialize)]
 pub struct LogicTextInspection {
+    /// 成功时复用本次编译的规则包，供拓扑预览与应用。
+    pub logic: Option<DocumentLogic>,
     /// 已扫描到的合法绑定，按源码出现顺序。
     pub bindings: Vec<LogicTextBinding>,
     /// 完整编译失败时的领域错误；成功时为 `None`。
@@ -1090,7 +1092,8 @@ pub struct LogicTextInspection {
 pub fn inspect_logic_text(source: &str, questions: &[Question]) -> LogicTextInspection {
     let bindings = scan_bindings(source);
     match parse_logic_text(source, questions) {
-        Ok(_) => LogicTextInspection {
+        Ok(logic) => LogicTextInspection {
+            logic: Some(logic),
             bindings,
             error: None,
             error_offset: None,
@@ -1098,6 +1101,7 @@ pub fn inspect_logic_text(source: &str, questions: &[Question]) -> LogicTextInsp
             column: None,
         },
         Err(error) => LogicTextInspection {
+            logic: None,
             bindings,
             error_offset: Some(offset_of(source, error.line, error.column)),
             line: Some(error.line),

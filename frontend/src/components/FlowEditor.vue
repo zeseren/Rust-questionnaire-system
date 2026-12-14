@@ -17,6 +17,7 @@ import {
   questionLabel,
 } from '../flow-tools'
 import { newId } from '../uuid'
+import { editWithPiping } from '../documents'
 import type {
   ComputedVariable,
   FlowBranch,
@@ -188,13 +189,20 @@ function precedingQuestions(index: number) {
 function removeNode(index: number) {
   if (!flow.value) return
   if (!window.confirm('确定删除该流程节点吗？')) return
-  flow.value.nodes.splice(index, 1)
+  if (injectedDraft.value)
+    editWithPiping(injectedDraft.value, () => flow.value?.nodes.splice(index, 1))
 }
 function removeFlow() {
   if (
     window.confirm('移除分页与分支后，所有可见题目将在同一页填写。题目规则和变量会保留，是否继续？')
-  )
-    flow.value = null
+  ) {
+    const document = injectedDraft.value
+    const logic = document?.logic
+    if (document && logic)
+      editWithPiping(document, () => {
+        logic.flow = null
+      })
+  }
 }
 function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: string) {
   if (value === '') delete node.message

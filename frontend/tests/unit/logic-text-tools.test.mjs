@@ -64,6 +64,7 @@ test('valid text yields no diagnostics and bindings cover four identity kinds wi
     textBindingLabel(questionBinding, document.questions),
     document.questions.find((question) => question.id === questionBinding.id)?.title,
   )
+  /** @type {import('../../src/wasm/index.ts').LogicTextBinding} */
   const missing = {
     category: 'question',
     alias: 'gone',
@@ -119,6 +120,7 @@ test('dsl node span locator supports bidirectional cursor and jump mapping while
     'let v1: number = if true then 1 else 2 end;',
     '"end n_only = complete;"',
   ].join('\n')
+  /** @type {import('../../src/wasm/index.ts').LogicTextBinding[]} */
   const customBindings = [{ category: 'node', alias: 'n_only', id: entry.id }]
   const customSpans = findDslNodeSpans(customSource, customBindings)
   assert.deepEqual(customSpans, [])

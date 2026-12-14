@@ -20,6 +20,7 @@ import {
   textQuestion,
 } from '../helpers/documents.mjs'
 
+/** @type {(code: import('../../src/logic.ts').LogicErrorCode, questionId: string) => (error: unknown) => boolean} */
 const logicFailure = (code, questionId) => (error) => {
   assert.ok(error instanceof LogicError)
   assert.equal(error.code, code)

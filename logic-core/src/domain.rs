@@ -29,6 +29,8 @@ pub use crate::logic_text::{
     parse_logic_text,
 };
 
+pub use crate::piping::{piping_can_be_empty, rewrite_piping_aliases};
+
 /// 每份问卷最多允许的题目数。
 pub const MAX_QUESTIONS: usize = 100;
 /// 每道选择题最多允许的选项数。
@@ -54,8 +56,7 @@ pub(crate) const MAX_THANK_YOU_LENGTH: usize = 1000;
 const MAX_RATING_LABEL_LENGTH: usize = 100;
 
 /// 草稿或发布版本中的完整问卷内容；数组顺序就是题目显示顺序。
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, ToSchema)]
 pub struct Document {
     /// 可选的版本化规则；未配置 `logic` 的文档序列化时不增加字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,6 +71,51 @@ pub struct Document {
     pub thank_you: String,
     /// 按显示顺序排列的题目，最多 100 题。
     pub questions: Vec<Question>,
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 文档契约是对象；Serde 派生默认还会接受按字段顺序排列的顶层位置数组，
+        // 这里显式只接受 map，避免数组被静默解读成文档字段。
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            logic: Option<DocumentLogic>,
+            title: String,
+            description: String,
+            purpose: String,
+            thank_you: String,
+            questions: Vec<Question>,
+        }
+
+        struct DocumentVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DocumentVisitor {
+            type Value = Document;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("问卷文档 JSON 对象")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let wire = Wire::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Document {
+                    logic: wire.logic,
+                    title: wire.title,
+                    description: wire.description,
+                    purpose: wire.purpose,
+                    thank_you: wire.thank_you,
+                    questions: wire.questions,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DocumentVisitor)
+    }
 }
 
 /// 一道题目；修改内容或排序不能更改其 ID，复制时才生成新 ID。
@@ -236,6 +282,51 @@ impl ValidationError {
     }
 }
 
+/// 单字段校验错误：草稿校验只保留文案与题目，编译预检还需要稳定错误码。
+pub(crate) struct InputError {
+    code: LogicErrorCode,
+    pub(crate) question_id: Option<Uuid>,
+    pub(crate) message: String,
+}
+
+impl InputError {
+    fn new(code: LogicErrorCode, question_id: Option<Uuid>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            question_id,
+            message: message.into(),
+        }
+    }
+
+    /// 仅在失败分支补齐字段路径，成功校验不分配路径字符串。
+    fn at(self, path: impl Into<String>) -> LocatedInputError {
+        LocatedInputError {
+            code: self.code,
+            path: path.into(),
+            question_id: self.question_id,
+            message: self.message,
+        }
+    }
+}
+
+/// 带字段路径的输入错误：同一份校验实现可无损映射为草稿或编译诊断。
+struct LocatedInputError {
+    code: LogicErrorCode,
+    path: String,
+    question_id: Option<Uuid>,
+    message: String,
+}
+
+impl LocatedInputError {
+    fn into_validation(self) -> ValidationError {
+        ValidationError::new(self.question_id, self.message)
+    }
+
+    fn into_logic_error(self) -> LogicError {
+        crate::logic::error(self.code, &self.path, self.question_id).with_message(self.message)
+    }
+}
+
 impl Document {
     /// 校验草稿的容量、字段长度、稳定 ID 和数值有限性。
     ///
@@ -260,26 +351,40 @@ impl Document {
     }
 
     pub(crate) fn validate_draft_fields(&self) -> Result<(), ValidationError> {
-        check_length(&self.title, MAX_DOCUMENT_TITLE_LENGTH, None, "问卷标题")?;
-        check_length(&self.description, MAX_TEXT_LENGTH, None, "调查说明")?;
-        check_length(&self.purpose, MAX_TEXT_LENGTH, None, "收集目的")?;
-        check_length(&self.thank_you, MAX_THANK_YOU_LENGTH, None, "结束语")?;
+        self.check_draft_inputs()
+            .map_err(LocatedInputError::into_validation)
+    }
+
+    /// 草稿字段校验的唯一实现：错误同时保留编译诊断所需的错误码与字段路径。
+    fn check_draft_inputs(&self) -> Result<(), LocatedInputError> {
+        check_input_length(&self.title, MAX_DOCUMENT_TITLE_LENGTH, None, "问卷标题")
+            .map_err(|error| error.at("$.title"))?;
+        check_input_length(&self.description, MAX_TEXT_LENGTH, None, "调查说明")
+            .map_err(|error| error.at("$.description"))?;
+        check_input_length(&self.purpose, MAX_TEXT_LENGTH, None, "收集目的")
+            .map_err(|error| error.at("$.purpose"))?;
+        check_input_length(&self.thank_you, MAX_THANK_YOU_LENGTH, None, "结束语")
+            .map_err(|error| error.at("$.thank_you"))?;
         if let Some(flow) = self.logic.as_ref().and_then(|logic| logic.flow.as_ref()) {
-            for node in &flow.nodes {
+            for (index, node) in flow.nodes.iter().enumerate() {
                 if let FlowNode::End {
                     message: Some(text),
                     ..
                 } = node
                 {
-                    check_length(text, MAX_THANK_YOU_LENGTH, None, "结束节点文案")?;
+                    check_input_length(text, MAX_THANK_YOU_LENGTH, None, "结束节点文案").map_err(
+                        |error| error.at(format!("$.logic.flow.nodes[{index}].message")),
+                    )?;
                 }
             }
         }
         if self.questions.len() > MAX_QUESTIONS {
-            return Err(ValidationError::new(
+            return Err(InputError::new(
+                LogicErrorCode::LimitExceeded,
                 None,
                 format!("每份问卷最多允许 {MAX_QUESTIONS} 道题目"),
-            ));
+            )
+            .at("$.questions"));
         }
 
         // 选项总数可一次性算出，避免校验期间为集合反复扩容。
@@ -290,25 +395,44 @@ impl Document {
             .sum();
         let mut question_ids = HashSet::with_capacity(self.questions.len());
         let mut option_ids = HashSet::with_capacity(option_capacity);
-        for question in &self.questions {
+        for (question_index, question) in self.questions.iter().enumerate() {
             let id = Some(question.id);
             if question.id.is_nil() || !question_ids.insert(question.id) {
-                return Err(ValidationError::new(id, "题目 ID 不能为空或重复"));
+                return Err(InputError::new(
+                    LogicErrorCode::InvalidReference,
+                    id,
+                    "题目 ID 不能为空或重复",
+                )
+                .at("$.questions"));
             }
-            check_length(&question.title, MAX_QUESTION_TITLE_LENGTH, id, "题目标题")?;
-            check_length(&question.description, MAX_THANK_YOU_LENGTH, id, "题目说明")?;
+            check_input_length(&question.title, MAX_QUESTION_TITLE_LENGTH, id, "题目标题")
+                .map_err(|error| error.at(format!("$.questions[{question_index}].title")))?;
+            check_input_length(&question.description, MAX_THANK_YOU_LENGTH, id, "题目说明")
+                .map_err(|error| error.at(format!("$.questions[{question_index}].description")))?;
             if let Some(options) = question.kind.options() {
                 if options.len() > MAX_CHOICES {
-                    return Err(ValidationError::new(
+                    return Err(InputError::new(
+                        LogicErrorCode::LimitExceeded,
                         id,
                         format!("每道选择题最多允许 {MAX_CHOICES} 个选项"),
-                    ));
+                    )
+                    .at("$.questions"));
                 }
-                for option in options {
+                for (option_index, option) in options.iter().enumerate() {
                     if option.id.is_nil() || !option_ids.insert(option.id) {
-                        return Err(ValidationError::new(id, "选项 ID 不能为空或在问卷中重复"));
+                        return Err(InputError::new(
+                            LogicErrorCode::InvalidReference,
+                            id,
+                            "选项 ID 不能为空或在问卷中重复",
+                        )
+                        .at("$.questions"));
                     }
-                    check_length(&option.label, MAX_CHOICE_LABEL_LENGTH, id, "选项文字")?;
+                    check_input_length(&option.label, MAX_CHOICE_LABEL_LENGTH, id, "选项文字")
+                        .map_err(|error| {
+                            error.at(format!(
+                                "$.questions[{question_index}].options[{option_index}].label"
+                            ))
+                        })?;
                 }
             }
             match &question.kind {
@@ -317,34 +441,59 @@ impl Document {
                     max_choices,
                     ..
                 } => {
-                    if *min_choices > MAX_CHOICES || *max_choices > MAX_CHOICES {
-                        return Err(ValidationError::new(
+                    if *min_choices > MAX_CHOICES {
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
                             id,
                             format!("选择数量配置不能超过 {MAX_CHOICES}"),
-                        ));
+                        )
+                        .at(format!("$.questions[{question_index}].min_choices")));
+                    }
+                    if *max_choices > MAX_CHOICES {
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
+                            id,
+                            format!("选择数量配置不能超过 {MAX_CHOICES}"),
+                        )
+                        .at(format!("$.questions[{question_index}].max_choices")));
                     }
                 }
                 QuestionKind::Text { max_length } => {
                     if *max_length > MAX_TEXT_ANSWER_LENGTH {
-                        return Err(ValidationError::new(
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
                             id,
                             format!("单行文本长度配置不能超过 {MAX_TEXT_ANSWER_LENGTH}"),
-                        ));
+                        )
+                        .at(format!("$.questions[{question_index}].max_length")));
                     }
                 }
                 QuestionKind::Textarea { max_length } => {
                     if *max_length > MAX_TEXTAREA_ANSWER_LENGTH {
-                        return Err(ValidationError::new(
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
                             id,
                             format!("多行文本长度配置不能超过 {MAX_TEXTAREA_ANSWER_LENGTH}"),
-                        ));
+                        )
+                        .at(format!("$.questions[{question_index}].max_length")));
                     }
                 }
                 QuestionKind::Number { min, max, .. } => {
-                    if min.is_some_and(|value| !value.is_finite())
-                        || max.is_some_and(|value| !value.is_finite())
-                    {
-                        return Err(ValidationError::new(id, "数值上下界必须是有限数值"));
+                    if min.is_some_and(|value| !value.is_finite()) {
+                        return Err(InputError::new(
+                            LogicErrorCode::InvalidSyntax,
+                            id,
+                            "数值上下界必须是有限数值",
+                        )
+                        .at(format!("$.questions[{question_index}].min")));
+                    }
+                    if max.is_some_and(|value| !value.is_finite()) {
+                        return Err(InputError::new(
+                            LogicErrorCode::InvalidSyntax,
+                            id,
+                            "数值上下界必须是有限数值",
+                        )
+                        .at(format!("$.questions[{question_index}].max")));
                     }
                 }
                 QuestionKind::Rating {
@@ -352,8 +501,14 @@ impl Document {
                     max_label,
                     ..
                 } => {
-                    check_length(min_label, MAX_RATING_LABEL_LENGTH, id, "最低分说明")?;
-                    check_length(max_label, MAX_RATING_LABEL_LENGTH, id, "最高分说明")?;
+                    check_input_length(min_label, MAX_RATING_LABEL_LENGTH, id, "最低分说明")
+                        .map_err(|error| {
+                            error.at(format!("$.questions[{question_index}].min_label"))
+                        })?;
+                    check_input_length(max_label, MAX_RATING_LABEL_LENGTH, id, "最高分说明")
+                        .map_err(|error| {
+                            error.at(format!("$.questions[{question_index}].max_label"))
+                        })?;
                 }
                 QuestionKind::SingleChoice { .. } => {}
             }
@@ -366,6 +521,10 @@ impl Document {
     /// # Errors
     /// 规则类型、引用、容量、依赖关系或动态插值模板不合法时返回定位信息。
     pub fn compile_logic(&self) -> Result<Option<CompiledDocumentLogic>, LogicError> {
+        // 复用草稿的容量与字段校验，避免无规则普通问卷绕过长度/题量上限；
+        // 通过后再编译规则、流程与模板，保留原有规则与插值的精确诊断。
+        self.check_draft_inputs()
+            .map_err(LocatedInputError::into_logic_error)?;
         self.compile_logic_and_piping().map(|(logic, _)| logic)
     }
 
@@ -760,22 +919,24 @@ impl Question {
     }
 }
 
-pub(crate) fn check_length(
+pub(crate) fn check_input_length(
     text: &str,
     maximum: usize,
     question_id: Option<Uuid>,
     name: &str,
-) -> Result<(), ValidationError> {
+) -> Result<(), InputError> {
     // 同一遍检查字符数和空字符，越界即返回，不扫描超长输入的剩余内容。
     for (index, character) in text.chars().enumerate() {
         if index == maximum {
-            return Err(ValidationError::new(
+            return Err(InputError::new(
+                LogicErrorCode::LimitExceeded,
                 question_id,
                 format!("{name}最多允许 {maximum} 个 Unicode 字符"),
             ));
         }
         if character == '\0' {
-            return Err(ValidationError::new(
+            return Err(InputError::new(
+                LogicErrorCode::InvalidSyntax,
                 question_id,
                 format!("{name}不能包含 U+0000 空字符"),
             ));

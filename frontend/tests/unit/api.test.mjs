@@ -5,10 +5,16 @@ import test from 'node:test'
 import { ApiError, api, download, message, query } from '../../src/api.ts'
 import { installBrowserEnv } from '../helpers/browser.mjs'
 
+/** @typedef {{ method: string; headers: Record<string, string>; body: string | undefined; credentials: RequestCredentials; cache: RequestCache; signal: AbortSignal }} FetchInit */
+/** @typedef {{ path: string; init: FetchInit }} CapturedRequest */
+
 const QUESTION_ID = '00000000-0000-4000-8000-000000000001'
+/** @type {(body: unknown, status?: number) => Response} */
 const jsonResponse = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+/** @type {(status: number, error: unknown) => Response} */
 const errorResponse = (status, error) => jsonResponse({ error }, status)
+/** @type {(message: string) => (error: unknown) => boolean} */
 const isNetworkError = (message) => (error) =>
   error instanceof ApiError &&
   error.status === 0 &&
@@ -39,6 +45,7 @@ test('query drops empty values, keeps falsy values, and encodes Chinese and rese
 // GET 请求不携带 CSRF 标记并固定缓存与凭据策略
 test('GET requests omit CSRF and fix cache and credentials policy', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {CapturedRequest | undefined} */
   let captured
   env.fetch = async (path, init) => {
     captured = { path, init }
@@ -46,6 +53,7 @@ test('GET requests omit CSRF and fix cache and credentials policy', async (t) =>
   }
 
   assert.deepEqual(await api('/api/surveys'), { id: QUESTION_ID })
+  assert.ok(captured)
   assert.equal(captured.path, '/api/surveys')
   assert.equal(captured.init.method, 'GET')
   assert.deepEqual(captured.init.headers, { Accept: 'application/json' })
@@ -58,6 +66,7 @@ test('GET requests omit CSRF and fix cache and credentials policy', async (t) =>
 // 写请求统一附加 CSRF 标记，仅在携带请求体时声明 JSON
 test('write requests attach CSRF and declare JSON only with a body', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {FetchInit[]} */
   const calls = []
   env.fetch = async (_path, init) => {
     calls.push(init)
@@ -73,6 +82,7 @@ test('write requests attach CSRF and declare JSON only with a body', async (t) =
 
   await api('/api/surveys/1/draft', 'PUT', { revision: 2 })
   const withBody = calls.at(-1)
+  assert.ok(withBody)
   assert.equal(withBody.method, 'PUT')
   assert.equal(withBody.headers['X-CSRF-Protection'], '1')
   assert.equal(withBody.headers['Content-Type'], 'application/json')
@@ -82,6 +92,7 @@ test('write requests attach CSRF and declare JSON only with a body', async (t) =
 // 写请求可窄传预期账号，同时保留 CSRF 与 JSON 头
 test('write requests can declare an expected account while keeping CSRF and JSON headers', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {CapturedRequest | undefined} */
   let captured
   env.fetch = async (path, init) => {
     captured = { path, init }
@@ -91,6 +102,7 @@ test('write requests can declare an expected account while keeping CSRF and JSON
 
   await api('/api/public/surveys/1/responses', 'POST', payload, { expectedAccount: QUESTION_ID })
 
+  assert.ok(captured)
   assert.equal(captured.path, '/api/public/surveys/1/responses')
   assert.equal(captured.init.method, 'POST')
   assert.equal(captured.init.headers['X-Expected-Account'], QUESTION_ID)
@@ -103,6 +115,7 @@ test('write requests can declare an expected account while keeping CSRF and JSON
 // 未声明预期账号时不发送该头，匿名提交保持原请求形状
 test('expected account header is omitted when unset and anonymous submissions keep their request shape', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {FetchInit[]} */
   const calls = []
   env.fetch = async (_path, init) => {
     calls.push(init)
@@ -110,17 +123,22 @@ test('expected account header is omitted when unset and anonymous submissions ke
   }
 
   await api('/api/public/surveys/1/responses', 'POST', {})
-  assert.equal(calls.at(-1).headers['X-Expected-Account'], undefined)
-  assert.equal(calls.at(-1).headers['X-CSRF-Protection'], '1')
+  const anonymousCall = calls.at(-1)
+  assert.ok(anonymousCall)
+  assert.equal(anonymousCall.headers['X-Expected-Account'], undefined)
+  assert.equal(anonymousCall.headers['X-CSRF-Protection'], '1')
 
   await api('/api/public/surveys/1/responses', 'POST', {}, { expectedAccount: '' })
-  assert.equal(calls.at(-1).headers['X-Expected-Account'], undefined, '空账号不得发送头')
-  assert.equal(calls.at(-1).headers['X-CSRF-Protection'], '1')
+  const blankAccountCall = calls.at(-1)
+  assert.ok(blankAccountCall)
+  assert.equal(blankAccountCall.headers['X-Expected-Account'], undefined, '空账号不得发送头')
+  assert.equal(blankAccountCall.headers['X-CSRF-Protection'], '1')
 })
 
 // 携带访问口令时附带 X-Survey-Access-Code，读写请求均保留既有安全头
 test('access code option attaches X-Survey-Access-Code for both read and write requests', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {CapturedRequest[]} */
   const calls = []
   env.fetch = async (path, init) => {
     calls.push({ path, init })
@@ -128,25 +146,30 @@ test('access code option attaches X-Survey-Access-Code for both read and write r
   }
 
   await api('/api/public/surveys/1', 'GET', undefined, { accessCode: ' CS2026 ' })
-  assert.equal(calls[0].path, '/api/public/surveys/1')
-  assert.equal(calls[0].init.method, 'GET')
-  assert.equal(calls[0].init.headers['X-Survey-Access-Code'], 'CS2026')
-  assert.equal(calls[0].init.headers['X-CSRF-Protection'], undefined)
+  const readCall = calls[0]
+  assert.ok(readCall)
+  assert.equal(readCall.path, '/api/public/surveys/1')
+  assert.equal(readCall.init.method, 'GET')
+  assert.equal(readCall.init.headers['X-Survey-Access-Code'], 'CS2026')
+  assert.equal(readCall.init.headers['X-CSRF-Protection'], undefined)
 
   const payload = { version_id: QUESTION_ID, idempotency_key: QUESTION_ID, answers: [] }
   await api('/api/public/surveys/1/responses', 'POST', payload, {
     expectedAccount: QUESTION_ID,
     accessCode: 'CS2026',
   })
-  assert.equal(calls[1].init.headers['X-Survey-Access-Code'], 'CS2026')
-  assert.equal(calls[1].init.headers['X-Expected-Account'], QUESTION_ID)
-  assert.equal(calls[1].init.headers['X-CSRF-Protection'], '1')
-  assert.equal(calls[1].init.headers['Content-Type'], 'application/json')
+  const writeCall = calls[1]
+  assert.ok(writeCall)
+  assert.equal(writeCall.init.headers['X-Survey-Access-Code'], 'CS2026')
+  assert.equal(writeCall.init.headers['X-Expected-Account'], QUESTION_ID)
+  assert.equal(writeCall.init.headers['X-CSRF-Protection'], '1')
+  assert.equal(writeCall.init.headers['Content-Type'], 'application/json')
 })
 
 // 缺省或空白访问口令时不发送 X-Survey-Access-Code 请求头
 test('access code header is omitted when unset or blank', async (t) => {
   const env = installBrowserEnv(t)
+  /** @type {FetchInit[]} */
   const calls = []
   env.fetch = async (_path, init) => {
     calls.push(init)
@@ -154,14 +177,20 @@ test('access code header is omitted when unset or blank', async (t) => {
   }
 
   await api('/api/public/surveys/1')
-  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined)
+  const defaultCall = calls.at(-1)
+  assert.ok(defaultCall)
+  assert.equal(defaultCall.headers['X-Survey-Access-Code'], undefined)
 
   await api('/api/public/surveys/1', 'GET', undefined, { accessCode: '' })
-  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined, '空口令不得发送头')
+  const blankGetCall = calls.at(-1)
+  assert.ok(blankGetCall)
+  assert.equal(blankGetCall.headers['X-Survey-Access-Code'], undefined, '空口令不得发送头')
 
   await api('/api/public/surveys/1/responses', 'POST', {}, { accessCode: '   ' })
-  assert.equal(calls.at(-1).headers['X-Survey-Access-Code'], undefined, '纯空白口令不得发送头')
-  assert.equal(calls.at(-1).headers['X-CSRF-Protection'], '1')
+  const blankPostCall = calls.at(-1)
+  assert.ok(blankPostCall)
+  assert.equal(blankPostCall.headers['X-Survey-Access-Code'], undefined, '纯空白口令不得发送头')
+  assert.equal(blankPostCall.headers['X-CSRF-Protection'], '1')
 })
 
 // 204 No Content 按无正文处理并返回 undefined
@@ -194,10 +223,12 @@ test('error envelopes become ApiError with question location', async (t) => {
 // 错误体不是 JSON 或缺字段时回退到通用状态文案
 test('non-JSON or incomplete error bodies fall back to generic status text', async (t) => {
   const env = installBrowserEnv(t)
-  for (const [body, status] of [
+  /** @type {Array<[string, number]>} */
+  const errorCases = [
     ['<html>网关错误</html>', 502],
     [JSON.stringify({ error: {} }), 429],
-  ]) {
+  ]
+  for (const [body, status] of errorCases) {
     env.fetch = async () => new Response(body, { status })
     await assert.rejects(
       api('/api/surveys'),
@@ -268,6 +299,7 @@ test('30-second deadline aborts the request as a network failure and clears the 
 
   const pending = api('/api/slow')
   const [timer] = env.timers.pending
+  assert.ok(timer)
   assert.equal(timer.delay, 30_000)
   const assertion = assert.rejects(pending, isNetworkError('无法连接服务，请检查网络或稍后重试。'))
   timer.callback()
@@ -293,6 +325,7 @@ test('invalid JSON in a successful response body yields an invalid response erro
 // download 以 GET 拉取并触发锚点下载，延时撤销对象地址
 test('download fetches via GET, triggers an anchor download, and revokes the object URL later', async (t) => {
   const env = installBrowserEnv(t, { timers: 'manual' })
+  /** @type {CapturedRequest | undefined} */
   let request
   env.fetch = async (path, init) => {
     request = { path, init }
@@ -301,10 +334,12 @@ test('download fetches via GET, triggers an anchor download, and revokes the obj
 
   await download('/api/surveys/1/export.csv', '答卷.csv')
 
+  assert.ok(request)
   assert.equal(request.path, '/api/surveys/1/export.csv')
   assert.equal(request.init.method, 'GET')
   assert.equal(request.init.headers['X-CSRF-Protection'], undefined)
   const [anchor] = env.anchors
+  assert.ok(anchor)
   assert.equal(anchor.href, env.objectUrls.created[0])
   assert.equal(anchor.download, '答卷.csv')
   assert.equal(anchor.clicks, 1)

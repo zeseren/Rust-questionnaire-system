@@ -27,7 +27,6 @@ test('full authoring loop from template to fillable survey', () => {
 
   // 复制题目连同自身规则，新题先落在同一页面。
   const copied = duplicateQuestion(interest, document)
-  document.questions.push(copied)
   const join = pageOf(interest)
   assert.deepEqual(join.question_ids, [interest.id, copied.id])
   const copiedRule = document.logic.rules.filter((rule) => rule.question_id === copied.id)

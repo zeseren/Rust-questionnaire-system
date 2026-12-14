@@ -3,21 +3,22 @@
 <!-- [主提交通道在哪] 题目卡片内不设主按钮；保存与发布统一由编辑器顶部固定栏承担，卡片内「设置规则」为次级操作。 -->
 <!-- 题型配置按契约编辑，服务器负责草稿容量和发布规则的最终校验。 -->
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { newQuestion, TEXT_ANSWER_LIMITS } from '../documents'
-import type { PipingCandidate } from '../editor-logic'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { editWithPiping, newQuestion, TEXT_ANSWER_LIMITS } from '../documents'
+import { editorDraftKey, type PipingCandidate } from '../editor-logic'
 import { questionNames } from '../format'
 import { newId } from '../uuid'
-import type { Choice, Question } from '../types'
+import type { Choice, Question, SurveyDocument } from '../types'
 import Icon from './Icon.vue'
 const question = defineModel<Question>({ required: true })
+const draft = inject<Ref<SurveyDocument | null>>(editorDraftKey)
 const props = defineProps<{
   index: number
   total: number
   disabled?: boolean
   error?: string
   hasRule?: boolean
-  pipingOptions?: readonly PipingCandidate[]
+  pipingOptions: (questionId: string) => readonly PipingCandidate[]
 }>()
 defineEmits<{ move: [direction: number]; duplicate: []; remove: []; rule: [] }>()
 /** 数字输入的本地草稿：允许暂时为空或只有负号，不立即回写模型。 */
@@ -26,6 +27,9 @@ const drafts = ref<Record<string, string>>({})
 const lastOptions = ref<Choice[]>([])
 const descriptionOpen = ref(Boolean(question.value.description))
 const openPipingMenu = ref<'title' | 'description' | null>(null)
+const candidates = computed(() =>
+  openPipingMenu.value ? props.pipingOptions(question.value.id) : [],
+)
 const titleInput = ref<HTMLInputElement>()
 const descriptionInput = ref<HTMLTextAreaElement>()
 const cardRef = ref<HTMLElement>()
@@ -122,7 +126,15 @@ function changeType(event: Event) {
   if ('options' in next && lastOptions.value.length)
     next.options = lastOptions.value.map((option) => ({ ...option }))
   drafts.value = {}
-  question.value = next
+  if (draft?.value)
+    editWithPiping(draft.value, () => {
+      question.value = next
+    })
+}
+function removeOption(index: number) {
+  const item = question.value
+  if (draft?.value && 'options' in item)
+    editWithPiping(draft.value, () => item.options.splice(index, 1))
 }
 function addOption() {
   if ('options' in question.value) question.value.options.push({ id: newId(), label: '' })
@@ -293,9 +305,9 @@ function commitNumeric(field: NumericField, event: Event) {
               <code>&#123;&#123;…&#125;&#125;</code>
             </button>
             <div v-if="openPipingMenu === 'title'" class="piping-menu" role="menu">
-              <template v-if="props.pipingOptions?.length">
+              <template v-if="candidates.length">
                 <button
-                  v-for="item in props.pipingOptions"
+                  v-for="item in candidates"
                   :key="`${item.category}-${item.id}`"
                   type="button"
                   class="piping-menu-item"
@@ -348,9 +360,9 @@ function commitNumeric(field: NumericField, event: Event) {
                 <code>&#123;&#123;…&#125;&#125;</code>
               </button>
               <div v-if="openPipingMenu === 'description'" class="piping-menu" role="menu">
-                <template v-if="props.pipingOptions?.length">
+                <template v-if="candidates.length">
                   <button
-                    v-for="item in props.pipingOptions"
+                    v-for="item in candidates"
                     :key="`${item.category}-${item.id}`"
                     type="button"
                     class="piping-menu-item"
@@ -394,7 +406,7 @@ function commitNumeric(field: NumericField, event: Event) {
             type="button"
             class="icon-button danger-text"
             :aria-label="`删除选项 ${optionIndex + 1}`"
-            @click="question.options.splice(optionIndex, 1)"
+            @click="removeOption(optionIndex)"
           >
             <Icon name="close" />
           </button>

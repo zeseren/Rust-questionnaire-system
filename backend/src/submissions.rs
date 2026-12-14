@@ -86,7 +86,7 @@ pub(crate) struct SubmitRequest {
     /// 使用安全随机 UUIDv4 或时间有序 UUIDv7，例如浏览器 crypto.randomUUID()；不要放进 URL 或日志。
     pub idempotency_key: Uuid,
     pub answers: Vec<Answer>,
-    /// 可选轻量分发渠道标签（1..=32 个非控制字符，首尾无空白）。
+    /// 可选轻量分发渠道标签（1..=32 个非控制字符，首尾无空白，且不得为报表筛选保留字 `__direct__`）。
     #[serde(default)]
     pub channel: Option<String>,
     /// 可选填答耗时（毫秒，0..=604_800_000，即最多 7 天）。
@@ -101,7 +101,7 @@ pub(crate) struct SubmissionReceipt {
     pub receipt_id: Uuid,
     /// `complete` 为正常完成；`screen_out` 为筛选结束，同样占用了本账号的填写次数。
     pub outcome: Outcome,
-    /// 最终展示结束语（节点自定义文案 > 问卷级 `thank_you` > 系统默认文案）。
+    /// 最终展示结束语：节点或问卷级结束语（领域层已插值）优先，缺失时为系统默认文案。
     pub message: String,
 }
 
@@ -255,10 +255,13 @@ async fn read_public_survey(
     let (survey, version) = load_public_survey(state, id, now).await?;
     // 未到定时开放时间直接拒绝，避免提前抓包读取题目内容。
     ensure_open(survey.open_at, now)?;
-    if let Some(expected_hash) = survey.access_code_hash.as_deref() {
-        security::admit_access_code(&state.limits, client_ip, id)?;
-        verify_access_code_header(headers, id, expected_hash)?;
-    }
+    enforce_access_code_gate(
+        &state.limits,
+        headers,
+        client_ip,
+        id,
+        survey.access_code_hash.as_deref(),
+    )?;
     let mode = survey.mode.unwrap_or(FillingMode::Anonymous);
     // anonymous 与尚未设置的模式完全不解释 Cookie；只有 login_once 才要求有效会话。
     if mode == FillingMode::LoginOnce {
@@ -382,14 +385,16 @@ async fn submit_response(
 
     let submitted_at = repository::now_micros();
     if previous.is_none() {
-        // 必须在取得问卷排他锁之后读取时间；成功重试跳过口令、开放时间、截止与配额拦截。
+        // 必须在取得问卷排他锁之后读取时间；首次提交先限流再核验口令，
+        // 成功重试跳过口令、开放时间、截止与配额拦截。
         ensure_available(&locked, submitted_at)?;
-        if let Some(expected_hash) = locked.survey.access_code_hash.as_deref()
-            && verify_access_code_header(headers, id, expected_hash).is_err()
-        {
-            security::admit_access_code(&state.limits, client_ip, id)?;
-            return Err(invalid_access_code());
-        }
+        enforce_access_code_gate(
+            &state.limits,
+            headers,
+            client_ip,
+            id,
+            locked.survey.access_code_hash.as_deref(),
+        )?;
         if let Some(respondent_id) = locked.respondent_id {
             ensure_not_submitted(&locked.tx, id, respondent_id).await?;
         }
@@ -407,14 +412,10 @@ async fn submit_response(
     // 历史版本不可变：旧版本重试仍按旧规则规范化；有逻辑时从入口重建路径，
     // 只有已校验且适用的答案进入下游条件，客户端不能指定可信历史或可见题目。
     // 加载版本时已编译规则与流程，提交校验直接复用同一份编译结果。
-    // 一次求值同时得到规范化答案、三态、终点与节点结束语：筛选结束与正常完成都落库。
+    // 一次求值同时得到规范化答案、三态、终点与最终结束语：筛选结束与正常完成都落库。
     let evaluated = published.prepared.evaluate_submission(request.answers)?;
     let outcome = Outcome::from(evaluated.outcome);
-    let message = resolve_end_message(
-        evaluated.end_message.as_deref(),
-        outcome,
-        &published.prepared.document().thank_you,
-    );
+    let message = resolve_end_message(evaluated.end_message, outcome);
     let payload_hash = submission_payload_hash(
         request.version_id,
         &evaluated.answers,
@@ -583,6 +584,22 @@ pub(crate) fn verify_access_code_header(
     }
 }
 
+/// 统一口令门禁：启用口令时先占用限流配额再核验请求头，GET 题面与首次提交共用；
+/// 未设口令时既不限流也不要求请求头，成功幂等重放由调用方在进入前跳过。
+pub(crate) fn enforce_access_code_gate(
+    limits: &security::Limits,
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    survey_id: Uuid,
+    expected_hash: Option<&str>,
+) -> AppResult<()> {
+    let Some(expected_hash) = expected_hash else {
+        return Ok(());
+    };
+    security::admit_access_code(limits, client_ip, survey_id)?;
+    verify_access_code_header(headers, survey_id, expected_hash)
+}
+
 pub(crate) fn invalid_access_code() -> AppError {
     AppError::new(
         StatusCode::FORBIDDEN,
@@ -605,7 +622,7 @@ pub(crate) fn validate_duration_ms(duration_ms: Option<i64>) -> AppResult<()> {
     Ok(())
 }
 
-/// 渠道标签边界校验：1..=32 个 Unicode 标量值、首尾无空白、无控制字符。
+/// 渠道标签边界校验：1..=32 个 Unicode 标量值、首尾无空白、无控制字符，且不得使用报表筛选保留字。
 pub(crate) fn validate_channel(channel: Option<&str>) -> AppResult<()> {
     let Some(raw) = channel else {
         return Ok(());
@@ -620,27 +637,20 @@ pub(crate) fn validate_channel(channel: Option<&str>) -> AppResult<()> {
     if raw.chars().any(char::is_control) {
         return Err(AppError::validation("渠道标识不能包含控制字符"));
     }
+    if raw == crate::reports::DIRECT_CHANNEL_FILTER {
+        return Err(AppError::validation("渠道标识不能使用报表筛选保留字"));
+    }
     Ok(())
 }
 
-/// 最终展示结束语：优先取节点自定义结束语（非空），再回退到问卷 `thank_you`（仅 complete）或默认文案。
-pub(crate) fn resolve_end_message(
-    end_message: Option<&str>,
-    outcome: Outcome,
-    thank_you: &str,
-) -> String {
-    if let Some(custom) = end_message.filter(|text| !text.is_empty()) {
-        return custom.to_owned();
-    }
-    match outcome {
-        Outcome::Complete => {
-            if !thank_you.is_empty() {
-                thank_you.to_owned()
-            } else {
-                "感谢填写，您的答卷已提交".to_owned()
-            }
-        }
-        Outcome::ScreenOut => "感谢您的参与，根据您的回答本次调查已结束".to_owned(),
+/// 最终展示结束语：直接消费领域层已插值的非空节点或问卷级文案，仅缺失时按流程终点使用系统默认文案。
+pub(crate) fn resolve_end_message(end_message: Option<String>, outcome: Outcome) -> String {
+    match end_message {
+        Some(message) => message,
+        None => match outcome {
+            Outcome::Complete => "感谢填写，您的答卷已提交".to_owned(),
+            Outcome::ScreenOut => "感谢您的参与，根据您的回答本次调查已结束".to_owned(),
+        },
     }
 }
 

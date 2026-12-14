@@ -64,7 +64,24 @@ pub fn parse_logic_text(source: &str, questions_json: &str) -> String {
     envelope_generic(result)
 }
 
-/// 巡检文本 DSL：成功信封返回 `{bindings,error,error_offset,line,column}`。
+/// 判断完成节点的文案是否可能为空，以确定问卷结束语的适用路径。
+#[wasm_bindgen]
+#[must_use]
+pub fn piping_can_be_empty(source: &str) -> bool {
+    questionnaire_logic::domain::piping_can_be_empty(source)
+}
+
+/// 结构编辑时同步模板中的别名，不改动转义字面量与兜底字符串。
+#[wasm_bindgen]
+#[must_use]
+pub fn rewrite_piping_aliases(source: &str, changes_json: &str) -> String {
+    envelope_generic(
+        decode(changes_json, "changes_json")
+            .map(|changes| questionnaire_logic::domain::rewrite_piping_aliases(source, &changes)),
+    )
+}
+
+/// 巡检文本 DSL：成功信封返回 `{logic,bindings,error,error_offset,line,column}`。
 ///
 /// 解析失败时错误保留在成功值内部，而不是整体变成 error 信封，这样前端右侧速查栏
 /// 可以同时展示已扫描到的绑定；只有 `questions_json` 本身非法才返回边界错误。
@@ -114,7 +131,10 @@ pub fn compile_document_logic(logic_json: &str, questions_json: &str) -> String 
     envelope_generic(result)
 }
 
-/// 完整文档编译预检：同时校验规则、流程与全部动态插值模板（含无 `logic` 文档及 `thank_you`）。
+/// 完整文档编译预检：先复用领域草稿输入容量校验，再同时校验规则、流程与全部动态插值模板
+/// （含无 `logic` 文档及 `thank_you`）。
+///
+/// 顶层必须是 JSON 对象；顶层位置数组按边界 `invalid_syntax` 拒绝。
 #[wasm_bindgen]
 #[must_use]
 pub fn compile_document(document_json: &str) -> String {

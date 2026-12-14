@@ -146,9 +146,7 @@ const numbers = computed<Record<string, number>>(() => {
   })
   return result
 })
-const endMessage = computed(
-  () => snapshot.value?.rendered_end_message ?? snapshot.value?.end_message ?? null,
-)
+const endMessage = computed(() => snapshot.value?.rendered_end_message ?? null)
 const fieldErrors = computed<Record<string, string>>(() => {
   const result: Record<string, string> = {}
   const current = snapshot.value
@@ -270,11 +268,23 @@ async function focusQuestion(id: string) {
   attempted.value = true
   await focus(id)
 }
-defineExpose({ submissionAnswers, focusQuestion, reset, events })
+defineExpose({
+  submissionAnswers,
+  focusQuestion,
+  reset,
+  events,
+  /** 只读会话快照，供试填预览轨迹直接追踪当前会话。 */
+  get snapshot() {
+    return snapshot.value
+  },
+})
 </script>
 <template>
   <div ref="root" tabindex="-1" class="flow-fields">
     <p v-if="error" class="notice mt" role="alert">{{ error }}</p>
+    <p v-else-if="snapshot?.piping_error" class="notice mt" role="alert">
+      题面无法显示，{{ snapshot.piping_error.message }}。请修改前面的回答。
+    </p>
     <template v-if="snapshot">
       <template v-if="!snapshot.outcome || plain">
         <p v-if="!plain" class="hint mt" aria-live="polite">

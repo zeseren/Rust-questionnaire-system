@@ -4,11 +4,12 @@ import test from 'node:test'
 import {
   TEXT_ANSWER_LIMITS,
   duplicateQuestion,
+  editWithPiping,
   moveQuestion,
   newQuestion,
   removeQuestion,
 } from '../../src/documents.ts'
-import { compileDocumentLogic } from '../../src/wasm/index.ts'
+import { compileDocument, compileDocumentLogic, FlowSession } from '../../src/wasm/index.ts'
 import { readFlowDocument } from '../helpers/fixtures.mjs'
 import {
   multipleChoiceQuestion,
@@ -76,6 +77,60 @@ test('duplicateQuestion rewrites identities without mutating the original', () =
     assert.ok(!originalIds.has(id), '复制出的题目与选项必须使用全新身份')
   duplicated.options[0].label = '改写'
   assert.equal(source.options[0].label, '甲', '复制结果必须与原题完全隔离')
+})
+
+// 调整题序、插入副本和删除引用源不得让插值悄悄读取别人的答案。
+test('piping keeps the original source through move, copy and deletion', () => {
+  const name = textQuestion({ title: '姓名' })
+  const phone = textareaQuestion({ title: '手机号' })
+  const target = textQuestion({
+    id: '00000000-0000-4000-8000-000000000009',
+    title: '你好 {{q1}}',
+    description: '\\{{q1}} {{ q1 | "{{q1}}" }}',
+  })
+  const document = surveyDocument([name, phone, target], { thank_you: '感谢 {{q1}}' })
+  moveQuestion(document, 0, 1)
+  assert.equal(target.description, '\\{{q1}} {{ q2 | "{{q1}}" }}')
+  duplicateQuestion(phone, document)
+  assert.equal(document.thank_you, '感谢 {{q3}}')
+  const session = new FlowSession(document)
+  session.dispatch({ type: 'change', question_id: phone.id, value: '123' })
+  session.dispatch({ type: 'change', question_id: name.id, value: '张三' })
+  assert.equal(session.snapshot().rendered_titles[target.id], '你好 张三')
+  removeQuestion(document, name.id)
+  assert.throws(() => compileDocument(document), { code: 'invalid_reference' })
+})
+
+// 移除规则后，即使重新创建了同名默认变量也不能接管旧文案。
+test('removing logic invalidates references before a new variable can reuse the alias', () => {
+  /** @type {import('../../src/types.ts').DocumentLogic} */
+  const logic = {
+    dsl_version: 1,
+    semantics_version: 1,
+    rules: [],
+    variables: [
+      {
+        id: '00000000-0000-4000-8000-000000000011',
+        value_type: 'boolean',
+        expression: { op: 'boolean', value: true },
+      },
+    ],
+  }
+  const document = surveyDocument([textQuestion()], { logic, thank_you: '{{v1}}' })
+  editWithPiping(document, () => {
+    document.logic = null
+  })
+  document.logic = {
+    ...logic,
+    variables: [
+      {
+        id: '00000000-0000-4000-8000-000000000012',
+        value_type: 'boolean',
+        expression: { op: 'boolean', value: false },
+      },
+    ],
+  }
+  assert.throws(() => compileDocument(document), { code: 'invalid_reference', path: '$.thank_you' })
 })
 
 // moveQuestion 同步流程页面与题目顺序
@@ -203,7 +258,6 @@ test('duplicateQuestionRule rewrites self references and keeps upstream dependen
   })
   const sourceBefore = structuredClone(source)
   const duplicated = duplicateQuestion(source, document)
-  document.questions.push(duplicated)
 
   assert.deepEqual(source, sourceBefore)
   assert.deepEqual(document.logic.rules[0], sourceRule, '原规则不得被改写')

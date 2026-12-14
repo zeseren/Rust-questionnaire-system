@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::domain::{Question, QuestionKind, canonical_zero};
+use crate::domain::{Document, Question, QuestionKind, canonical_zero};
 use crate::flow::{FlowNode, FlowOutcome, FlowStructure};
 use crate::logic::{LogicError, LogicErrorCode, LogicValue, error};
 use crate::logic_document::{CompiledDocumentLogic, DocumentLogic};
@@ -40,6 +40,18 @@ enum Segment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledTemplate {
     segments: Box<[Segment]>,
+    path: String,
+    question_id: Option<Uuid>,
+}
+
+/// 展开后的 UTF-8 字节限额。单字段可容纳一次最大多选答案，整卷为结束语预留一份额度。
+const FIELD_BYTES: usize = 128 * 1024;
+const QUESTIONS_BYTES: usize = 1024 * 1024 - FIELD_BYTES;
+
+#[derive(Debug, Default)]
+pub(crate) struct RenderedQuestions {
+    pub titles: BTreeMap<Uuid, String>,
+    pub descriptions: BTreeMap<Uuid, String>,
 }
 
 /// 整份问卷文档的动态插值编译结果；无模板文档零分配。
@@ -54,144 +66,136 @@ pub(crate) struct CompiledPiping {
     /// 含模板的问卷级结束语 `Document.thank_you`。
     thank_you: Option<CompiledTemplate>,
     /// 选项显示顺序与可读标签索引，供单选/多选及选择型计算变量格式化复用。
-    option_labels: BTreeMap<Uuid, (usize, String)>,
+    option_labels: BTreeMap<Uuid, (usize, usize)>,
 }
 
-impl CompiledPiping {
-    /// 文档是否不包含任何动态插值或转义模板。
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.titles.is_empty()
-            && self.descriptions.is_empty()
-            && self.end_messages.is_empty()
-            && self.thank_you.is_none()
-    }
+pub(crate) struct Renderer<'a> {
+    pub piping: &'a CompiledPiping,
+    pub document: &'a Document,
+    pub indices: &'a BTreeMap<Uuid, usize>,
+    pub logic: &'a CompiledDocumentLogic,
+    pub answers: &'a BTreeMap<Uuid, Value>,
+    pub variables: &'a mut BTreeMap<Uuid, LogicValue>,
+}
 
-    /// 渲染全部可见且带模板的题目标题与说明（无模板题目不写入，保持稀疏）。
-    pub(crate) fn render_visible_questions(
-        &self,
-        questions: &[Question],
-        question_indices: &BTreeMap<Uuid, usize>,
-        logic: &CompiledDocumentLogic,
+impl Renderer<'_> {
+    /// 先检查下一段的字节数，再扩容。失败时保留已生成的题面供用户改答。
+    pub fn render_questions(
+        &mut self,
         visible: &[Uuid],
-        answers: &BTreeMap<Uuid, Value>,
-        variables: &mut BTreeMap<Uuid, LogicValue>,
-    ) -> (BTreeMap<Uuid, String>, BTreeMap<Uuid, String>) {
-        if self.titles.is_empty() && self.descriptions.is_empty() {
-            return (BTreeMap::new(), BTreeMap::new());
+        output: &mut RenderedQuestions,
+    ) -> Result<(), LogicError> {
+        if self.piping.titles.is_empty() && self.piping.descriptions.is_empty() {
+            return Ok(());
         }
-        let mut rendered_titles = BTreeMap::new();
-        let mut rendered_descriptions = BTreeMap::new();
-        for &question_id in visible {
-            if let Some(template) = self.titles.get(&question_id) {
-                rendered_titles.insert(
-                    question_id,
-                    self.render_template(
-                        template,
-                        questions,
-                        question_indices,
-                        logic,
-                        answers,
-                        variables,
-                    ),
-                );
-            }
-            if let Some(template) = self.descriptions.get(&question_id) {
-                rendered_descriptions.insert(
-                    question_id,
-                    self.render_template(
-                        template,
-                        questions,
-                        question_indices,
-                        logic,
-                        answers,
-                        variables,
-                    ),
-                );
-            }
-        }
-        (rendered_titles, rendered_descriptions)
-    }
-
-    /// 渲染指定结束节点的自定义文案模板；该节点无模板时返回 `None`。
-    pub(crate) fn render_end_message(
-        &self,
-        node_index: usize,
-        questions: &[Question],
-        question_indices: &BTreeMap<Uuid, usize>,
-        logic: &CompiledDocumentLogic,
-        answers: &BTreeMap<Uuid, Value>,
-        variables: &mut BTreeMap<Uuid, LogicValue>,
-    ) -> Option<String> {
-        let template = self.end_messages.get(&node_index)?;
-        Some(self.render_template(
-            template,
-            questions,
-            question_indices,
-            logic,
-            answers,
-            variables,
-        ))
-    }
-
-    /// 渲染问卷级 `Document.thank_you` 模板；未含模板时返回 `None`。
-    pub(crate) fn render_thank_you(
-        &self,
-        questions: &[Question],
-        question_indices: &BTreeMap<Uuid, usize>,
-        logic: &CompiledDocumentLogic,
-        answers: &BTreeMap<Uuid, Value>,
-        variables: &mut BTreeMap<Uuid, LogicValue>,
-    ) -> Option<String> {
-        let template = self.thank_you.as_ref()?;
-        Some(self.render_template(
-            template,
-            questions,
-            question_indices,
-            logic,
-            answers,
-            variables,
-        ))
-    }
-
-    fn render_template(
-        &self,
-        template: &CompiledTemplate,
-        questions: &[Question],
-        question_indices: &BTreeMap<Uuid, usize>,
-        logic: &CompiledDocumentLogic,
-        answers: &BTreeMap<Uuid, Value>,
-        variables: &mut BTreeMap<Uuid, LogicValue>,
-    ) -> String {
-        let mut output = String::new();
-        for segment in &template.segments {
-            match segment {
-                Segment::Literal(text) => output.push_str(text),
-                Segment::Placeholder { target, fallback } => {
-                    let rendered = match *target {
-                        PipingTarget::Question(question_id) => {
-                            let question = &questions[question_indices[&question_id]];
-                            self.format_question_answer(question, answers.get(&question_id))
-                        }
-                        PipingTarget::Variable(variable_id) => {
-                            match logic.evaluate_variable(variable_id, answers, variables) {
-                                Ok(value) => self.format_logic_value(&value),
-                                Err(_) => None,
+        let mut remaining = QUESTIONS_BYTES;
+        let mut failure = None;
+        for &id in visible {
+            for (templates, fields) in [
+                (&self.piping.titles, &mut output.titles),
+                (&self.piping.descriptions, &mut output.descriptions),
+            ] {
+                if let Some(template) = templates.get(&id) {
+                    // 已知渲染失败时阻止页面退回未展开的模板，超限后不再继续扩容。
+                    let text = if failure.is_some() {
+                        String::new()
+                    } else {
+                        match self.render_template(template, remaining.min(FIELD_BYTES)) {
+                            Ok(text) => text,
+                            Err(mut err) => {
+                                err.question_id = Some(id);
+                                failure = Some(err);
+                                String::new()
                             }
                         }
                     };
-                    match rendered {
-                        Some(text) => output.push_str(&text),
-                        None => {
-                            if let Some(default_text) = fallback {
-                                output.push_str(default_text);
-                            }
-                        }
-                    }
+                    remaining -= text.len();
+                    fields.insert(id, text);
                 }
             }
         }
-        output
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// 先渲染节点文案，再按完成状态决定是否采用问卷结束语。绝不返回原始模板。
+    pub fn render_end(
+        &mut self,
+        index: usize,
+        outcome: FlowOutcome,
+        message: Option<&str>,
+    ) -> Result<Option<String>, LogicError> {
+        if let Some(raw) = message.filter(|s| !s.is_empty()) {
+            let text = self.render_text(self.piping.end_messages.get(&index), raw)?;
+            if !text.is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        if outcome == FlowOutcome::Complete && !self.document.thank_you.is_empty() {
+            let text =
+                self.render_text(self.piping.thank_you.as_ref(), &self.document.thank_you)?;
+            if !text.is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    fn render_text(
+        &mut self,
+        template: Option<&CompiledTemplate>,
+        raw: &str,
+    ) -> Result<String, LogicError> {
+        match template {
+            Some(template) => self.render_template(template, FIELD_BYTES),
+            None => Ok(raw.to_owned()),
+        }
+    }
+
+    fn render_template(
+        &mut self,
+        template: &CompiledTemplate,
+        limit: usize,
+    ) -> Result<String, LogicError> {
+        let mut output = String::new();
+        for segment in &template.segments {
+            let rendered;
+            let text = match segment {
+                Segment::Literal(text) => text.as_str(),
+                Segment::Placeholder { target, fallback } => {
+                    rendered = match *target {
+                        PipingTarget::Question(id) => {
+                            let question = &self.document.questions[self.indices[&id]];
+                            self.format_question_answer(question, self.answers.get(&id))
+                        }
+                        PipingTarget::Variable(id) => {
+                            let value =
+                                self.logic
+                                    .evaluate_variable(id, self.answers, self.variables)?;
+                            self.format_logic_value(&value)
+                        }
+                    };
+                    rendered.as_deref().or(fallback.as_deref()).unwrap_or("")
+                }
+            };
+            if text.len() > limit - output.len() {
+                return Err(error(
+                    LogicErrorCode::LimitExceeded,
+                    &template.path,
+                    template.question_id,
+                ));
+            }
+            output.push_str(text);
+        }
+        Ok(output)
+    }
+
+    fn label(&self, id: Uuid) -> &str {
+        let (question, option) = self.piping.option_labels[&id];
+        &self.document.questions[question]
+            .kind
+            .options()
+            .expect("选项索引只指向选择题")[option]
+            .label
     }
 
     fn format_question_answer(&self, question: &Question, value: Option<&Value>) -> Option<String> {
@@ -199,9 +203,7 @@ impl CompiledPiping {
         match &question.kind {
             QuestionKind::SingleChoice { .. } => {
                 let option_id = value.as_str().and_then(crate::identity::parse)?;
-                self.option_labels
-                    .get(&option_id)
-                    .map(|(_, label)| label.clone())
+                Some(self.label(option_id).to_owned())
             }
             QuestionKind::MultipleChoice { .. } => {
                 let items = value.as_array()?;
@@ -230,27 +232,18 @@ impl CompiledPiping {
             LogicValue::Boolean(flag) => Some(if *flag { "是" } else { "否" }.to_owned()),
             LogicValue::Number(number) => Some(format_number(*number)),
             LogicValue::Text(text) => Some(text.clone()),
-            LogicValue::Choice(option_id) => self
-                .option_labels
-                .get(option_id)
-                .map(|(_, label)| label.clone()),
+            LogicValue::Choice(option_id) => Some(self.label(*option_id).to_owned()),
             LogicValue::Choices(option_ids) => Some(self.join_choice_labels(option_ids)),
         }
     }
 
     /// 按问卷选项显示顺序以中文顿号拼接选中项显示文字。
     fn join_choice_labels(&self, option_ids: &[Uuid]) -> String {
-        let mut labels: Vec<(usize, &str)> = option_ids
-            .iter()
-            .filter_map(|id| {
-                self.option_labels
-                    .get(id)
-                    .map(|(order, label)| (*order, label.as_str()))
-            })
-            .collect();
-        labels.sort_by_key(|(order, _)| *order);
+        let mut ordered = option_ids.to_vec();
+        ordered.sort_unstable_by_key(|id| self.piping.option_labels[id]);
         let mut joined = String::new();
-        for (index, (_, label)) in labels.into_iter().enumerate() {
+        for (index, id) in ordered.into_iter().enumerate() {
+            let label = self.label(id);
             if index > 0 {
                 joined.push('、');
             }
@@ -301,12 +294,10 @@ pub(crate) fn compile_piping(
         .map(|(index, question)| (question.id, index))
         .collect();
     let mut option_labels = BTreeMap::new();
-    let mut order = 0_usize;
-    for question in questions {
+    for (question_index, question) in questions.iter().enumerate() {
         if let Some(options) = question.kind.options() {
-            for option in options {
-                option_labels.insert(option.id, (order, option.label.clone()));
-                order += 1;
+            for (option_index, option) in options.iter().enumerate() {
+                option_labels.insert(option.id, (question_index, option_index));
             }
         }
     }
@@ -371,7 +362,7 @@ pub(crate) fn compile_piping(
     let compiled_thank_you = if let Some(text) = thank_you
         && text.contains("{{")
     {
-        // `Document.thank_you` 对所有未配置专属非空文案的 Complete 终点生效，
+        // 动态节点文案也可能渲染为空，此时同样会使用问卷结束语，
         // 有效支配集取这些终点的支配集交集。
         let thank_you_dominators = logic
             .and_then(|item| item.flow.as_ref())
@@ -385,6 +376,9 @@ pub(crate) fn compile_piping(
                             message,
                             ..
                         } if message.as_deref().is_none_or(str::is_empty)
+                            || end_messages.get(&index).is_some_and(|template| {
+                                !template.segments.iter().any(|part| matches!(part, Segment::Literal(_)))
+                            })
                     )
                     .then_some(&structure.dominators[index])
                 });
@@ -466,6 +460,8 @@ impl CompileContext<'_> {
         }
         Ok(CompiledTemplate {
             segments: segments.into_boxed_slice(),
+            path: path.to_owned(),
+            question_id,
         })
     }
 
@@ -566,6 +562,46 @@ fn parse_raw_segments<'a>(
         segments.push(RawSegment::Literal(literal));
     }
     Ok(segments)
+}
+
+/// 编辑器计算问卷结束语候选时，使用与编译期相同的字面量判定。
+#[must_use]
+pub fn piping_can_be_empty(source: &str) -> bool {
+    source.is_empty()
+        || (source.contains("{{")
+            && parse_raw_segments(source, "$", None).is_ok_and(|parts| {
+                parts
+                    .iter()
+                    .all(|part| matches!(part, RawSegment::Placeholder { .. }))
+            }))
+}
+
+/// 结构编辑只改写占位符内的别名，保留作者输入的空白、转义和 JSON 兜底原文。
+#[must_use]
+pub fn rewrite_piping_aliases(source: &str, changes: &BTreeMap<String, String>) -> String {
+    let mut start = 0;
+    let mut cursor = 0;
+    let mut result = String::new();
+    while let Some(offset) = source[cursor..].find("{{") {
+        let open = cursor + offset;
+        cursor = open + 2;
+        if source[..open].ends_with('\\') {
+            continue;
+        }
+        let Ok((alias, _, end)) = parse_placeholder(source, cursor, "$", None) else {
+            // 草稿可以包含尚未写完的占位符，继续处理后面的独立引用。
+            continue;
+        };
+        if let Some(replacement) = changes.get(alias) {
+            let name = skip_whitespace(source, cursor);
+            result.push_str(&source[start..name]);
+            result.push_str(replacement);
+            start = name + alias.len();
+        }
+        cursor = end;
+    }
+    result.push_str(&source[start..]);
+    result
 }
 
 fn parse_placeholder<'a>(

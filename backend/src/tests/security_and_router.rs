@@ -400,6 +400,7 @@ async fn openapi_document_contains_full_route_table_and_cookie_auth_scheme() {
         "/api/surveys",
         "/api/surveys/counts",
         "/api/surveys/{id}",
+        "/api/surveys/{id}/published-title",
         "/api/surveys/{id}/draft",
         "/api/surveys/{id}/preview",
         "/api/surveys/{id}/copy",
@@ -498,9 +499,10 @@ async fn all_responses_carry_uniform_security_headers_and_no_cors() {
     }
 }
 
-/// 访问口令限流桶按客户端与问卷独立计数且每分钟二十次
+/// 访问口令限流桶按客户端与问卷独立计数且固定每分钟二十次、第二十一次拒绝
 #[tokio::test]
 async fn access_code_rate_limit_enforces_twenty_per_minute_per_client_and_survey() {
+    assert_eq!(security::ACCESS_CODE_ATTEMPTS_PER_MINUTE, 20);
     let limits = security::Limits::new();
     let 问卷甲 = Uuid::new_v4();
     let 问卷乙 = Uuid::new_v4();
@@ -508,7 +510,7 @@ async fn access_code_rate_limit_enforces_twenty_per_minute_per_client_and_survey
     let 客户端乙 = Some("203.0.113.11".parse().expect("合法 IP"));
     let 基准 = Instant::now();
 
-    for 次数 in 0..security::ACCESS_CODE_ATTEMPTS_PER_MINUTE {
+    for 次数 in 0..20 {
         security::admit_access_code_at(&limits, 客户端甲, 问卷甲, 基准)
             .unwrap_or_else(|_| panic!("第 {} 次口令尝试应在配额内", 次数 + 1));
     }

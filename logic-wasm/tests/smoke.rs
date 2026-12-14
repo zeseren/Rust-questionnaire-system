@@ -276,3 +276,96 @@ fn compile_document_passes_through_piping_ok_and_thank_you_unavailable_dependenc
     assert_eq!(error["path"], "$.thank_you", "{error}");
     assert!(error["question_id"].is_null(), "{error}");
 }
+
+/// 完整文档入口拒绝顶层位置数组并归类为边界语法错误
+#[test]
+fn compile_document_rejects_top_level_positional_array_as_boundary_syntax_error() {
+    let diamond = diamond();
+    // 与 Document 字段顺序一致的顶层位置数组曾会被 Serde 派生静默接受。
+    let positional = json!([
+        diamond["logic"],
+        diamond["title"],
+        diamond["description"],
+        diamond["purpose"],
+        diamond["thank_you"],
+        diamond["questions"],
+    ]);
+    for array in [positional.to_string(), "[]".to_string()] {
+        let envelope = boundary_envelope(&logic_wasm::compile_document(&array), "document_json");
+        assert_eq!(envelope["error"]["code"], "invalid_syntax", "{envelope}");
+        assert_eq!(envelope["error"]["path"], "$", "{envelope}");
+        assert!(envelope["error"]["question_id"].is_null(), "{envelope}");
+    }
+}
+
+/// 完整文档编译在容量边界保留领域 limit_exceeded 与字段路径
+#[test]
+fn compile_document_capacity_boundaries_keep_limit_exceeded_and_field_paths() {
+    let multi_end = support::flow_document("multi_end");
+    let question_id = multi_end["questions"][0]["id"].as_str().unwrap();
+
+    // 题目说明：恰好 1000 字符通过，1001 字符定位到具体题目路径。
+    let mut description_doc = multi_end.clone();
+    description_doc["questions"][0]["description"] = json!("说".repeat(1_000));
+    ok_envelope(&logic_wasm::compile_document(&description_doc.to_string()));
+    description_doc["questions"][0]["description"] = json!("说".repeat(1_001));
+    let error = domain_envelope(&logic_wasm::compile_document(&description_doc.to_string()));
+    assert_eq!(error["code"], "limit_exceeded", "{error}");
+    assert_eq!(error["path"], "$.questions[0].description", "{error}");
+    assert_eq!(error["question_id"], question_id, "{error}");
+
+    // 题干说明中的空字符沿同一路径返回语法错误，而不是被容量检查跳过。
+    description_doc["questions"][0]["description"] = json!("含\0空字符");
+    let error = domain_envelope(&logic_wasm::compile_document(&description_doc.to_string()));
+    assert_eq!(error["code"], "invalid_syntax", "{error}");
+    assert_eq!(error["path"], "$.questions[0].description", "{error}");
+    assert_eq!(error["question_id"], question_id, "{error}");
+
+    // 问卷结束语：恰好 1000 字符通过，1001 字符定位到 $.thank_you。
+    let mut thank_you_doc = multi_end.clone();
+    thank_you_doc["thank_you"] = json!("谢".repeat(1_000));
+    ok_envelope(&logic_wasm::compile_document(&thank_you_doc.to_string()));
+    thank_you_doc["thank_you"] = json!("谢".repeat(1_001));
+    let error = domain_envelope(&logic_wasm::compile_document(&thank_you_doc.to_string()));
+    assert_eq!(error["code"], "limit_exceeded", "{error}");
+    assert_eq!(error["path"], "$.thank_you", "{error}");
+    assert!(error["question_id"].is_null(), "{error}");
+
+    // 结束节点文案：恰好 1000 字符通过，1001 字符定位到该节点 message。
+    let mut node_doc = multi_end.clone();
+    node_doc["logic"]["flow"]["nodes"][2]["message"] = json!("完".repeat(1_000));
+    ok_envelope(&logic_wasm::compile_document(&node_doc.to_string()));
+    node_doc["logic"]["flow"]["nodes"][2]["message"] = json!("完".repeat(1_001));
+    let error = domain_envelope(&logic_wasm::compile_document(&node_doc.to_string()));
+    assert_eq!(error["code"], "limit_exceeded", "{error}");
+    assert_eq!(error["path"], "$.logic.flow.nodes[2].message", "{error}");
+    assert!(error["question_id"].is_null(), "{error}");
+
+    // 题量：恰好 100 题通过，101 题定位到 $.questions。
+    let questions = |count: usize| {
+        (0..count)
+            .map(|index| {
+                json!({
+                    "id": format!("00000000-0000-4000-8000-{:012}", index + 1),
+                    "title": format!("题目 {}", index + 1),
+                    "required": false,
+                    "type": "text",
+                    "max_length": 20,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut capacity_doc = json!({
+        "title": "题量边界",
+        "description": "",
+        "purpose": "验证容量边界",
+        "thank_you": "",
+        "questions": questions(100),
+    });
+    ok_envelope(&logic_wasm::compile_document(&capacity_doc.to_string()));
+    capacity_doc["questions"] = json!(questions(101));
+    let error = domain_envelope(&logic_wasm::compile_document(&capacity_doc.to_string()));
+    assert_eq!(error["code"], "limit_exceeded", "{error}");
+    assert_eq!(error["path"], "$.questions", "{error}");
+    assert!(error["question_id"].is_null(), "{error}");
+}

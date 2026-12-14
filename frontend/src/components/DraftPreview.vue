@@ -3,10 +3,9 @@
 <!-- [主提交通道在哪] 同屏顶部编辑器固定栏的「发布问卷」是唯一主按钮；本页右侧「检查填写结果」只做本地校验，降级为次级按钮。 -->
 <!-- 当前草稿的试填只创建内存会话，修改配置后重建会话，不向服务端提交。 -->
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { documentDiagnostic } from '../editor-logic'
-import { FlowInputs, replayEvents } from '../flow-inputs'
-import type { FlowSnapshot, SurveyDocument } from '../types'
+import type { SurveyDocument } from '../types'
 import FlowDagGraph from './FlowDagGraph.vue'
 import FlowFields from './FlowFields.vue'
 
@@ -14,7 +13,6 @@ const props = defineProps<{ document: SurveyDocument; textPending: boolean }>()
 const feedback = ref('')
 const mobile = ref(false)
 const flowFields = ref<InstanceType<typeof FlowFields>>()
-const previewSnapshot = shallowRef<FlowSnapshot | null>(null)
 
 const hasFlow = computed(
   () => Boolean(props.document.logic?.flow) && props.document.questions.length > 0,
@@ -28,55 +26,24 @@ const previewErrorNodeIds = computed(() => {
 })
 
 const trackerSummary = computed(() => {
-  const snap = previewSnapshot.value
+  const snap = flowFields.value?.snapshot
   if (!snap) return '等待会话初始化'
   if (snap.outcome === 'complete') return `第 ${snap.history.length} 步 · 已抵达完成终点`
   if (snap.outcome === 'screen_out') return `第 ${snap.history.length} 步 · 已抵达筛选结束`
   return `第 ${snap.history.length} 步 · 已预测 ${snap.path.length} 个阶段`
 })
 
-/** 通过回放 `FlowFields.events()` 同步最新 `FlowSnapshot`，避免修改 `FlowFields` 组件契约。 */
-function syncSnapshot() {
-  if (!hasFlow.value) {
-    previewSnapshot.value = null
-    return
-  }
-  try {
-    const mirror = new FlowInputs(props.document)
-    const recorded = flowFields.value?.events() ?? []
-    replayEvents(mirror, recorded, false)
-    previewSnapshot.value = mirror.snapshot()
-  } catch {
-    previewSnapshot.value = null
-  }
-}
-
-function syncSnapshotDeferred() {
-  void nextTick(syncSnapshot)
-}
-
 function handleChange() {
   feedback.value = ''
-  syncSnapshotDeferred()
 }
 
 function handleReset() {
   feedback.value = ''
-  syncSnapshotDeferred()
 }
 
 function handleSubmit() {
   feedback.value = '试填校验通过，未提交答卷。'
-  syncSnapshotDeferred()
 }
-
-watch(
-  [() => props.document, () => props.document.logic, () => props.document.questions],
-  syncSnapshotDeferred,
-  { immediate: true },
-)
-
-onMounted(syncSnapshotDeferred)
 </script>
 <template>
   <section class="draft-preview">
@@ -96,12 +63,7 @@ onMounted(syncSnapshotDeferred)
     </div>
     <p v-if="textPending" class="notice mb">文本规则尚未应用，当前试填使用上一次应用的规则。</p>
     <div class="preview-stage" :class="{ 'has-tracker': showTracker }">
-      <div
-        class="preview-paper"
-        :class="{ 'preview-mobile': mobile }"
-        @click="syncSnapshotDeferred"
-        @focusout.capture="syncSnapshotDeferred"
-      >
+      <div class="preview-paper" :class="{ 'preview-mobile': mobile }">
         <section class="panel public-survey-header">
           <p class="eyebrow">当前草稿 · 试填</p>
           <h1>{{ document.title || '无标题问卷' }}</h1>
@@ -135,7 +97,7 @@ onMounted(syncSnapshotDeferred)
         <FlowDagGraph
           :flow="document.logic.flow"
           :questions="document.questions"
-          :snapshot="previewSnapshot"
+          :snapshot="flowFields?.snapshot ?? null"
           :error-node-ids="previewErrorNodeIds"
           :aliases="document.logic.aliases"
           direction="TB"

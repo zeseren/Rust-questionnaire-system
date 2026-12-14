@@ -2,21 +2,27 @@
 
 use std::collections::BTreeMap;
 
-use axum::http::StatusCode;
+use axum::{
+    body::Body,
+    extract::FromRequestParts,
+    http::{Request, StatusCode},
+};
 use chrono::{DateTime, NaiveDate, Utc};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     domain::{AnswerState, Choice, Document, DocumentLogic, Question, QuestionKind},
     entities::Outcome,
-    error::AppResult,
+    error::{AppError, AppResult},
+    http::ApiQuery,
     reports::{
         ChannelCount, ChannelFilter, CrossTabQuery, CrossTabResponse, DIRECT_CHANNEL_FILTER,
         DurationSummary, MAX_MIN_DURATION_SECONDS, QuestionStatistics, QuestionStatisticsData,
-        ReportFilter, SnapshotRow, TimeRange, encode_cross_tab_csv, encode_csv_header,
-        encode_csv_rows, formula_safe, parse_min_duration_ms, resolve_version_id, summarize_report,
-        update_mean,
+        ReportFilter, ResponseListQuery, SnapshotRow, TimeRange, encode_cross_tab_csv,
+        encode_csv_header, encode_csv_rows, formula_safe, parse_min_duration_ms,
+        resolve_version_id, summarize_report, update_mean,
     },
     stats_math::{CrossTabSample, compute_cross_tab},
     tests::support::{error_json, send_raw_http, test_state},
@@ -50,6 +56,33 @@ async fn 时间错误(from: Option<&str>, to: Option<&str>) -> String {
         .as_str()
         .expect("错误消息必须是字符串")
         .to_owned()
+}
+
+async fn 抽取查询<T>(uri: &str) -> Result<T, AppError>
+where
+    T: DeserializeOwned + Send,
+{
+    let state = test_state();
+    let mut parts = Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .expect("测试请求必须可构造")
+        .into_parts()
+        .0;
+    ApiQuery::<T>::from_request_parts(&mut parts, &state)
+        .await
+        .map(|ApiQuery(value)| value)
+}
+
+async fn 查询拒绝<T>(uri: &str)
+where
+    T: DeserializeOwned + Send,
+{
+    let error = 抽取查询::<T>(uri).await.err().expect("非法查询必须拒绝");
+    let (状态, _, body) = error_json(error).await;
+    assert_eq!(状态, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_query");
+    assert_eq!(body["error"]["message"], "查询参数格式错误");
 }
 
 /// 时间范围省略任一端都合法
@@ -946,19 +979,33 @@ fn mean_update_stays_finite_between_two_max_values() {
     assert_eq!(均值, f64::MAX);
 }
 
-/// 渠道筛选参数区分全部直达与命名渠道并支持结果筛选反序列化
-#[test]
-fn channel_and_outcome_filters_parse_correctly() {
-    assert_eq!(ChannelFilter::parse(None), ChannelFilter::All);
-    assert_eq!(ChannelFilter::parse(Some("")), ChannelFilter::All);
+/// 渠道筛选参数区分全部直达与命名渠道、拒绝非法渠道并支持结果筛选反序列化
+#[tokio::test]
+async fn channel_and_outcome_filters_parse_correctly() {
     assert_eq!(
-        ChannelFilter::parse(Some(DIRECT_CHANNEL_FILTER)),
+        ChannelFilter::parse(None).expect("缺省为全部渠道"),
+        ChannelFilter::All
+    );
+    assert_eq!(
+        ChannelFilter::parse(Some("")).expect("空串为全部渠道"),
+        ChannelFilter::All
+    );
+    assert_eq!(
+        ChannelFilter::parse(Some(DIRECT_CHANNEL_FILTER)).expect("直达保留字"),
         ChannelFilter::Direct
     );
     assert_eq!(
-        ChannelFilter::parse(Some("poster")),
+        ChannelFilter::parse(Some("poster")).expect("合法具名渠道"),
         ChannelFilter::Named("poster".to_owned())
     );
+
+    let long = "x".repeat(33);
+    for invalid in ["bad\0channel", " poster", "poster ", long.as_str()] {
+        let error = ChannelFilter::parse(Some(invalid)).expect_err("非法渠道必须拒绝");
+        let (状态, _, body) = error_json(error).await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "validation_failed");
+    }
 
     let 筛选: ReportFilter =
         serde_json::from_str(r#"{"channel":"__direct__","outcome":"screen_out"}"#)
@@ -1075,6 +1122,93 @@ fn csv_export_includes_channel_column_and_protects_formula_injection() {
     assert_eq!(&记录[0][2], "poster");
     assert_eq!(&记录[1][2], "'=CMD()", "渠道列同样必须防电子表格公式注入");
     assert_eq!(&记录[2][2], "");
+}
+
+/// 最短填答耗时阈值经真实查询串抽取兼容直接查询、扁平查询、缺省与 JSON 数字
+#[tokio::test]
+async fn report_filter_min_duration_seconds_extracts_from_real_query_strings() {
+    let row = Uuid::now_v7();
+    let col = Uuid::now_v7();
+    let cross_uri = |extra: &str| {
+        format!("/api/surveys/s/cross-tab?row_question_id={row}&col_question_id={col}{extra}")
+    };
+
+    let direct: ReportFilter = 抽取查询("/api/surveys/s/statistics")
+        .await
+        .expect("缺省直接查询");
+    assert_eq!(direct.min_duration_seconds, None);
+    let list: ResponseListQuery = 抽取查询("/api/surveys/s/responses")
+        .await
+        .expect("缺省扁平查询");
+    assert_eq!(list.filter.min_duration_seconds, None);
+    let cross: CrossTabQuery = 抽取查询(&cross_uri("")).await.expect("缺省交叉查询");
+    assert_eq!(cross.filter.min_duration_seconds, None);
+
+    for (raw, expected, expected_ms) in [
+        ("0", 0u32, None),
+        ("15", 15, Some(15_000)),
+        ("86400", MAX_MIN_DURATION_SECONDS, Some(86_400_000)),
+    ] {
+        let direct: ReportFilter = 抽取查询(&format!(
+            "/api/surveys/s/statistics?min_duration_seconds={raw}"
+        ))
+        .await
+        .expect("直接查询字符串数字");
+        assert_eq!(direct.min_duration_seconds, Some(expected), "{raw}");
+
+        let list: ResponseListQuery = 抽取查询(&format!(
+            "/api/surveys/s/responses?min_duration_seconds={raw}"
+        ))
+        .await
+        .expect("扁平列表查询字符串数字");
+        assert_eq!(list.filter.min_duration_seconds, Some(expected), "{raw}");
+        assert_eq!(
+            parse_min_duration_ms(list.filter.min_duration_seconds).expect("边界内合法"),
+            expected_ms,
+            "{raw}"
+        );
+
+        let cross: CrossTabQuery =
+            抽取查询(&cross_uri(&format!("&min_duration_seconds={raw}")))
+                .await
+                .expect("扁平交叉查询字符串数字");
+        assert_eq!(cross.filter.min_duration_seconds, Some(expected), "{raw}");
+        assert_eq!(
+            parse_min_duration_ms(cross.filter.min_duration_seconds).expect("边界内合法"),
+            expected_ms,
+            "{raw}"
+        );
+    }
+
+    let over: ResponseListQuery = 抽取查询(&format!(
+        "/api/surveys/s/responses?min_duration_seconds={}",
+        MAX_MIN_DURATION_SECONDS + 1
+    ))
+    .await
+    .expect("超限值仍可抽取，交由业务校验");
+    assert_eq!(
+        over.filter.min_duration_seconds,
+        Some(MAX_MIN_DURATION_SECONDS + 1)
+    );
+    let error = parse_min_duration_ms(over.filter.min_duration_seconds)
+        .expect_err("超限值必须被业务校验拒绝");
+    let (状态, _, body) = error_json(error).await;
+    assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "validation_failed");
+
+    for invalid in ["abc", "-1", "1.5", "4294967296"] {
+        let list_uri = format!("/api/surveys/s/responses?min_duration_seconds={invalid}");
+        查询拒绝::<ResponseListQuery>(&list_uri).await;
+        查询拒绝::<CrossTabQuery>(&cross_uri(&format!("&min_duration_seconds={invalid}"))).await;
+        let direct_uri = format!("/api/surveys/s/statistics?min_duration_seconds={invalid}");
+        查询拒绝::<ReportFilter>(&direct_uri).await;
+    }
+
+    let direct_json: ReportFilter =
+        serde_json::from_str(r#"{"min_duration_seconds":15}"#).expect("JSON 数字必须兼容");
+    assert_eq!(direct_json.min_duration_seconds, Some(15));
+    let default_json: ReportFilter = serde_json::from_str("{}").expect("JSON 缺省必须兼容");
+    assert_eq!(default_json.min_duration_seconds, None);
 }
 
 /// 最短填答耗时阈值校验与毫秒换算拦截超限值

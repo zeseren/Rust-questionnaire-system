@@ -593,7 +593,7 @@ fn dynamic_required_unknown_rebuilds_responses_as_not_required() {
         .unwrap();
     assert_eq!(evaluated.outcome, FlowOutcome::Complete);
     assert_eq!(evaluated.answers[&id(2)], json!("保留输入"));
-    assert_eq!(evaluated.end_message, None);
+    assert_eq!(evaluated.end_message.as_deref(), Some("完成"));
 }
 
 /// 多终点流程的会话快照与服务端重建保持自定义结束语一致
@@ -719,7 +719,7 @@ fn piping_end_message_and_thank_you_interpolation_consistent_between_session_and
     let snapshot = session.snapshot();
     assert_eq!(snapshot.end_message, None);
     assert_eq!(
-        snapshot.rendered_end_message.as_deref(),
+        snapshot.rendered_end_message,
         Some("感谢 数学学院，本次评分 75.5。")
     );
 }

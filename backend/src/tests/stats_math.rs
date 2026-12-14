@@ -510,10 +510,84 @@ fn rating_and_number_column_questions_compute_grouped_numeric_summaries() {
     assert_eq!(g2_stats.count, 0);
     assert_eq!(g2_stats.mean, None);
 
-    // 验证 Welford 在大偏置数值下不因灾难抵消丢失精度
+    // 验证大偏置数值下不因灾难抵消丢失精度
     let mut shifted = [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0];
     let summary = numeric_summary(&mut shifted);
     assert!((summary.std_dev.expect("std_dev") - 1.0).abs() < 1e-9);
+}
+
+/// 大偏置相邻浮点样本正逆序与极端量级样本保持精确均值中位数与标准差
+#[test]
+fn numeric_summary_handles_large_offset_extreme_scales_and_overflow() {
+    let adjacent_median = f64::midpoint(4503599627370497.0, 4503599627370496.0);
+    for mut values in [
+        [4503599627370497.0, 4503599627370496.0],
+        [4503599627370496.0, 4503599627370497.0],
+    ] {
+        let summary = numeric_summary(&mut values);
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.median, Some(adjacent_median));
+        assert_eq!(summary.min, Some(4503599627370496.0));
+        assert_eq!(summary.max, Some(4503599627370497.0));
+        let mean = summary.mean.expect("mean");
+        assert!(
+            (mean - 4503599627370496.5).abs() <= 0.5,
+            "大偏置均值偏差过大：{mean}"
+        );
+        let std_dev = summary.std_dev.expect("std_dev");
+        assert!(
+            (std_dev - 0.5_f64.sqrt()).abs() < 1e-12,
+            "大偏置相邻样本标准差应精确：{std_dev}"
+        );
+    }
+
+    let mut opposite_huge = [1e308_f64, -1e308_f64];
+    let opposite_summary = numeric_summary(&mut opposite_huge);
+    assert_eq!(opposite_summary.mean, Some(0.0));
+    assert_eq!(opposite_summary.median.expect("median").abs(), 0.0);
+    let opposite_std = opposite_summary.std_dev.expect("标准差应有限可表示");
+    assert!(opposite_std.is_finite());
+    assert!(
+        (opposite_std / 1e308 - 2_f64.sqrt()).abs() < 1e-12,
+        "异号极值样本标准差错误：{opposite_std}"
+    );
+
+    let mut same_huge = [1e308_f64, 1e308_f64];
+    let same_summary = numeric_summary(&mut same_huge);
+    assert_eq!(same_summary.mean, Some(1e308));
+    assert_eq!(same_summary.median, Some(1e308));
+    assert_eq!(same_summary.std_dev, Some(0.0));
+
+    let mut huge_scale = [0.0_f64, 1e200_f64];
+    let huge_summary = numeric_summary(&mut huge_scale);
+    assert_eq!(huge_summary.mean, Some(5e199));
+    assert_eq!(huge_summary.median, Some(5e199));
+    let huge_std = huge_summary.std_dev.expect("大尺度标准差应有限");
+    let expected_huge_std = 0.5_f64.sqrt() * 1e200;
+    assert!(
+        ((huge_std - expected_huge_std) / expected_huge_std).abs() < 1e-12,
+        "大尺度样本标准差错误：{huge_std}"
+    );
+
+    let mut tiny_scale = [0.0_f64, 1e-200_f64];
+    let tiny_summary = numeric_summary(&mut tiny_scale);
+    assert_eq!(tiny_summary.mean, Some(5e-201));
+    assert_eq!(tiny_summary.median, Some(5e-201));
+    let tiny_std = tiny_summary.std_dev.expect("小尺度标准差应保持可表示");
+    let expected_tiny_std = 0.5_f64.sqrt() * 1e-200;
+    assert!(tiny_std > 0.0 && tiny_std.is_finite());
+    assert!(
+        ((tiny_std - expected_tiny_std) / expected_tiny_std).abs() < 1e-12,
+        "小尺度样本标准差错误：{tiny_std}"
+    );
+
+    let mut overflowing_std = [f64::MAX, -f64::MAX];
+    let overflow_summary = numeric_summary(&mut overflowing_std);
+    assert_eq!(overflow_summary.mean, Some(0.0));
+    assert!(
+        overflow_summary.std_dev.is_none(),
+        "真实标准差溢出时必须返回 None"
+    );
 }
 
 /// 交叉分析题目校验拦截缺失题自身交叉文本题数字行题与超跨度评分题
@@ -590,10 +664,11 @@ async fn cross_tab_question_validation_enforces_type_and_span_boundaries() {
 /// 损坏的已存答案返回内部错误且不泄露答案正文
 #[tokio::test]
 async fn cross_tab_rejects_corrupted_stored_answer_without_leaking_value() {
+    let option_a = 选项("A");
     let row_q = 题目(
         "单选",
         QuestionKind::SingleChoice {
-            options: vec![选项("A"), 选项("B")],
+            options: vec![option_a.clone(), 选项("B")],
         },
     );
     let col_q = 题目(
@@ -604,11 +679,11 @@ async fn cross_tab_rejects_corrupted_stored_answer_without_leaking_value() {
             max: None,
         },
     );
-    let bad_row: Value = json!(123);
+    let good_row: Value = json!(option_a.id);
     let bad_col: Value = json!("敏感文本");
     let samples = vec![CrossTabSample {
         row_state: Some(AnswerState::Answered),
-        row_answer: Some(&bad_row),
+        row_answer: Some(&good_row),
         col_state: Some(AnswerState::Answered),
         col_answer: Some(&bad_col),
     }];

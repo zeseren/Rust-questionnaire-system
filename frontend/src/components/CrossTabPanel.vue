@@ -306,7 +306,7 @@ const chiSquareSummary = computed(() => {
 })
 
 async function exportCrossTabCsv() {
-  if (!canQuery.value || exporting.value) return
+  if (!canQuery.value || !data.value || exporting.value || crossTab.loading.value) return
   exporting.value = true
   exportError.value = ''
   try {
@@ -340,7 +340,7 @@ defineExpose({ refresh: crossTab.refresh })
         <button
           type="button"
           class="button"
-          :disabled="!canQuery || exporting || crossTab.loading.value"
+          :disabled="!canQuery || !data || exporting || crossTab.loading.value"
           @click="exportCrossTabCsv"
         >
           <Icon name="download" />

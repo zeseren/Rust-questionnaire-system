@@ -197,7 +197,7 @@ end finish = complete "感谢完成本次调研！";
    - 当文档配置了 `flow` 且占位符**未提供** `| "默认文案"` 兜底时：
      - 引用题目 `q_dep` 要求其所在页面属于当前插值位置的必经支配集 `dominators[node_idx]`；
      - 引用计算变量 `v` 要求其经 `required_reads` 展开后的全部必读依赖题所在页面均属于 `dominators[node_idx]`（已在变量内经 `coalesce(...)` 兜底的依赖不在 `required_reads` 中，自动放行）；
-     - 问卷级 `Document.thank_you` 对所有未配置专属非空文案的 `Complete` 终点生效，其有效支配集取这些 `Complete` 终点的支配集交集。
+     - 完成终点没有专属文案或模板渲染为空时，使用问卷结束语。结束语中的引用必须在所有可能回退的完成终点上可用，或显式指定兜底。
    - 违例在编译期拒绝并报 `UnavailableDependency`，避免跨分支合流读取未途经分支数据。显式提供 `| "默认文案"` 时等同于空值兜底，安全放行。
 
 ### 6.4 运行时纯文本格式化与稀疏快照契约
@@ -212,4 +212,6 @@ end finish = complete "感谢完成本次调研！";
 - **稀疏快照与零开销**：
   - 无任何 `{{` 的文档编译为 `CompiledPiping::default()`，运行期零分配。
   - `FlowSnapshot` 仅对当前可见且含模板的题目写入 `rendered_titles` 与 `rendered_descriptions`（稀疏 `BTreeMap<Uuid, String>`，无模板文档恒为空对象 `{}`）；抵达终点时产出 `rendered_end_message: Option<String>`（优先渲染节点自定义文案，其次渲染 `Document.thank_you`）。
-  - 服务端 `FlowEvaluator` 产出的 `EvaluatedResponse.end_message` 直接返回插值求值后的最终结束语，供 `SubmissionReceipt.message` 透传给受访端回执页。
+  - `EvaluatedResponse.end_message` 与 `rendered_end_message` 使用相同的回退顺序。最终文案仍为空时，回执显示系统默认文案。计算错误不会降级为缺失值。
+  - 插值展开后每个字段最多 128 KiB，全部题干及说明累计最多 896 KiB，另为结束语预留 128 KiB，均按 UTF-8 字节计算。超限返回 `limit_exceeded` 和字段位置。
+  - `branch_exits` 按分支节点 ID 记录命中出口的零起始下标，默认出口下标等于该分支的条件数。

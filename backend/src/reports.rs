@@ -78,14 +78,15 @@ pub(crate) struct ReportFilter {
     /// 按流程终点筛选（`complete` / `screen_out`）；仅用于答卷列表与导出，不影响统计概览。
     pub(crate) outcome: Option<Outcome>,
     /// 最短填答耗时过滤阈值（秒，0..=86_400）；大于 0 时排除未上报耗时或耗时不足的样本。
+    #[serde(default, deserialize_with = "crate::http::optional_decimal")]
     pub(crate) min_duration_seconds: Option<u32>,
 }
 
 /// 答卷列表与文本答案分页共用版本、时间范围与分页参数。
 #[derive(Debug, Deserialize, ToSchema)]
-struct ResponseListQuery {
+pub(crate) struct ResponseListQuery {
     #[serde(flatten)]
-    filter: ReportFilter,
+    pub(crate) filter: ReportFilter,
     #[serde(flatten)]
     pagination: Pagination,
 }
@@ -336,7 +337,7 @@ async fn list_responses(
     let bounds = query.pagination.bounds()?;
     let range = TimeRange::parse(&query.filter)?;
     let min_duration_ms = parse_min_duration_ms(query.filter.min_duration_seconds)?;
-    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref())?;
     let (version_id, version_number) =
         selected_version_meta(&state.db, user.id, id, query.filter.version_id).await?;
     let responses = filtered_responses(
@@ -502,7 +503,7 @@ async fn question_responses(
     }
     // JSONB 存在性过滤与分页都交给 PostgreSQL；只投影当前页需要的三列。
     let question_key = question_id.to_string();
-    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref())?;
     let responses = filtered_responses(
         id,
         version_id,
@@ -579,7 +580,7 @@ async fn statistics(
 ) -> AppResult<Json<StatisticsResponse>> {
     let range = TimeRange::parse(&filter)?;
     let min_duration_ms = parse_min_duration_ms(filter.min_duration_seconds)?;
-    let channel = ChannelFilter::parse(filter.channel.as_deref());
+    let channel = ChannelFilter::parse(filter.channel.as_deref())?;
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, filter.version_id)?;
     // 校验版本归属并编译题面；答卷随后按同一版本读取，解码与汇总交给阻塞线程。
@@ -662,7 +663,7 @@ async fn export_csv(
 ) -> AppResult<Response> {
     let range = TimeRange::parse(&filter)?;
     let min_duration_ms = parse_min_duration_ms(filter.min_duration_seconds)?;
-    let channel = ChannelFilter::parse(filter.channel.as_deref());
+    let channel = ChannelFilter::parse(filter.channel.as_deref())?;
     let outcome = filter.outcome;
     let survey = repository::owned_survey_meta(&state.db, user.id, id).await?;
     let version_id = resolve_version_id(survey.current_version_id, filter.version_id)?;
@@ -820,7 +821,7 @@ async fn load_cross_tab(
 ) -> AppResult<(CrossTabResponse, ChannelFilter)> {
     let range = TimeRange::parse(&query.filter)?;
     let min_duration_ms = parse_min_duration_ms(query.filter.min_duration_seconds)?;
-    let channel = ChannelFilter::parse(query.filter.channel.as_deref());
+    let channel = ChannelFilter::parse(query.filter.channel.as_deref())?;
     let survey = repository::owned_survey_meta(&state.db, owner_id, survey_id).await?;
     let version_id = resolve_version_id(survey.current_version_id, query.filter.version_id)?;
     let version = repository::load_version(&state.db, &state.versions, survey_id, version_id)
@@ -986,12 +987,16 @@ pub(crate) enum ChannelFilter {
 }
 
 impl ChannelFilter {
-    /// 解析渠道筛选参数：`None` 或空串不过滤，`"__direct__"` 匹配 `channel IS NULL`，其余按字面精确匹配。
-    pub(crate) fn parse(raw: Option<&str>) -> Self {
+    /// 解析渠道筛选参数：`None` 或空串不过滤，`"__direct__"` 匹配 `channel IS NULL`，
+    /// 其余具名渠道经提交渠道标签规则校验后按字面精确匹配。
+    pub(crate) fn parse(raw: Option<&str>) -> AppResult<Self> {
         match raw {
-            None | Some("") => Self::All,
-            Some(DIRECT_CHANNEL_FILTER) => Self::Direct,
-            Some(name) => Self::Named(name.to_owned()),
+            None | Some("") => Ok(Self::All),
+            Some(DIRECT_CHANNEL_FILTER) => Ok(Self::Direct),
+            Some(name) => {
+                crate::submissions::validate_channel(Some(name))?;
+                Ok(Self::Named(name.to_owned()))
+            }
         }
     }
 }

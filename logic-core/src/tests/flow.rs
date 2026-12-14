@@ -133,6 +133,29 @@ fn flow_structure_rejects_empty_nodes_non_first_pages_and_empty_pages() {
     assert_eq!(错误.question_id, None);
 }
 
+/// 多个出口汇合到同一终点时仍应区分条件与默认出口。
+#[test]
+fn branch_trace_preserves_distinct_exits_to_the_same_target() {
+    let branches = [101, 102].map(|option| FlowBranch {
+        when: json!({"op":"selected", "question_id":id(1), "option_id":id(option)}),
+        target: id(203),
+    });
+    let doc = 文档(
+        vec![单选题(1, &[101, 102, 103])],
+        Some(逻辑(分支流程(branches.into()))),
+    );
+    let mut session = FlowSession::new(&doc).unwrap();
+    for (expected, option) in [101, 102, 103].into_iter().enumerate() {
+        session
+            .dispatch(FlowEvent::Change {
+                question_id: id(1),
+                value: json!(id(option)),
+            })
+            .unwrap();
+        assert_eq!(session.snapshot().branch_exits[&id(202)], expected);
+    }
+}
+
 /// 分支数量与常量条件遵守边界
 #[test]
 fn branch_count_and_constant_condition_respect_bounds() {
@@ -158,7 +181,9 @@ fn branch_count_and_constant_condition_respect_bounds() {
     });
     let flow = 编译流程(&questions, &逻辑(分支流程(满分)));
     match &flow.nodes[1] {
-        Node::Branch { guards, otherwise } => {
+        Node::Branch {
+            guards, otherwise, ..
+        } => {
             assert_eq!(guards.len(), MAX_BRANCHES);
             assert_eq!(*otherwise, 2, "默认出口指向结束节点索引");
         }
@@ -357,6 +382,7 @@ fn end_node_message_propagates_to_snapshot_and_evaluation_and_survives_renew_ids
     会话.dispatch(FlowEvent::Next).unwrap();
     assert_eq!(会话.snapshot().outcome, Some(FlowOutcome::Complete));
     assert_eq!(会话.snapshot().end_message, Some("领奖结束语"));
+    assert_eq!(会话.snapshot().branch_exits[&id(202)], 0);
 
     let complete = 会话
         .evaluate_answers(vec![Answer {

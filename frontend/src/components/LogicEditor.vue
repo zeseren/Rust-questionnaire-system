@@ -3,9 +3,11 @@
 <!-- [主提交通道在哪] 工作台内不设主按钮；唯一主按钮是编辑器固定栏的「发布问卷」，本地「应用文本规则」仅用于提交文本缓冲。 -->
 <!-- 可视化配置和文本共用统一模型，未应用的文本在工作区切换时继续保留。 -->
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, inject, nextTick, ref, type Ref } from 'vue'
 import type { DocumentLogic, Question, QuestionRule } from '../types'
-import { logicDiagnostic } from '../editor-logic'
+import { editorDraftKey, logicDiagnostic } from '../editor-logic'
+import { editWithPiping } from '../documents'
+import type { SurveyDocument } from '../types'
 import { numberedQuestionLabel } from '../flow-tools'
 import ExpressionEditor from './ExpressionEditor.vue'
 import ConditionBuilder from './ConditionBuilder.vue'
@@ -15,6 +17,7 @@ import SearchSelect from './SearchSelect.vue'
 import Icon from './Icon.vue'
 import { newId } from '../uuid'
 const logic = defineModel<DocumentLogic | null | undefined>({ required: true })
+const draft = inject<Ref<SurveyDocument | null>>(editorDraftKey)
 const props = defineProps<{ questions: Question[]; disabled?: boolean }>()
 const emit = defineEmits<{ pending: [value: boolean] }>()
 const textMode = ref(false)
@@ -63,9 +66,12 @@ function enable(): DocumentLogic {
   return created
 }
 function disable() {
-  if (props.disabled) return
+  const document = draft?.value
+  if (props.disabled || !document) return
   if (window.confirm('确定移除全部规则、变量和流程，恢复普通问卷吗？')) {
-    logic.value = null
+    editWithPiping(document, () => {
+      document.logic = null
+    })
     textMode.value = false
   }
 }
@@ -80,6 +86,10 @@ async function addRule(questionId = availableQuestions.value[0]?.id) {
   await nextTick()
   const index = current.rules.findIndex((rule) => rule.question_id === questionId)
   document.getElementById(`logic-rule-${index}`)?.focus()
+}
+function removeVariable(index: number) {
+  if (props.disabled || !draft?.value) return
+  editWithPiping(draft.value, () => logic.value?.variables.splice(index, 1))
 }
 function addVariable() {
   if (props.disabled) return
@@ -342,7 +352,7 @@ function discardText() {
                 <button
                   type="button"
                   class="text-button danger-text"
-                  @click="logic.variables.splice(index, 1)"
+                  @click="removeVariable(index)"
                 >
                   删除变量
                 </button>

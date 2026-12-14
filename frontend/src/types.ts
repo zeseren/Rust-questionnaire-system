@@ -387,6 +387,10 @@ export type FlowEvent =
 /** 会话只读快照；改动返回值不会影响会话状态。 */
 export interface FlowSnapshot {
   current_node: string
+  /** 命中条件的下标，默认出口取条件总数。 */
+  branch_exits: Record<string, number>
+  /** 题面展开错误，仅含稳定诊断与字段位置。 */
+  piping_error: { code: LogicErrorCode; message: string; question_id: string; path: string } | null
   outcome: FlowOutcome | null
   /** 抵达结束节点时的自定义结束语；未配置或尚未抵达结束节点时为 null。 */
   end_message: string | null

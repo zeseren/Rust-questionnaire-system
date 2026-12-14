@@ -16,10 +16,11 @@ use crate::{
     repository::{SurveyMetaRow, ensure_collecting, remaining_responses},
     security,
     submissions::{
-        MAX_DURATION_MS, PublicSurveyMeta, SubmitRequest, account_changed, ensure_expected_account,
-        ensure_open, idempotency_conflict, next_quota_state, privacy_notice, replay_receipt,
-        resolve_end_message, submission_payload_hash, submission_scope, validate_channel,
-        validate_duration_ms, validate_idempotency_key, verify_access_code_header,
+        MAX_DURATION_MS, PublicSurveyMeta, SubmitRequest, account_changed,
+        enforce_access_code_gate, ensure_expected_account, ensure_open, idempotency_conflict,
+        next_quota_state, privacy_notice, replay_receipt, resolve_end_message,
+        submission_payload_hash, submission_scope, validate_channel, validate_duration_ms,
+        validate_idempotency_key, verify_access_code_header,
     },
     surveys::{
         CollectionAction, CollectionSettings, SurveyFilters, ensure_editable,
@@ -388,6 +389,36 @@ fn collection_settings_deadline_distinguishes_omitted_cleared_and_set() {
         error.to_string().contains("unknown variant"),
         "未知填写模式必须定位到枚举变体：{error}"
     );
+}
+
+/// 回收设置反序列化统一截断到微秒使亚微秒开放与截止时间相等并被校验拒绝
+#[tokio::test]
+async fn collection_settings_truncates_submicrosecond_timestamps_to_microseconds_before_validation()
+{
+    let 设定 = serde_json::from_str::<CollectionSettings>(
+        r#"{"mode":"anonymous","open_at":"2026-09-01T01:00:00.0000001Z","deadline":"2026-09-01T01:00:00.0000002Z"}"#,
+    )
+    .expect("亚微秒时间必须在反序列化时截断为微秒精度");
+    let open_at = 设定.open_at.flatten().expect("open_at 必须存在");
+    let deadline = 设定.deadline.flatten().expect("deadline 必须存在");
+    assert_eq!(
+        open_at.to_rfc3339(),
+        "2026-09-01T01:00:00+00:00",
+        "open_at 必须截断到微秒精度"
+    );
+    assert_eq!(
+        deadline.to_rfc3339(),
+        "2026-09-01T01:00:00+00:00",
+        "deadline 必须截断到微秒精度"
+    );
+    assert_eq!(open_at, deadline, "截断后开放时间与截止时间必须相等");
+
+    let error = validate_collection_window(Some(open_at), Some(deadline))
+        .expect_err("截断后开放时间不早于截止时间必须返回 422");
+    let (状态, 码, 消息) = 三元组(error).await;
+    assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(码, "validation_failed");
+    assert_eq!(消息, "定时开放时间必须早于截止时间");
 }
 
 /// 归档问卷不能编辑或发布
@@ -983,14 +1014,65 @@ async fn access_code_header_verification_enforces_exact_match() {
     }
 }
 
-/// 渠道标签校验拒绝空串首尾空白控制字符与超长文本
+/// 口令门禁先限流后核验且正确口令不能绕过已耗尽配额
 #[tokio::test]
-async fn channel_validation_rejects_empty_whitespace_control_and_overlong() {
+async fn access_code_gate_limits_first_and_correct_code_cannot_bypass_exhausted_quota() {
+    let 问卷 = Uuid::now_v7();
+    let 摘要 = security::hash_access_code(问卷, "CS2401");
+    let 客户端 = Some("203.0.113.10".parse().expect("合法 IP"));
+    let 空头 = HeaderMap::new();
+    let mut 正确头 = HeaderMap::new();
+    正确头.insert("x-survey-access-code", HeaderValue::from_static("CS2401"));
+    let mut 错误头 = HeaderMap::new();
+    错误头.insert("x-survey-access-code", HeaderValue::from_static("WRONG1"));
+
+    // 未设置口令时保持原行为：不要求请求头，也不消耗口令限流配额。
+    let limits = security::Limits::new();
+    for _ in 0..25 {
+        enforce_access_code_gate(&limits, &空头, 客户端, 问卷, None)
+            .expect("未设置口令不得要求请求头或触发限流");
+    }
+
+    // 前 20 次错误口令消耗配额并返回 403。
+    for _ in 0..20 {
+        let error = enforce_access_code_gate(&limits, &错误头, 客户端, 问卷, Some(&摘要))
+            .expect_err("配额内错误口令必须返回无效口令错误");
+        let (状态, 码, _) = 三元组(error).await;
+        assert_eq!(状态, StatusCode::FORBIDDEN);
+        assert_eq!(码, "invalid_access_code");
+    }
+    // 第 21 次即使携带正确口令也必须先被限流，不能绕过已耗尽的守卫。
+    let error = enforce_access_code_gate(&limits, &正确头, 客户端, 问卷, Some(&摘要))
+        .expect_err("配额耗尽后正确口令也必须限流");
+    let (状态, 码, _) = 三元组(error).await;
+    assert_eq!(状态, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(码, "rate_limited");
+
+    // 正确口令同样先占用配额：20 次通过，第 21 次仍被限流。
+    let limits = security::Limits::new();
+    for 次数 in 0..20 {
+        enforce_access_code_gate(&limits, &正确头, 客户端, 问卷, Some(&摘要))
+            .unwrap_or_else(|_| panic!("第 {} 次正确口令应在配额内", 次数 + 1));
+    }
+    let error = enforce_access_code_gate(&limits, &正确头, 客户端, 问卷, Some(&摘要))
+        .expect_err("第 21 次正确口令必须限流");
+    let (状态, 码, _) = 三元组(error).await;
+    assert_eq!(状态, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(码, "rate_limited");
+}
+
+/// 渠道标签校验拒绝空串首尾空白控制字符超长文本与报表筛选保留字
+#[tokio::test]
+async fn channel_validation_rejects_empty_whitespace_control_overlong_and_reserved() {
     for 合法 in [
         None,
         Some("wechat"),
         Some("教室A-301"),
         Some(&"渠".repeat(32)),
+        Some("__direct__x"),
+        Some("x__direct__"),
+        Some("__direct"),
+        Some("direct"),
     ] {
         validate_channel(合法).expect("合法渠道必须通过");
     }
@@ -1002,6 +1084,7 @@ async fn channel_validation_rejects_empty_whitespace_control_and_overlong() {
         ("换行控制字符", "a\nb"),
         ("NUL 控制字符", "a\0b"),
         ("超过 32 字符", 超长.as_str()),
+        ("报表筛选保留字", crate::reports::DIRECT_CHANNEL_FILTER),
     ] {
         let error = validate_channel(Some(非法)).expect_err("非法渠道必须拒绝");
         let (状态, 码, _) = 三元组(error).await;
@@ -1035,33 +1118,28 @@ fn quota_state_counts_complete_only_and_auto_closes_at_limit() {
     );
 }
 
-/// 结束语优先级为节点自定义文案其次问卷结束语最后默认文案
+/// 结束语直接消费领域层已插值文案并仅在缺失时按终点回退系统默认
 #[test]
-fn resolve_end_message_prefers_node_message_then_thank_you_then_defaults() {
+fn resolve_end_message_consumes_domain_message_and_defaults_only_on_none() {
     assert_eq!(
-        resolve_end_message(Some("仅面向本科生开放"), Outcome::ScreenOut, "谢谢参与"),
+        resolve_end_message(Some("仅面向本科生开放".to_owned()), Outcome::ScreenOut),
         "仅面向本科生开放",
-        "甄别节点自定义文案优先"
+        "领域层提供的甄别结束语必须原样消费"
     );
     assert_eq!(
-        resolve_end_message(Some("恭喜完成全部评测"), Outcome::Complete, "谢谢参与"),
-        "恭喜完成全部评测",
-        "完成节点自定义文案优先于 thank_you"
+        resolve_end_message(Some("感谢张三，得分 90".to_owned()), Outcome::Complete),
+        "感谢张三，得分 90",
+        "领域层已插值的完成文案必须原样消费，服务端不再回退原始 thank_you"
     );
     assert_eq!(
-        resolve_end_message(None, Outcome::Complete, "谢谢参与"),
-        "谢谢参与",
-        "无节点文案时 complete 回退到问卷 thank_you"
-    );
-    assert_eq!(
-        resolve_end_message(Some(""), Outcome::Complete, ""),
+        resolve_end_message(None, Outcome::Complete),
         "感谢填写，您的答卷已提交",
-        "thank_you 为空时回退到默认完成文案"
+        "领域层缺失文案时 complete 使用系统默认完成文案"
     );
     assert_eq!(
-        resolve_end_message(None, Outcome::ScreenOut, "谢谢参与"),
+        resolve_end_message(None, Outcome::ScreenOut),
         "感谢您的参与，根据您的回答本次调查已结束",
-        "screen_out 不复用问卷级 thank_you，无节点文案时使用默认甄别文案"
+        "领域层缺失文案时 screen_out 使用系统默认甄别文案"
     );
 }
 

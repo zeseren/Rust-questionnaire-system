@@ -1,6 +1,6 @@
 //! 编辑期诊断与动态插值辅助：接入 `compileDocument` 统一检查结构、规则与 Piping，
 //! 并为题目、结束节点和问卷结束语计算严格前置且识别跨分支兜底的插值候选。
-import { compileDocument } from './wasm/index.ts'
+import { compileDocument, pipingCanBeEmpty } from './wasm/index.ts'
 import { LogicError } from './logic.ts'
 import { questionLabel } from './flow-tools.ts'
 import type {
@@ -113,7 +113,8 @@ function formatPipingMessage(reason: LogicError): string | null {
   else if (/^\$\.questions\[\d+\]\.description$/.test(reason.path)) location = '题目补充说明'
   else if (/^\$\.logic\.flow\.nodes\[\d+\]\.message$/.test(reason.path)) location = '结束节点文案'
   else if (reason.path === '$.thank_you') location = '提交结束语'
-  if (!location) return null
+  if (!location || reason.code === 'limit_exceeded' || reason.message.includes('U+0000'))
+    return null
 
   switch (reason.code) {
     case 'invalid_syntax':
@@ -146,6 +147,18 @@ function mapCompileError(
       path: reason.path,
       workspace: 'questions',
     }
+  }
+
+  if (['$.title', '$.description', '$.purpose'].includes(reason.path)) {
+    return {
+      message,
+      target: `survey-${reason.path.slice(2)}`,
+      path: reason.path,
+      workspace: 'questions',
+    }
+  }
+  if (reason.path === '$.questions' && !reason.question_id) {
+    return { message, target: 'question-design', path: reason.path, workspace: 'questions' }
   }
 
   const questionPiping = /^\$\.questions\[(\d+)\]\.(title|description)$/.exec(reason.path)
@@ -327,16 +340,12 @@ function collectExpressionRefs(
   variableIds: Set<string>,
 ): void {
   if (!node || typeof node !== 'object') return
-  if (Array.isArray(node)) {
-    for (const item of node) collectExpressionRefs(item, questionIds, variableIds)
-    return
-  }
-  const record = node as Record<string, unknown>
-  if (typeof record.question_id === 'string') questionIds.add(record.question_id)
-  if (typeof record.variable_id === 'string') variableIds.add(record.variable_id)
-  for (const value of Object.values(record)) {
-    if (value && typeof value === 'object') collectExpressionRefs(value, questionIds, variableIds)
-  }
+  if ('question_id' in node && typeof node.question_id === 'string')
+    questionIds.add(node.question_id)
+  if ('variable_id' in node && typeof node.variable_id === 'string')
+    variableIds.add(node.variable_id)
+  const children: readonly unknown[] = Object.values(node)
+  for (const value of children) collectExpressionRefs(value, questionIds, variableIds)
 }
 
 /** 展开每个计算变量传递依赖的全部题目 ID（带环保护）。 */
@@ -453,10 +462,14 @@ export function pipingCandidates(
       const nodeIdx = flow.nodes.findIndex((node) => node.id === context.nodeId)
       if (nodeIdx >= 0) allowedDominators = dominators[nodeIdx] ?? null
     } else {
-      // `thank_you` 对所有未配置专属非空文案的 Complete 终点生效，取其支配集交集。
+      // 节点文案可能渲染为空时也必须保证问卷结束语的引用可用。
       let common: Set<number> | null = null
       flow.nodes.forEach((node, index) => {
-        if (node.type === 'end' && node.outcome === 'complete' && !node.message?.trim()) {
+        if (
+          node.type === 'end' &&
+          node.outcome === 'complete' &&
+          (!node.message || pipingCanBeEmpty(node.message))
+        ) {
           const dom = dominators[index]!
           if (common === null) {
             common = new Set(dom)

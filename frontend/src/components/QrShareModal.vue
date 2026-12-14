@@ -45,10 +45,15 @@ const qrState = computed<{ matrix: QrMatrix | null; error: string }>(() => {
   }
 })
 
+// ISO/IEC 18004 静区至少 4 个模块，预览与 SVG 导出共用
 const QR_MARGIN = 4
+// 画框内容区上限 182px（原 196px 画框扣除左右各 6px 内边距与 1px 边框）
+const QR_PREVIEW_INNER_PX = 182
 const qrViewSize = computed(() =>
-  qrState.value.matrix ? qrState.value.matrix.size + QR_MARGIN * 2 : 29,
+  qrState.value.matrix ? qrState.value.matrix.size + QR_MARGIN * 2 : 21 + QR_MARGIN * 2,
 )
+const qrModulePx = computed(() => Math.max(1, Math.floor(QR_PREVIEW_INNER_PX / qrViewSize.value)))
+const qrSvgPx = computed(() => qrViewSize.value * qrModulePx.value)
 const qrPath = computed(() =>
   qrState.value.matrix ? qrPathData(qrState.value.matrix, QR_MARGIN) : '',
 )
@@ -144,14 +149,39 @@ async function downloadPosterPng() {
   try {
     const scale = 3
     const width = 420
-    const metaCount = posterMetaLines.value.length
-    const height = 560 + Math.max(0, metaCount - 2) * 22
     const canvas = document.createElement('canvas')
-    canvas.width = width * scale
-    canvas.height = height * scale
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('浏览器暂不支持画布导出。')
 
+    // 在异步 toBlob 前冻结标题、渠道与元信息，避免导出期间随输入变化
+    const posterTitle = displayTitle.value
+    const posterChannel = cleanChannel.value
+    const metaLines = [...posterMetaLines.value]
+    const downloadName = `${fileStem()}-poster.png`
+
+    // 先按实际字体测量标题换行与渠道胶囊，再计算画布高度
+    ctx.font = '700 22px "Songti SC", "STSong", "Noto Serif SC", "SimSun", Georgia, serif'
+    const titleLines = wrapCanvasText(ctx, posterTitle, width - 84, 3)
+    const badgeText = posterChannel ? `渠道 · ${posterChannel}` : ''
+    ctx.font = '600 11px "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace'
+    const badgeW = posterChannel ? Math.min(width - 96, ctx.measureText(badgeText).width + 24) : 0
+
+    const titleLineHeight = 30
+    let cursorY = 102 + titleLines.length * titleLineHeight
+    const badgeY = cursorY - 6
+    if (posterChannel) cursorY += 30
+    const cardSize = 248
+    const cardX = (width - cardSize) / 2
+    const cardY = cursorY + 6
+    const metaLineHeight = 21
+    const metaStartY = cardY + cardSize + 30
+    const metaLastBaseline =
+      metaLines.length > 0 ? metaStartY + (metaLines.length - 1) * metaLineHeight : cardY + cardSize
+    const dividerY = Math.max(cardY + cardSize + 42, metaLastBaseline + 24)
+    const height = dividerY + 62
+
+    canvas.width = width * scale
+    canvas.height = height * scale
     ctx.scale(scale, scale)
 
     // 宣纸基底与极淡稿纸经纬线
@@ -196,20 +226,16 @@ async function downloadPosterPng() {
     // 宋体问卷标题（最多 3 行）
     ctx.fillStyle = '#181715'
     ctx.font = '700 22px "Songti SC", "STSong", "Noto Serif SC", "SimSun", Georgia, serif'
-    const titleLines = wrapCanvasText(ctx, displayTitle.value, width - 84, 3)
-    let cursorY = 102
+    let titleY = 102
     for (const line of titleLines) {
-      ctx.fillText(line, width / 2, cursorY)
-      cursorY += 30
+      ctx.fillText(line, width / 2, titleY)
+      titleY += titleLineHeight
     }
 
     // 可选渠道标签胶囊
-    if (cleanChannel.value) {
-      const badgeText = `渠道 · ${cleanChannel.value}`
+    if (posterChannel) {
       ctx.font = '600 11px "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace'
-      const badgeW = Math.min(width - 96, ctx.measureText(badgeText).width + 24)
       const badgeX = (width - badgeW) / 2
-      const badgeY = cursorY - 6
       ctx.fillStyle = '#e7eef7'
       ctx.strokeStyle = '#b9cde6'
       ctx.lineWidth = 1
@@ -217,69 +243,56 @@ async function downloadPosterPng() {
       ctx.strokeRect(badgeX, badgeY, badgeW, 22)
       ctx.fillStyle = '#294c7a'
       ctx.fillText(badgeText, width / 2, badgeY + 15)
-      cursorY += 30
     }
 
     // 宣纸白二维码画框
-    const cardSize = 248
-    const cardX = (width - cardSize) / 2
-    const cardY = Math.max(cursorY + 6, 174)
     ctx.fillStyle = '#fdfcfa'
     ctx.strokeStyle = '#cbc4b5'
     ctx.lineWidth = 1
     ctx.fillRect(cardX, cardY, cardSize, cardSize)
     ctx.strokeRect(cardX, cardY, cardSize, cardSize)
 
-    // 松烟墨码点（按整像素对齐绘制避免糊边）
-    const innerPad = 16
-    const drawArea = cardSize - innerPad * 2
-    const cell = drawArea / matrix.size
-    const qrOriginX = cardX + innerPad
-    const qrOriginY = cardY + innerPad
+    // 松烟墨码点：按最终画布像素的整数模块边长与共同边界绘制，四周保留至少 QR_MARGIN 模块静区
+    const deviceCardX = Math.round(cardX * scale)
+    const deviceCardY = Math.round(cardY * scale)
+    const innerPadPx = 16 * scale
+    const availablePx = cardSize * scale - innerPadPx * 2
+    const totalModules = matrix.size + QR_MARGIN * 2
+    const modulePx = Math.max(1, Math.floor(availablePx / totalModules))
+    const qrPx = totalModules * modulePx
+    const qrOriginX = deviceCardX + innerPadPx + Math.floor((availablePx - qrPx) / 2)
+    const qrOriginY = deviceCardY + innerPadPx + Math.floor((availablePx - qrPx) / 2)
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.fillStyle = '#181715'
     for (let r = 0; r < matrix.size; r++) {
       const row = matrix.modules[r]!
       for (let c = 0; c < matrix.size; c++) {
         if (!row[c]) continue
-        const x0 = Math.floor(qrOriginX + c * cell)
-        const y0 = Math.floor(qrOriginY + r * cell)
-        const x1 = Math.ceil(qrOriginX + (c + 1) * cell)
-        const y1 = Math.ceil(qrOriginY + (r + 1) * cell)
-        ctx.fillRect(x0, y0, x1 - x0, y1 - y0)
+        ctx.fillRect(
+          qrOriginX + (QR_MARGIN + c) * modulePx,
+          qrOriginY + (QR_MARGIN + r) * modulePx,
+          modulePx,
+          modulePx,
+        )
       }
     }
-
-    // 中央朱砂方印「问」（面积严格控制在 Level M 15% 容错安全区内）
-    const sealSize = Math.round(drawArea * 0.145)
-    const halo = 4
-    const sealX = width / 2 - sealSize / 2
-    const sealY = cardY + cardSize / 2 - sealSize / 2
-    ctx.fillStyle = '#fdfcfa'
-    ctx.fillRect(sealX - halo, sealY - halo, sealSize + halo * 2, sealSize + halo * 2)
-    ctx.fillStyle = '#c84b31'
-    ctx.fillRect(sealX, sealY, sealSize, sealSize)
-    ctx.strokeStyle = '#fdfcfa'
-    ctx.lineWidth = 1
-    ctx.strokeRect(sealX + 2.5, sealY + 2.5, sealSize - 5, sealSize - 5)
-    ctx.fillStyle = '#fdfcfa'
-    ctx.font = `700 ${Math.round(sealSize * 0.58)}px "Songti SC", "STSong", "Noto Serif SC", "SimSun", Georgia, serif`
-    ctx.textBaseline = 'middle'
-    ctx.fillText('问', width / 2, sealY + sealSize / 2 + 1)
-    ctx.textBaseline = 'alphabetic'
+    ctx.restore()
 
     // 底部等宽元信息与扫码指引
-    let metaY = cardY + cardSize + 30
     ctx.font = '500 11px "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace'
-    for (const line of posterMetaLines.value) {
+    let metaY = metaStartY
+    for (const line of metaLines) {
       ctx.fillStyle = line.includes('口令') ? '#c84b31' : '#57534d'
       ctx.fillText(line, width / 2, metaY)
-      metaY += 21
+      metaY += metaLineHeight
     }
 
     ctx.strokeStyle = '#e2ddd2'
+    ctx.lineWidth = 1
     ctx.beginPath()
-    ctx.moveTo(72, height - 62)
-    ctx.lineTo(width - 72, height - 62)
+    ctx.moveTo(72, dividerY)
+    ctx.lineTo(width - 72, dividerY)
     ctx.stroke()
 
     ctx.fillStyle = '#181715'
@@ -288,7 +301,7 @@ async function downloadPosterPng() {
 
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
     if (!blob) throw new Error('生成 PNG 图片失败，请重试。')
-    downloadBlob(blob, `${fileStem()}-poster.png`)
+    downloadBlob(blob, downloadName)
     notice.show('高清海报 PNG 已开始下载。')
   } catch (reason) {
     notice.show(reason instanceof Error ? reason.message : '海报导出失败，请稍后重试。')
@@ -309,6 +322,8 @@ async function downloadPosterPng() {
             <div v-if="qrState.matrix" class="qr-code-frame">
               <svg
                 class="qr-code-svg"
+                :width="qrSvgPx"
+                :height="qrSvgPx"
                 :viewBox="`0 0 ${qrViewSize} ${qrViewSize}`"
                 shape-rendering="crispEdges"
                 role="img"
@@ -317,7 +332,6 @@ async function downloadPosterPng() {
                 <rect :width="qrViewSize" :height="qrViewSize" fill="#fdfcfa" />
                 <path fill="#181715" :d="qrPath" />
               </svg>
-              <span class="qr-seal" aria-hidden="true">问</span>
             </div>
             <p v-else class="qr-error-box">{{ qrState.error }}</p>
             <div v-if="posterMetaLines.length" class="qr-poster-meta">

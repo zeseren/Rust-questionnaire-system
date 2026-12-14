@@ -30,6 +30,7 @@ import {
   transitionSurvey,
   type SurveyLifecycleAction,
 } from '../survey-actions'
+import { fetchPublishedTitle } from '../published-title'
 import { useNotice } from '../stores'
 import type {
   CollectionSettings,
@@ -103,6 +104,8 @@ const maxResponses = ref('')
 const accessCodeInput = ref('')
 const clearAccessCode = ref(false)
 const qrModal = ref(false)
+const qrTitle = ref('')
+let qrRequest = 0
 const editorForm = ref<HTMLFormElement>()
 const action = ref<SurveyLifecycleAction | null>(null)
 const textPending = ref(false)
@@ -120,6 +123,20 @@ function parseMaxResponses(raw: string): number | null | 'invalid' {
   const parsed = Number(trimmed)
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) return 'invalid'
   return parsed
+}
+/** 仅收集相对已加载基线变化的字段；未改字段省略，显式清空发送 null。 */
+function collectionPatch(current: SurveyDetail, parsedMax: number | null): CollectionSettings {
+  const patch: CollectionSettings = {}
+  if (!current.current_version_id && mode.value !== null && mode.value !== current.mode)
+    patch.mode = mode.value
+  if (openAt.value !== localInput(current.open_at)) patch.open_at = toTimestamp(openAt.value)
+  if (deadline.value !== localInput(current.deadline)) patch.deadline = toTimestamp(deadline.value)
+  const savedMax = current.max_responses != null ? String(current.max_responses) : ''
+  if (maxResponses.value.trim() !== savedMax) patch.max_responses = parsedMax
+  const nextCode = accessCodeInput.value.trim()
+  if (nextCode) patch.access_code = nextCode
+  else if (clearAccessCode.value && current.has_access_code) patch.access_code = null
+  return patch
 }
 const openAtError = computed(() => {
   if (!openAt.value || !deadline.value) return ''
@@ -160,7 +177,7 @@ const settingsDirty = computed(() => {
   if (!survey.value) return false
   const savedMax = survey.value.max_responses != null ? String(survey.value.max_responses) : ''
   return (
-    mode.value !== survey.value.mode ||
+    (!survey.value.current_version_id && mode.value !== survey.value.mode) ||
     openAt.value !== localInput(survey.value.open_at) ||
     deadline.value !== localInput(survey.value.deadline) ||
     maxResponses.value.trim() !== savedMax ||
@@ -329,7 +346,8 @@ function chooseTextDraft(choice: 'apply' | 'discard' | 'cancel') {
 }
 async function commit() {
   const form = editorForm.value
-  if (!form) return
+  const current = survey.value
+  if (!form || !current) return
   if (!form.checkValidity()) {
     const invalid = Array.from(form.elements).find(
       (element): element is HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement =>
@@ -365,15 +383,8 @@ async function commit() {
       busy.value = false
       return
     }
-    collection = {
-      ...(mode.value ? { mode: mode.value } : {}),
-      open_at: toTimestamp(openAt.value),
-      deadline: toTimestamp(deadline.value),
-      max_responses: parsedMax,
-    }
-    const nextCode = accessCodeInput.value.trim()
-    if (nextCode) collection.access_code = nextCode
-    else if (clearAccessCode.value && survey.value?.has_access_code) collection.access_code = null
+    const patch = collectionPatch(current, parsedMax)
+    if (Object.keys(patch).length) collection = patch
   }
   let draftRevision = revision.value
   try {
@@ -565,6 +576,23 @@ async function copyLink() {
     notice.show('请选中链接后手动复制。')
   }
 }
+async function openQr() {
+  const request = ++qrRequest
+  error.value = ''
+  try {
+    const title = await fetchPublishedTitle(id)
+    if (request !== qrRequest) return
+    qrTitle.value = title
+    qrModal.value = true
+  } catch (reason) {
+    if (request !== qrRequest) return
+    error.value = message(reason)
+  }
+}
+function closeQr() {
+  qrModal.value = false
+  qrTitle.value = ''
+}
 function leave(event: BeforeUnloadEvent) {
   if (changed.value) {
     event.preventDefault()
@@ -579,6 +607,7 @@ onMounted(() => {
   document.addEventListener('keydown', closeThankYouMenuOnEscape)
 })
 onBeforeUnmount(() => {
+  qrRequest += 1
   clearTimeout(compareTimer)
   window.removeEventListener('beforeunload', leave)
   document.removeEventListener('pointerdown', closeThankYouMenuOutside)
@@ -622,7 +651,7 @@ onBeforeUnmount(() => {
           v-if="survey.current_version_id && survey.status !== 'unpublished'"
           type="button"
           class="text-button"
-          @click="qrModal = true"
+          @click="openQr"
         >
           <Icon name="qr" />
           二维码
@@ -731,7 +760,7 @@ onBeforeUnmount(() => {
         @submit.prevent="save"
       >
         <fieldset :disabled="locked">
-          <div v-show="workspace === 'questions'" id="question-design">
+          <div v-show="workspace === 'questions'" id="question-design" tabindex="-1">
             <div v-if="questionWorkspaceDiagnostic" class="editor-piping-banner" role="alert">
               <div class="grow">
                 <strong>{{ questionWorkspaceDiagnostic.message }}</strong>
@@ -753,6 +782,7 @@ onBeforeUnmount(() => {
               <label class="field">
                 问卷标题
                 <input
+                  id="survey-title"
                   v-model="draft.title"
                   class="document-title-input"
                   placeholder="为问卷起一个清晰的标题"
@@ -760,12 +790,20 @@ onBeforeUnmount(() => {
               </label>
               <label class="field">
                 调查说明
-                <textarea v-model="draft.description" placeholder="介绍背景、填写方式或预计用时" />
+                <textarea
+                  id="survey-description"
+                  v-model="draft.description"
+                  placeholder="介绍背景、填写方式或预计用时"
+                />
               </label>
               <label class="field">
                 数据收集目的
                 <span class="hint">发布前必填，填写者将在作答前看到这段说明。</span>
-                <textarea v-model="draft.purpose" placeholder="为什么收集这些信息？将如何使用？" />
+                <textarea
+                  id="survey-purpose"
+                  v-model="draft.purpose"
+                  placeholder="为什么收集这些信息？将如何使用？"
+                />
               </label>
               <div class="field">
                 <div class="field-head">
@@ -822,11 +860,11 @@ onBeforeUnmount(() => {
               :total="draft.questions.length"
               :disabled="locked"
               :has-rule="!!draft.logic?.rules.some((rule) => rule.question_id === question.id)"
-              :piping-options="questionPipingOptions(question.id)"
+              :piping-options="questionPipingOptions"
               :error="questionError(question.id)"
               @update:model-value="draft.questions[index] = $event"
               @move="move(index, $event)"
-              @duplicate="draft.questions.splice(index + 1, 0, duplicateQuestion(question, draft))"
+              @duplicate="duplicateQuestion(question, draft)"
               @remove="remove(question.id)"
               @rule="editRule(question.id)"
             />
@@ -964,10 +1002,7 @@ onBeforeUnmount(() => {
                 <input
                   v-model="maxResponses"
                   form="editor-form"
-                  type="number"
-                  min="1"
-                  max="1000000"
-                  step="1"
+                  type="text"
                   inputmode="numeric"
                   placeholder="留空表示不限份数"
                   :disabled="locked"
@@ -1078,7 +1113,7 @@ onBeforeUnmount(() => {
               <input :value="shareLink(id)" readonly @focus="selectInputText" />
             </label>
             <div class="actions">
-              <button type="button" class="text-button accent" @click="qrModal = true">
+              <button type="button" class="text-button accent" @click="openQr">
                 <Icon name="qr" />
                 二维码与海报
               </button>
@@ -1148,12 +1183,12 @@ onBeforeUnmount(() => {
   <QrShareModal
     v-if="qrModal && survey"
     :survey-id="id"
-    :title="draft?.title || '无标题问卷'"
+    :title="qrTitle"
     :open-at="survey.open_at"
     :deadline="survey.deadline"
     :has-access-code="survey.has_access_code"
     :max-responses="survey.max_responses"
     :complete-count="survey.complete_count"
-    @close="qrModal = false"
+    @close="closeQr"
   />
 </template>

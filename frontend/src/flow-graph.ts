@@ -2,9 +2,9 @@
 //!
 //! 职责边界：
 //! - 纯函数，不依赖 DOM、Vue 或第三方图布局库，可直接在 Node 单测与浏览器中运行；
-//! - 按前向拓扑序做最长路径分层，对跨多层长边插入虚拟航点（dummy waypoints）避免穿模；
+//! - 按前向拓扑序做最长路径分层，对跨多层长边在层间空隙换道并设置进出航点（dummy waypoints）避免穿模；
 //! - 执行 2 轮前向 + 后向重心法排序降交叉，生成确定性几何坐标与三次贝塞尔边路径；
-//! - 结合编译错误节点集合与可选 `FlowSnapshot`，推导节点与边的六态语义着色。
+//! - 结合编译错误节点集合与可选 `FlowSnapshot`（含 `branch_exits`），推导节点与边的六态语义着色。
 import { nodeTypeNames, questionLabel } from './flow-tools.ts'
 import type { FlowDefinition, FlowNode, FlowOutcome, FlowSnapshot, Question } from './types.ts'
 
@@ -17,18 +17,23 @@ export type FlowEdgeKind = 'next' | 'when' | 'else'
 /** 布局主方向：`LR` 适合宽工作区横向铺开，`TB` 适合预览侧栏纵向追踪。 */
 export type FlowGraphDirection = 'LR' | 'TB'
 
-export interface FlowGraphOptions {
+export interface FlowGraphLayoutOptions {
+  /** 可选节点别名表，用于辅助标识。 */
+  aliases?: Readonly<Record<string, string>>
+  /** 布局方向，默认 `'LR'`。 */
+  direction?: FlowGraphDirection
+}
+
+export interface FlowGraphStateOptions {
   /** 编译错误或结构异常的节点 ID 集合（优先着色为 `error`）。 */
   errorNodeIds?: ReadonlySet<string> | readonly string[]
   /** 可选实时填写快照（用于着色已走 / 当前 / 预测 / 跳过状态）。 */
   snapshot?: FlowSnapshot | null
   /** 额外聚焦高亮的节点 ID（例如 DSL 光标所在节点）。 */
   activeNodeId?: string | null
-  /** 可选节点别名表，用于辅助标识。 */
-  aliases?: Readonly<Record<string, string>>
-  /** 布局方向，默认 `'LR'`。 */
-  direction?: FlowGraphDirection
 }
+
+export interface FlowGraphOptions extends FlowGraphLayoutOptions, FlowGraphStateOptions {}
 
 export interface FlowGraphPoint {
   readonly x: number
@@ -63,6 +68,8 @@ export interface FlowGraphEdge {
   readonly kind: FlowEdgeKind
   readonly label: string
   readonly branchIndex?: number
+  /** 分支出口下标：条件从 0 起，`otherwise` 为分支数量；非分支边缺省。 */
+  readonly exitIndex?: number
   readonly d: string
   readonly lx: number
   readonly ly: number
@@ -88,6 +95,7 @@ interface RawEdge {
   readonly kind: FlowEdgeKind
   readonly label: string
   readonly branchIndex?: number
+  readonly exitIndex?: number
   readonly edgeOrder: number
   readonly isBackward: boolean
 }
@@ -112,6 +120,7 @@ const CROSS_GAP_LR = 28
 const CROSS_GAP_TB = 28
 const PADDING_X = 36
 const PADDING_Y = 32
+const WAYPOINT_GAP_RATIO = 0.3
 
 function roundCoord(value: number): number {
   return Math.round(value * 10) / 10
@@ -199,6 +208,7 @@ function extractEdges(flow: FlowDefinition, nodeIndex: ReadonlyMap<string, numbe
             kind: 'when',
             label: `条件 ${branchIndex + 1}`,
             branchIndex,
+            exitIndex: branchIndex,
             edgeOrder: branchIndex,
             isBackward: toIdx <= fromIdx,
           })
@@ -212,6 +222,7 @@ function extractEdges(flow: FlowDefinition, nodeIndex: ReadonlyMap<string, numbe
           to: node.otherwise,
           kind: 'else',
           label: '否则',
+          exitIndex: node.branches.length,
           edgeOrder: node.branches.length,
           isBackward: elseIdx <= fromIdx,
         })
@@ -424,68 +435,42 @@ function buildBezierPath(
 }
 
 /**
- * 将 `FlowSnapshot.path`（仅记录页面与结束节点）展开为包含中间条件分支节点的完整 DAG 路径。
- * 若路径末尾停在某页面（后续分支条件尚处于未决状态），顺延纳入紧随其后的分支节点作为未决前沿。
+ * 按 `branch_exits` 记录的实际出口展开投影路径，补入页面之间的条件分支节点。
+ * 遇到尚未决的分支时保留该分支作为预测前沿并停止，不做路径推测。
  */
 function expandSnapshotPath(
-  flow: FlowDefinition,
-  edges: readonly RawEdge[],
+  layout: FlowGraphLayout,
   snapshotPath: readonly string[],
+  branchExits: Readonly<Record<string, number>>,
 ): string[] {
-  if (!snapshotPath.length) return []
-  const nodeById = new Map(flow.nodes.map((node) => [node.id, node]))
-  const outgoing = new Map<string, string[]>()
-  for (const edge of edges) {
+  const firstId = snapshotPath[0]
+  if (!firstId) return []
+  const nodeById = new Map(layout.nodes.map((node) => [node.id, node]))
+  const outgoing = new Map<string, FlowGraphEdge[]>()
+  for (const edge of layout.edges) {
     if (edge.isBackward) continue
     const list = outgoing.get(edge.from)
-    if (list) list.push(edge.to)
-    else outgoing.set(edge.from, [edge.to])
+    if (list) list.push(edge)
+    else outgoing.set(edge.from, [edge])
   }
 
-  /** 在相邻两个已记录节点间查找经由 `branch` 节点到达目标的最短前向链。 */
-  const findBranchBridge = (fromId: string, toId: string): string[] => {
-    const first = outgoing.get(fromId) ?? []
-    if (first.includes(toId)) return []
-    const queue: string[][] = []
-    const visited = new Set<string>([fromId])
-    for (const next of first) {
-      if (nodeById.get(next)?.type === 'branch') {
-        visited.add(next)
-        queue.push([next])
-      }
+  const expanded: string[] = []
+  const seen = new Set<string>()
+  let currentId: string | undefined = firstId
+  while (currentId && !seen.has(currentId)) {
+    const node = nodeById.get(currentId)
+    if (!node) break
+    seen.add(currentId)
+    expanded.push(currentId)
+    if (node.type === 'end') break
+    const edges: readonly FlowGraphEdge[] = outgoing.get(currentId) ?? []
+    if (node.type === 'page') {
+      currentId = edges.find((edge) => edge.kind === 'next')?.to
+      continue
     }
-    while (queue.length > 0) {
-      const chain = queue.shift()!
-      const tip = chain[chain.length - 1]!
-      const targets = outgoing.get(tip) ?? []
-      if (targets.includes(toId)) return chain
-      for (const next of targets) {
-        if (!visited.has(next) && nodeById.get(next)?.type === 'branch') {
-          visited.add(next)
-          queue.push([...chain, next])
-        }
-      }
-    }
-    return []
-  }
-
-  const expanded: string[] = [snapshotPath[0]!]
-  for (let i = 0; i < snapshotPath.length - 1; i++) {
-    const fromId = snapshotPath[i]!
-    const toId = snapshotPath[i + 1]!
-    const bridge = findBranchBridge(fromId, toId)
-    for (const branchId of bridge) expanded.push(branchId)
-    expanded.push(toId)
-  }
-
-  // 若快照路径停在页面节点（分支条件未决导致投影中止），把紧邻的分支节点作为未决前沿补入。
-  const lastId = expanded[expanded.length - 1]
-  const lastNode = lastId ? nodeById.get(lastId) : undefined
-  if (lastNode?.type === 'page') {
-    const nextNode = nodeById.get(lastNode.next)
-    if (nextNode?.type === 'branch') {
-      expanded.push(nextNode.id)
-    }
+    const exitIndex = branchExits[currentId]
+    if (exitIndex === undefined) break
+    currentId = edges.find((edge) => edge.exitIndex === exitIndex)?.to
   }
   return expanded
 }
@@ -494,12 +479,11 @@ function expandSnapshotPath(
  * 步骤 3：推导节点与边的语义状态。
  *
  * 优先级：`error` > `current` > `visited` > `predicted` > `skipped` > `default`。
- * 当存在实时 `snapshot` 时，若展开路径尚未抵达结束节点（例如分支条件仍未决），
- * 从未决前沿节点出发仍可达的下游节点保持 `default`，已确定偏离的节点与边标为 `skipped`。
+ * 分支出口严格按快照 `branch_exits` 的下标着色，同目标多出口不会串色；
+ * 当预测路径尚未抵达结束节点（例如分支条件未决），从预测前沿可达的下游保持 `default`。
  */
 function deriveStatuses(
-  flow: FlowDefinition,
-  edges: readonly RawEdge[],
+  layout: FlowGraphLayout,
   errorNodeIds: ReadonlySet<string>,
   snapshot?: FlowSnapshot | null,
 ): {
@@ -510,17 +494,18 @@ function deriveStatuses(
   const edgeStatus = new Map<string, FlowGraphStatus>()
 
   if (!snapshot) {
-    for (const node of flow.nodes) {
+    for (const node of layout.nodes) {
       nodeStatus.set(node.id, errorNodeIds.has(node.id) ? 'error' : 'default')
     }
-    for (const edge of edges) {
+    for (const edge of layout.edges) {
       edgeStatus.set(edge.id, edge.isBackward || errorNodeIds.has(edge.from) ? 'error' : 'default')
     }
     return { nodeStatus, edgeStatus }
   }
 
-  const nodeById = new Map(flow.nodes.map((node) => [node.id, node]))
-  const path = expandSnapshotPath(flow, edges, snapshot.path)
+  const nodeById = new Map(layout.nodes.map((node) => [node.id, node]))
+  const branchExits = snapshot.branch_exits
+  const path = expandSnapshotPath(layout, snapshot.path, branchExits)
   const currentId = snapshot.current_node
   const currentPos = path.indexOf(currentId)
   const historySet = new Set(snapshot.history)
@@ -535,7 +520,7 @@ function deriveStatuses(
   const frontierNode = frontierId ? nodeById.get(frontierId) : undefined
   if (frontierId && frontierNode && frontierNode.type !== 'end') {
     const outgoing = new Map<string, string[]>()
-    for (const edge of edges) {
+    for (const edge of layout.edges) {
       if (edge.isBackward) continue
       const targets = outgoing.get(edge.from)
       if (targets) targets.push(edge.to)
@@ -552,7 +537,7 @@ function deriveStatuses(
     }
   }
 
-  for (const node of flow.nodes) {
+  for (const node of layout.nodes) {
     if (errorNodeIds.has(node.id)) {
       nodeStatus.set(node.id, 'error')
       continue
@@ -581,24 +566,35 @@ function deriveStatuses(
     }
   }
 
-  // 建立 `path` 上的连续跳转对及其位置，用于精确区分已走边与预测边。
-  const pathPairs = new Map<string, number>()
-  const nodesWithPathExit = new Set<string>()
+  const pathNext = new Map<string, string>()
   for (let i = 0; i < path.length - 1; i++) {
-    const from = path[i]!
-    const to = path[i + 1]!
-    pathPairs.set(`${from}->${to}`, i)
-    nodesWithPathExit.add(from)
+    pathNext.set(path[i]!, path[i + 1]!)
   }
 
-  for (const edge of edges) {
+  for (const edge of layout.edges) {
     if (edge.isBackward || errorNodeIds.has(edge.from)) {
       edgeStatus.set(edge.id, 'error')
       continue
     }
-    const pairIndex = pathPairs.get(`${edge.from}->${edge.to}`)
-    if (pairIndex !== undefined) {
-      if (currentPos >= 0 && pairIndex < currentPos) {
+    if (edge.kind !== 'next' && edge.exitIndex !== undefined) {
+      const selected = branchExits[edge.from]
+      if (selected !== undefined) {
+        if (edge.exitIndex !== selected) {
+          edgeStatus.set(edge.id, 'skipped')
+          continue
+        }
+        const fromPos = pathIndex.get(edge.from)
+        if (fromPos !== undefined && currentPos >= 0 && fromPos < currentPos) {
+          edgeStatus.set(edge.id, 'visited')
+        } else {
+          edgeStatus.set(edge.id, 'predicted')
+        }
+        continue
+      }
+    }
+    if (edge.kind === 'next' && pathNext.get(edge.from) === edge.to) {
+      const fromPos = pathIndex.get(edge.from)
+      if (fromPos !== undefined && currentPos >= 0 && fromPos < currentPos) {
         edgeStatus.set(edge.id, 'visited')
       } else {
         edgeStatus.set(edge.id, 'predicted')
@@ -611,7 +607,7 @@ function deriveStatuses(
       fromStatus === 'skipped' ||
       toStatus === 'skipped' ||
       fromStatus === 'visited' ||
-      nodesWithPathExit.has(edge.from)
+      pathNext.has(edge.from)
     ) {
       edgeStatus.set(edge.id, 'skipped')
     } else {
@@ -623,18 +619,19 @@ function deriveStatuses(
 }
 
 /**
- * 构建分层 DAG 跳题流程图布局。
+ * 构建静态分层 DAG 跳题流程图布局。
  *
  * 保证：
  * - 同输入每次输出完全确定；
  * - 所有真实节点包围盒互不重叠；
- * - 跨多层前向长边通过独立虚拟航点槽位绕障，不穿透中间层真实节点；
+ * - 跨多层前向长边在层间空隙换道，中间层分别设置进出航点，贝塞尔曲线不穿透节点；
  * - 即使草稿流程暂时存在空节点或回跳，也不会死循环或产生 `NaN`。
+ * - 返回值只含几何与默认状态，可复用于快照改答或聚焦高亮而不重新布局。
  */
-export function buildFlowGraph(
+export function buildFlowGraphLayout(
   flow: FlowDefinition,
   questions: readonly Question[],
-  options: FlowGraphOptions = {},
+  options: FlowGraphLayoutOptions = {},
 ): FlowGraphLayout {
   const direction: FlowGraphDirection = options.direction ?? 'LR'
   if (!flow.nodes.length) {
@@ -648,7 +645,6 @@ export function buildFlowGraph(
     }
   }
 
-  const errorNodeIds = toSet(options.errorNodeIds)
   const nodeIndex = new Map<string, number>()
   flow.nodes.forEach((node, index) => nodeIndex.set(node.id, index))
   const questionIndexMap = new Map<string, number>()
@@ -687,7 +683,7 @@ export function buildFlowGraph(
     string,
     { x: number; y: number; width: number; height: number; layer: number; order: number }
   >()
-  const dummyPoint = new Map<string, FlowGraphPoint>()
+  const dummyLane = new Map<string, { layer: number; cross: number }>()
 
   layers.forEach((layer, layerIdx) => {
     const primaryStart =
@@ -698,17 +694,10 @@ export function buildFlowGraph(
     layer.forEach((item, order) => {
       const slotCross = item.isDummy ? DUMMY_CROSS_SIZE : nodeCross
       if (item.isDummy) {
-        const point: FlowGraphPoint =
-          direction === 'LR'
-            ? {
-                x: roundCoord(primaryStart + nodePrimary / 2),
-                y: roundCoord(cursor + slotCross / 2),
-              }
-            : {
-                x: roundCoord(cursor + slotCross / 2),
-                y: roundCoord(primaryStart + nodePrimary / 2),
-              }
-        dummyPoint.set(item.key, point)
+        dummyLane.set(item.key, {
+          layer: layerIdx,
+          cross: roundCoord(cursor + slotCross / 2),
+        })
       } else if (item.nodeId) {
         const box =
           direction === 'LR'
@@ -734,8 +723,6 @@ export function buildFlowGraph(
     })
   })
 
-  const { nodeStatus, edgeStatus } = deriveStatuses(flow, allEdges, errorNodeIds, options.snapshot)
-
   const layoutNodes: FlowGraphNode[] = flow.nodes.map((node, index) => {
     const box = nodeBox.get(node.id)!
     const described = describeNode(node, index, questions, questionIndexMap)
@@ -755,8 +742,8 @@ export function buildFlowGraph(
       y: box.y,
       width: box.width,
       height: box.height,
-      status: nodeStatus.get(node.id) ?? 'default',
-      active: options.activeNodeId === node.id,
+      status: 'default',
+      active: false,
     }
   })
 
@@ -814,13 +801,14 @@ export function buildFlowGraph(
         kind: edge.kind,
         label: edge.label || '非法回跳',
         branchIndex: edge.branchIndex,
+        exitIndex: edge.exitIndex,
         d: `M ${start.x} ${start.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${end.x} ${end.y}`,
         lx: mid.x,
         ly: mid.y,
         points: [start, end],
         dummyCount: 0,
         isBackward: true,
-        status: 'error',
+        status: 'default',
       }
     }
 
@@ -848,8 +836,20 @@ export function buildFlowGraph(
     const chain = edgeChain.get(edge.id) ?? [edge.from, edge.to]
     const middlePoints: FlowGraphPoint[] = []
     for (let i = 1; i < chain.length - 1; i++) {
-      const point = dummyPoint.get(chain[i]!)
-      if (point) middlePoints.push(point)
+      const lane = dummyLane.get(chain[i]!)
+      if (!lane) continue
+      const primaryStart =
+        (direction === 'LR' ? PADDING_X : PADDING_Y) + lane.layer * (nodePrimary + layerGap)
+      const gapOffset = layerGap * WAYPOINT_GAP_RATIO
+      const entryPrimary = roundCoord(primaryStart - gapOffset)
+      const exitPrimary = roundCoord(primaryStart + nodePrimary + gapOffset)
+      if (direction === 'LR') {
+        middlePoints.push({ x: entryPrimary, y: lane.cross })
+        middlePoints.push({ x: exitPrimary, y: lane.cross })
+      } else {
+        middlePoints.push({ x: lane.cross, y: entryPrimary })
+        middlePoints.push({ x: lane.cross, y: exitPrimary })
+      }
     }
     const points = [start, ...middlePoints, end]
     const { d, lx, ly } = buildBezierPath(points, direction, siblings.length > 1)
@@ -860,13 +860,14 @@ export function buildFlowGraph(
       kind: edge.kind,
       label: edge.label,
       branchIndex: edge.branchIndex,
+      exitIndex: edge.exitIndex,
       d,
       lx,
       ly,
       points,
       dummyCount: middlePoints.length,
       isBackward: false,
-      status: edgeStatus.get(edge.id) ?? 'default',
+      status: 'default',
     }
   })
 
@@ -878,4 +879,38 @@ export function buildFlowGraph(
     nodes: layoutNodes,
     edges: layoutEdges,
   }
+}
+
+/**
+ * 在静态布局上叠加错误、快照与聚焦状态，不改变节点坐标、层序或边路径。
+ */
+export function applyFlowGraphStatus(
+  layout: FlowGraphLayout,
+  options: FlowGraphStateOptions = {},
+): FlowGraphLayout {
+  const errorNodeIds = toSet(options.errorNodeIds)
+  const { nodeStatus, edgeStatus } = deriveStatuses(layout, errorNodeIds, options.snapshot)
+  return {
+    ...layout,
+    nodes: layout.nodes.map((node) => ({
+      ...node,
+      status: nodeStatus.get(node.id) ?? 'default',
+      active: options.activeNodeId === node.id,
+    })),
+    edges: layout.edges.map((edge) => ({
+      ...edge,
+      status: edgeStatus.get(edge.id) ?? 'default',
+    })),
+  }
+}
+
+/**
+ * 构建分层 DAG 跳题流程图布局（静态几何 + 动态状态）。
+ */
+export function buildFlowGraph(
+  flow: FlowDefinition,
+  questions: readonly Question[],
+  options: FlowGraphOptions = {},
+): FlowGraphLayout {
+  return applyFlowGraphStatus(buildFlowGraphLayout(flow, questions, options), options)
 }

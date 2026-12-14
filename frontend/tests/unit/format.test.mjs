@@ -82,6 +82,8 @@ test('shareLink joins the current site origin and escapes the identity', (t) => 
   )
   assert.equal(shareLink('abc', '   '), 'https://survey.example:8443/s/abc')
   assert.equal(shareLink('abc', 'bad\nchannel'), 'https://survey.example:8443/s/abc')
+  assert.equal(shareLink('abc', '__direct__'), 'https://survey.example:8443/s/abc')
+  assert.equal(shareLink('abc', 'bad\uD800'), 'https://survey.example:8443/s/abc')
 })
 
 // sanitizeChannel 清洗合法 1..=32 标量渠道并拦截空串、控制字符与超长输入
@@ -100,6 +102,18 @@ test('sanitizeChannel trims valid channels and rejects empty, control, or overlo
   assert.equal(sanitizeChannel('line1\nline2'), null)
   assert.equal(sanitizeChannel('null\u0000byte'), null)
   assert.equal(sanitizeChannel('tab\there'), null)
+})
+
+// sanitizeChannel 拒绝保留直达标记与孤立代理项
+test('sanitizeChannel rejects the reserved direct marker and lone surrogates', () => {
+  assert.equal(sanitizeChannel('__direct__'), null)
+  assert.equal(sanitizeChannel('  __direct__  '), null)
+  assert.equal(sanitizeChannel('__direct__x'), '__direct__x')
+  for (const invalid of ['\uD800', '\uDC00', 'bad\uD800', 'bad\uDC00', '\uD83C']) {
+    assert.equal(sanitizeChannel(invalid), null, JSON.stringify(invalid))
+  }
+  assert.equal(sanitizeChannel(['\uD800', 'valid']), null)
+  assert.equal(sanitizeChannel('🎓'.repeat(32)), '🎓'.repeat(32))
 })
 
 // formatCountdown 格式化毫秒倒计时并正确处理零值、负值、向上取整与跨天展示

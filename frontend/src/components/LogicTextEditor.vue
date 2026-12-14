@@ -8,7 +8,7 @@ import type { DocumentLogic, FlowDefinition, Question } from '../types'
 import { downloadBlob, message } from '../api'
 import { encode } from '../json'
 import { LogicError, LogicTextError } from '../logic'
-import { formatLogicText, inspectLogicText, parseLogicText } from '../wasm/index'
+import { formatLogicText, inspectLogicText } from '../wasm/index'
 import type { LogicTextInspection } from '../wasm/index'
 import {
   activeDslNodeId,
@@ -42,6 +42,8 @@ const questionSignature = computed(() =>
     props.questions.map((question) => ({
       id: question.id,
       type: question.type,
+      title: question.title,
+      description: question.description,
       options: 'options' in question ? question.options.map((option) => option.id) : undefined,
     })),
   ),
@@ -71,7 +73,7 @@ const validation = computed(() => {
     path: error.path,
   }
 })
-const nodeSpans = computed(() => findDslNodeSpans(text.value, inspection.value?.bindings ?? []))
+const nodeSpans = shallowRef<ReturnType<typeof findDslNodeSpans>>([])
 const activeNodeId = computed(() => activeDslNodeId(nodeSpans.value, cursor.value.line))
 const dslErrorNodeIds = computed(() => {
   const path = inspection.value?.error?.path
@@ -93,18 +95,15 @@ function inspect() {
   try {
     const result = inspectLogicText(text.value, props.questions)
     inspection.value = result
-    if (!result.error) {
-      try {
-        const parsed = parseLogicText(text.value, props.questions)
-        previewFlow.value = parsed.flow ?? null
-        previewAliases.value = parsed.aliases ?? {}
-      } catch {
-        // 保留上一次有效拓扑
-      }
+    nodeSpans.value = findDslNodeSpans(text.value, result.bindings)
+    if (result.logic) {
+      previewFlow.value = result.logic.flow ?? null
+      previewAliases.value = result.logic.aliases ?? {}
     }
   } catch (reason) {
+    nodeSpans.value = []
     if (reason instanceof LogicError) {
-      inspection.value = { bindings: [], error: reason, line: null, column: null }
+      inspection.value = { logic: null, bindings: [], error: reason, line: null, column: null }
     } else {
       inspection.value = null
       checked.value = false
@@ -113,19 +112,11 @@ function inspect() {
   }
 }
 
-/** 应用前的复核：巡检无错后再取一次解析结果，供写回可视化模型。 */
+/** 编辑会同步使巡检失效，点击应用时只补做尚未执行的巡检。 */
 function check(): DocumentLogic | null {
-  inspect()
-  if (inspection.value?.error) {
-    source.value?.focus(validation.value?.offset ?? 0)
-    return null
-  }
-  try {
-    return parseLogicText(text.value, props.questions)
-  } catch (reason) {
-    importError.value = message(reason, '文本无法应用')
-    return null
-  }
+  if (!checked.value) inspect()
+  if (inspection.value?.error) source.value?.focus(validation.value?.offset ?? 0)
+  return inspection.value?.logic ?? null
 }
 function scheduleCheck() {
   checked.value = false
@@ -207,6 +198,7 @@ function updateCursor(line: number, column: number) {
   cursor.value = { line, column }
 }
 function focusDslNode(nodeId: string) {
+  if (!checked.value) inspect()
   const offset = dslNodeOffset(
     nodeSpans.value,
     text.value,

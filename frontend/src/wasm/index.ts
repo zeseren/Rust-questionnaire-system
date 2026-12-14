@@ -22,6 +22,8 @@ type Envelope<T> = { ok: T } | { error: EnvelopeError }
 
 /** wasm 侧导出的最小形状；bundler 胶水与 node 手装实例共用同一份类型。 */
 interface WasmEngine {
+  piping_can_be_empty(source: string): boolean
+  rewrite_piping_aliases(source: string, changes_json: string): string
   parse_logic_text(source: string, questions_json: string): string
   inspect_logic_text(source: string, questions_json: string): string
   format_logic_text(logic_json: string, questions_json: string): string
@@ -110,6 +112,16 @@ export interface CompiledDocumentLogic {
   readonly variableOrder: readonly string[]
 }
 
+export function pipingCanBeEmpty(source: string): boolean {
+  return engine.piping_can_be_empty(source)
+}
+
+/** 一次结构编辑共用同一份替换表，模板解析与编译共用 Rust 文法。 */
+export function pipingRewriter(changes: ReadonlyMap<string, string>) {
+  const encoded = encode(Object.fromEntries(changes))
+  return (source: string) => unwrap<string>(engine.rewrite_piping_aliases(source, encoded))
+}
+
 /** 解析文本 DSL；失败信封额外携带行列号，因此语法/语义错误抛 `LogicTextError`。 */
 export function parseLogicText(source: string, questions: readonly Question[]): DocumentLogic {
   return unwrap<DocumentLogic>(engine.parse_logic_text(source, encode(questions)))
@@ -132,6 +144,7 @@ export interface LogicTextBinding {
  * 只有题目参数本身非法才会抛出领域错误。
  */
 export interface LogicTextInspection {
+  readonly logic: DocumentLogic | null
   readonly bindings: readonly LogicTextBinding[]
   readonly error: LogicError | LogicTextError | null
   readonly line: number | null
@@ -139,6 +152,7 @@ export interface LogicTextInspection {
 }
 
 interface InspectionEnvelope {
+  logic: DocumentLogic | null
   bindings: LogicTextBinding[]
   error: EnvelopeError | null
   line: number | null
@@ -154,6 +168,7 @@ export function inspectLogicText(
     engine.inspect_logic_text(source, encode(questions)),
   )
   return {
+    logic: inspection.logic,
     bindings: inspection.bindings,
     error: inspection.error ? revive(inspection.error) : null,
     line: inspection.line,

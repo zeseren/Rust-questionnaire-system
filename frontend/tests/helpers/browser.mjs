@@ -21,14 +21,39 @@ const GLOBAL_KEYS = [
   'fetch',
 ]
 
-/** 通用事件目标桩：只保存函数监听器，派发时按注册顺序同步调用。 */
+/** @typedef {{ method: string; headers: Record<string, string>; body: string | undefined; credentials: RequestCredentials; cache: RequestCache; signal: AbortSignal }} FetchInit */
+/** @typedef {(path: string, init: FetchInit) => Promise<unknown>} FetchStub */
+/** @typedef {{ read: boolean; write: boolean }} StorageFailure */
+/** @typedef {{ length: number; key: (index: number) => string | null; getItem: (key: string) => string | null; setItem: (key: string, value: string) => void; removeItem: (key: string) => void; clear: () => void }} StorageStub */
+/** @typedef {{ id: number; callback: (...args: unknown[]) => void; delay: number; args: unknown[] }} PendingTimer */
+/** @typedef {number | ReturnType<typeof globalThis.setTimeout>} TimerId */
+/** @typedef {{ pending: PendingTimer[]; cleared: TimerId[]; setTimeout: (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => TimerId; clearTimeout: (id: TimerId) => void; run: () => void }} TimersStub */
+/** @typedef {{ matches: boolean; media: string }} MediaChangeEvent */
+/** @typedef {{ media: string; matches: boolean; addEventListener: (type: string, listener: (event: MediaChangeEvent) => void) => void; removeEventListener: (type: string, listener: (event: MediaChangeEvent) => void) => void; dispatch: () => void }} MediaQueryListStub */
+/** @typedef {{ match: (query: string) => MediaQueryListStub; setSystemDark: (value: boolean) => void }} MatchMediaStub */
+/** @typedef {{ protocol: string; host: string; origin: string; pathname: string; search: string; hash: string; href: string }} LocationStub */
+/** @typedef {{ state: unknown; length: number; goCalls: number[]; pushState: (state: unknown, title: string, url: string) => void; replaceState: (state: unknown, title: string, url: string) => void; go: (delta: number) => void; back: () => void; forward: () => void }} HistoryStub */
+/** @typedef {{ attributes: Map<string, string>; getAttribute: (name: string) => string | null; setAttribute: (name: string, value: string) => void }} MetaStub */
+/** @typedef {{ tagName: string; attributes: Map<string, string>; href: string; download: string; clicks: number; click: () => void; setAttribute: (name: string, value: string) => void; remove: () => void }} ElementStub */
+/** @typedef {{ addEventListener: (type: string, listener: (event: Event) => void) => void; removeEventListener: (type: string, listener: (event: Event) => void) => void; dispatchEvent: (event: Event) => boolean }} EventTargetStub */
+/** @typedef {{ getPropertyValue: (property: string) => string }} ComputedStyleStub */
+/** @typedef {EventTargetStub & { title: string; visibilityState: DocumentVisibilityState; documentElement: { dataset: Record<string, string>; style: Record<string, string> }; querySelector: (selector: string) => MetaStub | null; createElement: (tagName: string) => ElementStub }} DocumentStub */
+/** @typedef {EventTargetStub & { document: DocumentStub; location: LocationStub; history: HistoryStub; localStorage: StorageStub; matchMedia: (query: string) => MediaQueryListStub; setTimeout: TimersStub['setTimeout']; clearTimeout: TimersStub['clearTimeout']; getComputedStyle: (element: unknown) => ComputedStyleStub; scrollTo: (options?: unknown) => void; fetch?: FetchStub; window?: WindowStub; self?: WindowStub }} WindowStub */
+/** @typedef {{ created: string[]; revoked: string[]; blobs: Blob[] }} ObjectUrlsStub */
+/** @typedef {{ window: WindowStub; document: DocumentStub; location: LocationStub; history: HistoryStub; localStorage: StorageStub; meta: MetaStub; anchors: ElementStub[]; timers: TimersStub; objectUrls: ObjectUrlsStub; failStorage: StorageFailure; fetch: FetchStub; setSystemDark: (value: boolean) => void; restore: () => void }} BrowserEnv */
+
+/**
+ * 通用事件目标桩：只保存函数监听器，派发时按注册顺序同步调用。
+ * @returns {EventTargetStub}
+ */
 function createEventTarget() {
+  /** @type {Map<string, Set<(event: Event) => void>>} */
   const listeners = new Map()
   return {
     addEventListener(type, listener) {
       if (typeof listener !== 'function') return
       if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type).add(listener)
+      listeners.get(type)?.add(listener)
     },
     removeEventListener(type, listener) {
       listeners.get(type)?.delete(listener)
@@ -40,8 +65,13 @@ function createEventTarget() {
   }
 }
 
-/** 内存本地存储；`failure.read` / `failure.write` 打开时对应操作抛错。 */
+/**
+ * 内存本地存储；`failure.read` / `failure.write` 打开时对应操作抛错。
+ * @param {StorageFailure} failure
+ * @returns {StorageStub}
+ */
 function createStorage(failure) {
+  /** @type {Map<string, string>} */
   const entries = new Map()
   return {
     get length() {
@@ -68,10 +98,16 @@ function createStorage(failure) {
   }
 }
 
-/** 定时器桩：manual 模式返回自增 id 并记录待执行回调。 */
+/**
+ * 定时器桩：manual 模式返回自增 id 并记录待执行回调。
+ * @param {'manual'} [mode]
+ * @returns {TimersStub}
+ */
 function createTimers(mode) {
   const manual = mode === 'manual'
+  /** @type {PendingTimer[]} */
   const pending = []
+  /** @type {TimerId[]} */
   const cleared = []
   let nextId = 1
   return {
@@ -100,15 +136,26 @@ function createTimers(mode) {
   }
 }
 
-/** 深色偏好查询的匹配器；其余媒体查询一律不匹配。 */
+/**
+ * 深色偏好查询的匹配器；其余媒体查询一律不匹配。
+ * @type {(query: string) => boolean}
+ */
 const isDarkQuery = (query) => String(query).includes('prefers-color-scheme: dark')
 
-/** matchMedia 桩：保留全部 MediaQueryList，便于统一切换系统偏好。 */
+/**
+ * matchMedia 桩：保留全部 MediaQueryList，便于统一切换系统偏好。
+ * @param {boolean} [initialDark]
+ * @returns {MatchMediaStub}
+ */
 function createMatchMedia(initialDark) {
   let systemDark = Boolean(initialDark)
+  /** @type {Set<MediaQueryListStub>} */
   const lists = new Set()
+  /** @type {(query: string) => MediaQueryListStub} */
   const match = (query) => {
+    /** @type {Set<(event: MediaChangeEvent) => void>} */
     const listeners = new Set()
+    /** @type {MediaQueryListStub} */
     const list = {
       media: String(query),
       matches: isDarkQuery(query) ? systemDark : false,
@@ -126,7 +173,10 @@ function createMatchMedia(initialDark) {
     lists.add(list)
     return list
   }
-  /** 切换系统深色偏好，并向所有深色查询监听器派发 `change`。 */
+  /**
+   * 切换系统深色偏好，并向所有深色查询监听器派发 `change`。
+   * @type {(value: boolean) => void}
+   */
   const setSystemDark = (value) => {
     systemDark = Boolean(value)
     for (const list of lists) {
@@ -141,12 +191,9 @@ function createMatchMedia(initialDark) {
 /**
  * 安装浏览器环境桩。
  *
- * @param {object} [t] `node:test` 的测试或钩子上下文；提供时通过 `t.after(restore)` 自动卸载。
- * @param {object} [options]
- * @param {'manual'} [options.timers] 传入 `manual` 时由 `env.timers` 手动调度定时器。
- * @param {boolean|'read'|'write'|'all'} [options.storageThrows] 初始本地存储抛错模式。
- * @param {boolean} [options.systemDark] 初始系统深色偏好。
- * @param {string} [options.pathname] 初始 `location.pathname`。
+ * @param {{ after?: (restore: () => void) => void }} [t] `node:test` 的测试或钩子上下文；提供时通过 `t.after(restore)` 自动卸载。
+ * @param {{ timers?: 'manual'; storageThrows?: boolean | 'read' | 'write' | 'all'; systemDark?: boolean; pathname?: string }} [options]
+ * @returns {BrowserEnv}
  */
 export function installBrowserEnv(t, options = {}) {
   /** 未安装桩时立即失败，避免测试误用真实网络。 */
@@ -154,14 +201,16 @@ export function installBrowserEnv(t, options = {}) {
     throw new TypeError('测试未安装 fetch 桩')
   }
 
+  const storageThrows = options.storageThrows
   const failure = {
-    read: ['read', 'all', true].includes(options.storageThrows),
-    write: ['write', 'all', true].includes(options.storageThrows),
+    read: storageThrows === true || storageThrows === 'read' || storageThrows === 'all',
+    write: storageThrows === true || storageThrows === 'write' || storageThrows === 'all',
   }
   const storage = createStorage(failure)
   const timers = createTimers(options.timers)
   const { match, setSystemDark } = createMatchMedia(options.systemDark)
 
+  /** @type {LocationStub} */
   const location = {
     protocol: 'http:',
     host: 'localhost:5173',
@@ -173,7 +222,10 @@ export function installBrowserEnv(t, options = {}) {
   }
   location.href = `${location.origin}${location.pathname}`
 
-  /** 按 vue-router 传入的地址更新桩地址；不执行真实导航。 */
+  /**
+   * 按 vue-router 传入的地址更新桩地址；不执行真实导航。
+   * @type {(url: string | URL) => void}
+   */
   const navigate = (url) => {
     const target = new URL(String(url), location.origin)
     location.pathname = target.pathname
@@ -182,6 +234,7 @@ export function installBrowserEnv(t, options = {}) {
     location.href = target.href
   }
 
+  /** @type {HistoryStub} */
   const history = {
     state: null,
     length: 1,
@@ -206,6 +259,7 @@ export function installBrowserEnv(t, options = {}) {
     },
   }
 
+  /** @type {MetaStub} */
   const meta = {
     attributes: new Map(),
     getAttribute(name) {
@@ -216,7 +270,9 @@ export function installBrowserEnv(t, options = {}) {
     },
   }
 
+  /** @type {ElementStub[]} */
   const anchors = []
+  /** @type {DocumentStub} */
   const document = {
     ...createEventTarget(),
     title: '',
@@ -226,6 +282,7 @@ export function installBrowserEnv(t, options = {}) {
       return selector === 'meta[name="theme-color"]' ? meta : null
     },
     createElement(tagName) {
+      /** @type {ElementStub} */
       const element = {
         tagName: String(tagName).toUpperCase(),
         attributes: new Map(),
@@ -245,30 +302,36 @@ export function installBrowserEnv(t, options = {}) {
     },
   }
 
+  /** @type {ObjectUrlsStub} */
   const objectUrls = { created: [], revoked: [], blobs: [] }
   let objectUrlSequence = 0
   const urlDescriptors = {
     createObjectURL: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
     revokeObjectURL: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
   }
+  /** @type {(blob: Blob) => string} */
+  const createObjectUrl = (blob) => {
+    const url = `blob:test/${++objectUrlSequence}`
+    objectUrls.created.push(url)
+    objectUrls.blobs.push(blob)
+    return url
+  }
+  /** @type {(url: string) => void} */
+  const revokeObjectUrl = (url) => {
+    objectUrls.revoked.push(url)
+  }
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     writable: true,
-    value(blob) {
-      const url = `blob:test/${++objectUrlSequence}`
-      objectUrls.created.push(url)
-      objectUrls.blobs.push(blob)
-      return url
-    },
+    value: createObjectUrl,
   })
   Object.defineProperty(URL, 'revokeObjectURL', {
     configurable: true,
     writable: true,
-    value(url) {
-      objectUrls.revoked.push(url)
-    },
+    value: revokeObjectUrl,
   })
 
+  /** @type {WindowStub} */
   const window = {
     ...createEventTarget(),
     document,
@@ -284,6 +347,7 @@ export function installBrowserEnv(t, options = {}) {
   window.window = window
   window.self = window
 
+  /** @type {BrowserEnv} */
   const env = {
     window,
     document,
@@ -301,10 +365,14 @@ export function installBrowserEnv(t, options = {}) {
     restore,
   }
   // 延迟读取 env.fetch，测试可随时替换桩实现而不必重新安装环境。
-  window.fetch = (...args) => env.fetch(...args)
+  /** @type {FetchStub} */
+  const fetchProxy = (path, init) => env.fetch(path, init)
+  window.fetch = fetchProxy
 
+  /** @type {Map<string, PropertyDescriptor | undefined>} */
   const saved = new Map()
   for (const key of GLOBAL_KEYS) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+  /** @type {Record<string, unknown>} */
   const globals = {
     window,
     document,
@@ -312,7 +380,7 @@ export function installBrowserEnv(t, options = {}) {
     matchMedia: match,
     location,
     history,
-    fetch: window.fetch,
+    fetch: fetchProxy,
   }
   for (const [key, value] of Object.entries(globals))
     Object.defineProperty(globalThis, key, {
@@ -328,11 +396,17 @@ export function installBrowserEnv(t, options = {}) {
     restored = true
     for (const [key, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else delete globalThis[key]
+      else Reflect.deleteProperty(globalThis, key)
     }
-    for (const [name, descriptor] of Object.entries(urlDescriptors)) {
-      if (descriptor) Object.defineProperty(URL, name, descriptor)
-      else delete URL[name]
+    if (urlDescriptors.createObjectURL) {
+      Object.defineProperty(URL, 'createObjectURL', urlDescriptors.createObjectURL)
+    } else {
+      Reflect.deleteProperty(URL, 'createObjectURL')
+    }
+    if (urlDescriptors.revokeObjectURL) {
+      Object.defineProperty(URL, 'revokeObjectURL', urlDescriptors.revokeObjectURL)
+    } else {
+      Reflect.deleteProperty(URL, 'revokeObjectURL')
     }
   }
 

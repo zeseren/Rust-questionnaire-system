@@ -10,12 +10,23 @@ import {
 import { surveyDocument, textQuestion } from '../helpers/documents.mjs'
 import { readFlowDocument } from '../helpers/fixtures.mjs'
 
+/** @typedef {import('../../src/editor-logic.ts').LogicDiagnostic} LogicDiagnostic */
+/** @typedef {import('../../src/types.ts').SurveyDocument & { logic: import('../../src/types.ts').DocumentLogic & { flow: import('../../src/types.ts').FlowDefinition } }} FlowFixtureDocument */
+/** @typedef {{ name: string; mutate: (document: FlowFixtureDocument) => { target: string; path: string } }} StructuralCase */
+
+/** @returns {FlowFixtureDocument} */
 function document() {
   return readFlowDocument('diamond')
 }
 
-/** 诊断只需定位到可聚焦目标；文案本身由领域错误测试覆盖，这里不逐字镜像。 */
-const focusOf = (diagnostic) => ({ target: diagnostic.target, path: diagnostic.path })
+/**
+ * 诊断只需定位到可聚焦目标；文案本身由领域错误测试覆盖，这里不逐字镜像。
+ * @type {(diagnostic: LogicDiagnostic | null) => { target: string; path: string }}
+ */
+const focusOf = (diagnostic) => {
+  if (!diagnostic) throw new Error('缺少诊断')
+  return { target: diagnostic.target, path: diagnostic.path }
+}
 
 // 无流程规则与合法流程都不产生诊断
 test('rule-free and valid flows produce no diagnostics', () => {
@@ -29,6 +40,7 @@ test('rule-free and valid flows produce no diagnostics', () => {
 
 // 结构错误返回题目归属、节点或整体流程的精确目标
 test('structural errors report precise targets for question ownership, nodes, or the whole flow', () => {
+  /** @type {StructuralCase[]} */
   const cases = [
     {
       name: '入口不是第一个页面',
@@ -158,6 +170,7 @@ test('compile errors map paths to variables, rules, nodes, questions, or the edi
 
 // 非领域异常原样重抛
 test('non-domain exceptions are rethrown unchanged', () => {
+  /** @type {import('../../src/types.ts').DocumentLogic & { self?: unknown }} */
   const logic = { dsl_version: 1, semantics_version: 1, variables: [], rules: [] }
   logic.self = logic
   assert.throws(() => logicDiagnostic(logic, []), TypeError)

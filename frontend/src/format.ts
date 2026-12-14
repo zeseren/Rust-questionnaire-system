@@ -48,12 +48,32 @@ export function localInput(value: string | null): string {
 export function toTimestamp(value: string): string | null {
   return value ? `${value}:00+08:00` : null
 }
-/** 清洗渠道参数：去首尾空白，校验 1..=32 个 Unicode 标量值且不含控制字符，非法返回 null。 */
+const DIRECT_CHANNEL = '__direct__'
+/** TS 的 `Array.isArray` 会把 unknown 收窄为 `any[]`；经此守卫保留 `unknown[]`，避免隐式 any 扩散。 */
+export function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value)
+}
+function hasLoneSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1
+        continue
+      }
+      return true
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true
+  }
+  return false
+}
+/** 清洗渠道参数：去首尾空白，拒绝保留直达标记、孤立代理项与控制字符，校验 1..=32 个 Unicode 标量值。 */
 export function sanitizeChannel(raw: unknown): string | null {
-  const candidate = Array.isArray(raw) ? raw.find((item) => typeof item === 'string') : raw
-  if (typeof candidate !== 'string') return null
+  const candidate = isUnknownArray(raw) ? raw.find((item) => typeof item === 'string') : raw
+  if (typeof candidate !== 'string' || hasLoneSurrogate(candidate)) return null
   const trimmed = candidate.trim()
-  if (!trimmed) return null
+  if (!trimmed || trimmed === DIRECT_CHANNEL) return null
   if (/\p{Cc}/u.test(trimmed)) return null
   if ([...trimmed].length > 32) return null
   return trimmed

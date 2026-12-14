@@ -524,7 +524,9 @@ pub(crate) fn compute_cross_tab(
 
 /// 计算单组有限浮点样本的均值、样本标准差（分母 `n - 1`）、中位数与最值。
 ///
-/// 使用 Welford 在线算法避免大均值下平方和相减的数值抵消。
+/// 先排序并用 `f64::midpoint` 计算中位数；以已有中位样本为中心（偏差溢出时退回安全中心 `0`），
+/// 按最大绝对偏差归一化后两遍计算均值与方差，避免大偏置与极端量级下的溢出/下溢和灾难性抵消。
+/// 真实标准差超出 `f64` 可表示范围时以 `None` 表示不可用。
 pub(crate) fn numeric_summary(values: &mut [f64]) -> CrossTabNumericSummary {
     let n = values.len();
     if n == 0 {
@@ -537,28 +539,48 @@ pub(crate) fn numeric_summary(values: &mut [f64]) -> CrossTabNumericSummary {
             max: None,
         };
     }
-    let mut mean = 0.0_f64;
-    let mut m2 = 0.0_f64;
-    for (idx, &x) in values.iter().enumerate() {
-        let k = (idx + 1) as f64;
-        let delta = x - mean;
-        mean += delta / k;
-        let delta2 = x - mean;
-        m2 += delta * delta2;
-    }
-    let std_dev = if n >= 2 {
-        Some((m2 / (n - 1) as f64).max(0.0).sqrt())
-    } else {
-        None
-    };
     values.sort_by(f64::total_cmp);
     let min = values[0];
     let max = values[n - 1];
     let median = if n % 2 == 1 {
         values[n / 2]
     } else {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
+        f64::midpoint(values[n / 2 - 1], values[n / 2])
     };
+
+    let mut center = values[n / 2];
+    if values.iter().any(|&value| !(value - center).is_finite()) {
+        center = 0.0;
+    }
+    let scale = values
+        .iter()
+        .map(|&value| (value - center).abs())
+        .fold(0.0_f64, f64::max);
+
+    let (mean, std_dev) = if scale == 0.0 {
+        (center, (n >= 2).then_some(0.0))
+    } else {
+        let mut deviation_sum = 0.0_f64;
+        for &value in values.iter() {
+            deviation_sum += (value - center) / scale;
+        }
+        let normalized_mean = deviation_sum / n as f64;
+        let mean = center + normalized_mean * scale;
+        let std_dev = if n >= 2 {
+            let mut sum_squared_deviations = 0.0_f64;
+            for &value in values.iter() {
+                let deviation = (value - center) / scale - normalized_mean;
+                sum_squared_deviations += deviation * deviation;
+            }
+            let normalized_std_dev = (sum_squared_deviations / (n - 1) as f64).max(0.0).sqrt();
+            let std_dev = normalized_std_dev * scale;
+            std_dev.is_finite().then_some(std_dev)
+        } else {
+            None
+        };
+        (mean, std_dev)
+    };
+
     CrossTabNumericSummary {
         count: n as u64,
         mean: Some(mean),

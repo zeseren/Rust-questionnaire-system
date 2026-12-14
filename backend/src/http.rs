@@ -68,30 +68,34 @@ impl<T: DeserializeOwned + Send> FromRequestParts<AppState> for ApiPath<T> {
 #[derive(Debug, Default, Deserialize, IntoParams, ToSchema)]
 pub(crate) struct Pagination {
     /// 页码，从 1 开始。
-    #[serde(default, deserialize_with = "optional_u64")]
+    #[serde(default, deserialize_with = "optional_decimal")]
     pub(crate) page: Option<u64>,
     /// 每页 1..=100 条，默认 20。
-    #[serde(default, deserialize_with = "optional_u64")]
+    #[serde(default, deserialize_with = "optional_decimal")]
     pub(crate) page_size: Option<u64>,
 }
 
 // 查询 DTO 用 flatten 嵌入 Pagination 时，Serde 先把值缓冲成字符串，
 // 不再经过 serde_urlencoded 的数字解析；因此这里同时接受数字和十进制字符串。
-fn optional_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+pub(crate) fn optional_decimal<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + std::str::FromStr,
+{
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Decimal {
-        Number(u64),
+    enum Decimal<T> {
+        Number(T),
         Text(String),
     }
 
-    match Option::<Decimal>::deserialize(deserializer)? {
+    match Option::<Decimal<T>>::deserialize(deserializer)? {
         None => Ok(None),
         Some(Decimal::Number(value)) => Ok(Some(value)),
         Some(Decimal::Text(text)) => text
             .parse()
             .map(Some)
-            .map_err(|_| de::Error::custom("分页参数必须是非负整数")),
+            .map_err(|_| de::Error::custom("查询参数必须是非负整数")),
     }
 }
 

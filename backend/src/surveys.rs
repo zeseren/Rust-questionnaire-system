@@ -68,12 +68,12 @@ pub(crate) const MAX_RESPONSES_LIMIT: i32 = 1_000_000;
 pub(crate) struct CollectionSettings {
     /// 首次发布前必须选定；发布后只能传原模式，不能更换。
     pub mode: Option<FillingMode>,
-    /// 定时开放时间（RFC 3339），服务端按 UTC 比较；必须早于截止时间。
-    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    /// 定时开放时间（RFC 3339），服务端按 UTC 微秒比较；必须早于截止时间。
+    #[serde(default, deserialize_with = "deserialize_collection_time")]
     #[schema(value_type = Option<DateTime<Utc>>)]
     pub open_at: Option<Option<DateTime<Utc>>>,
-    /// RFC 3339 时间，服务端按 UTC 比较；到期后调整不会自动恢复回收。
-    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    /// RFC 3339 时间，服务端按 UTC 微秒比较；到期后调整不会自动恢复回收。
+    #[serde(default, deserialize_with = "deserialize_collection_time")]
     #[schema(value_type = Option<DateTime<Utc>>)]
     pub deadline: Option<Option<DateTime<Utc>>>,
     /// 有效回收份数上限（1..=1_000_000）；仅统计 complete 样本，null 表示不限份数。
@@ -93,6 +93,19 @@ where
     D: Deserializer<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+// 在合并已有字段、比较窗口和写库前，统一截断到 PostgreSQL 的微秒精度。
+fn deserialize_collection_time<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<DateTime<Utc>>>, D::Error> {
+    Option::<DateTime<Utc>>::deserialize(deserializer)?
+        .map(|time| {
+            DateTime::from_timestamp_micros(time.timestamp_micros())
+                .ok_or_else(|| serde::de::Error::custom("回收时间超出有效范围"))
+        })
+        .transpose()
+        .map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +221,7 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(resume))
         .routes(routes!(archive))
         .routes(routes!(versions))
+        .routes(routes!(published_title))
         .routes(routes!(counts))
 }
 
@@ -592,6 +606,40 @@ async fn archive(
     Ok(Json(
         change_status(&state, user.id, id, CollectionAction::Archive).await?,
     ))
+}
+
+#[derive(Serialize, ToSchema, FromQueryResult)]
+struct PublishedTitle {
+    title: String,
+}
+
+/// 为分享海报读取本人问卷当前发布版本的标题，关闭或尚未开放时同样可用。
+#[utoipa::path(
+    get, path = "/api/surveys/{id}/published-title", tag = "问卷管理", security(("cookieAuth" = [])),
+    params(("id" = Uuid, Path, description = "本人问卷 ID")),
+    responses(
+        (status = 200, description = "当前发布标题", body = PublishedTitle),
+        (status = 401, description = "未登录或账号不可用", body = ErrorResponse),
+        (status = 404, description = "问卷未发布、不存在或不属于当前用户", body = ErrorResponse)
+    )
+)]
+async fn published_title(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<Json<PublishedTitle>> {
+    let query = Statement::from_sql_and_values(
+        state.db.get_database_backend(),
+        "SELECT v.document ->> 'title' AS title FROM surveys s \
+         JOIN versions v ON v.survey_id = s.id AND v.id = s.current_version_id \
+         WHERE s.id = $1 AND s.owner_id = $2",
+        [id.into(), user.id.into()],
+    );
+    PublishedTitle::find_by_statement(query)
+        .one(&state.db)
+        .await?
+        .map(Json)
+        .ok_or_else(AppError::not_found)
 }
 
 /// 分页列出本人问卷的发布版本

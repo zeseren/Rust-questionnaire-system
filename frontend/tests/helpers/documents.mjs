@@ -1,5 +1,15 @@
 //! 固定身份的问卷构造器：单元测试不依赖随机 UUID，断言可以直接引用常量。
 
+/** @typedef {import('../../src/types.ts').Choice} Choice */
+/** @typedef {import('../../src/types.ts').Question} Question */
+/** @typedef {import('../../src/types.ts').SurveyDocument} SurveyDocument */
+/** @typedef {Question & { type: 'single_choice'; options: Choice[] }} SingleChoiceQuestion */
+/** @typedef {Question & { type: 'multiple_choice'; options: Choice[]; min_choices: number; max_choices: number }} MultipleChoiceQuestion */
+/** @typedef {Question & { type: 'text'; max_length: number }} TextQuestion */
+/** @typedef {Question & { type: 'textarea'; max_length: number }} TextareaQuestion */
+/** @typedef {Question & { type: 'number'; integer: boolean; min: number | null; max: number | null }} NumberQuestion */
+/** @typedef {Question & { type: 'rating'; min: number; max: number; min_label: string; max_label: string }} RatingQuestion */
+
 /** 全部为合法的 v4 UUID，同一构造器多次调用复用同一身份。 */
 const FIXED_IDS = Object.freeze({
   question: Object.freeze({
@@ -18,11 +28,26 @@ const FIXED_IDS = Object.freeze({
   }),
 })
 
-/** 全部题目共用的身份、文案与必答字段；`fields` 为题型专属字段，`overrides` 最后合并。 */
+/**
+ * 全部题目共用的身份、文案与必答字段；`fields` 为题型专属字段，`overrides` 最后合并。
+ * @template {Question['type']} T
+ * @template {object} F
+ * @template {object} O
+ * @param {string} id
+ * @param {string} title
+ * @param {T} type
+ * @param {F} fields
+ * @param {O} overrides
+ * @returns {{ id: string; title: string; required: boolean; type: T } & F & O}
+ */
 function fixedQuestion(id, title, type, fields, overrides) {
   return { id, title, required: true, type, ...fields, ...overrides }
 }
 
+/**
+ * @param {Partial<SingleChoiceQuestion>} [overrides]
+ * @returns {SingleChoiceQuestion}
+ */
 export function singleChoiceQuestion(overrides = {}) {
   return fixedQuestion(
     FIXED_IDS.question.single_choice,
@@ -38,6 +63,10 @@ export function singleChoiceQuestion(overrides = {}) {
   )
 }
 
+/**
+ * @param {Partial<MultipleChoiceQuestion>} [overrides]
+ * @returns {MultipleChoiceQuestion}
+ */
 export function multipleChoiceQuestion(overrides = {}) {
   return fixedQuestion(
     FIXED_IDS.question.multiple_choice,
@@ -55,10 +84,18 @@ export function multipleChoiceQuestion(overrides = {}) {
   )
 }
 
+/**
+ * @param {Partial<TextQuestion>} [overrides]
+ * @returns {TextQuestion}
+ */
 export function textQuestion(overrides = {}) {
   return fixedQuestion(FIXED_IDS.question.text, '单行文本', 'text', { max_length: 200 }, overrides)
 }
 
+/**
+ * @param {Partial<TextareaQuestion>} [overrides]
+ * @returns {TextareaQuestion}
+ */
 export function textareaQuestion(overrides = {}) {
   return fixedQuestion(
     FIXED_IDS.question.textarea,
@@ -71,6 +108,10 @@ export function textareaQuestion(overrides = {}) {
   )
 }
 
+/**
+ * @param {Partial<NumberQuestion>} [overrides]
+ * @returns {NumberQuestion}
+ */
 export function numberQuestion(overrides = {}) {
   return fixedQuestion(
     FIXED_IDS.question.number,
@@ -85,6 +126,10 @@ export function numberQuestion(overrides = {}) {
   )
 }
 
+/**
+ * @param {Partial<RatingQuestion>} [overrides]
+ * @returns {RatingQuestion}
+ */
 export function ratingQuestion(overrides = {}) {
   return fixedQuestion(
     FIXED_IDS.question.rating,
@@ -100,7 +145,12 @@ export function ratingQuestion(overrides = {}) {
   )
 }
 
-/** 最小合法问卷：只固定与逻辑无关的文案字段。 */
+/**
+ * 最小合法问卷：只固定与逻辑无关的文案字段。
+ * @param {Question[]} questions
+ * @param {Partial<SurveyDocument>} [overrides]
+ * @returns {SurveyDocument}
+ */
 export function surveyDocument(questions, overrides = {}) {
   return {
     title: '测试问卷',

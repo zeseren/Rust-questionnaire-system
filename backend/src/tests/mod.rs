@@ -9,13 +9,16 @@
 //! | `surveys_and_submissions` | 状态机、回收资格与公开提交契约 |
 //! | `reports` | 时间范围、持久化三态、统计聚合、耗时过滤与 CSV |
 //! | `stats_math` | 双题交叉列联表、三态剔除、分组数值与 Pearson 卡方精度 |
+//! | `pg_integration` | `TEST_DATABASE_URL` 门控的 PostgreSQL 隔离 schema 契约与 HTTP 提交并发 |
 //!
-//! 所有用例纯内存运行，不需要 PostgreSQL；需要协议层行为时用 `support::send_raw_http`
-//! 走真实的 TCP 与 `axum::serve`。
+//! 除 `pg_integration` 在设置 `TEST_DATABASE_URL` 时连接真实 PostgreSQL 并为每个用例
+//! 创建独立 UUID schema 外，其余用例纯内存运行，不需要 PostgreSQL；需要协议层行为时用
+//! `support::send_raw_http` 走真实的 TCP 与 `axum::serve`。
 
 mod auth_and_admin;
 mod config;
 mod error_and_http;
+mod pg_integration;
 mod reports;
 mod security_and_router;
 mod stats_math;

@@ -1060,10 +1060,12 @@
 .qr-poster-stage {
   display: flex;
   justify-content: center;
+  min-width: 0;
 }
 .qr-poster-card {
   width: 100%;
   max-width: 300px;
+  min-width: 0;
   padding: 10px;
   background: #f5f2eb;
   background-image:
@@ -1078,6 +1080,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+  min-width: 0;
   gap: 10px;
   padding: 18px 16px 16px;
   border: 1px solid #cbc4b5;
@@ -1094,6 +1097,12 @@
   border-bottom: 1px solid #e2ddd2;
 }
 .qr-poster-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
   font-family: var(--font-serif);
   font-size: 17px;
   font-weight: 700;
@@ -1102,48 +1111,32 @@
   overflow-wrap: anywhere;
 }
 .qr-poster-channel {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 9px;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 9px;
   color: #294c7a;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: #e7eef7;
   border: 1px solid #b9cde6;
   border-radius: var(--radius-xs);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .qr-code-frame {
-  position: relative;
-  width: 196px;
-  height: 196px;
+  flex: none;
   padding: 6px;
   background: #fdfcfa;
   border: 1px solid #cbc4b5;
 }
 .qr-code-svg {
-  width: 100%;
-  height: 100%;
-}
-.qr-seal {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  background: #c84b31;
-  color: #fdfcfa;
-  font-family: var(--font-serif);
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1;
-  border: 2.5px solid #fdfcfa;
-  box-shadow: 0 0 0 1px rgba(24, 23, 21, 0.14);
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
 }
 .qr-error-box {
   padding: 16px 12px;
@@ -1153,17 +1146,25 @@
   border-radius: var(--radius-sm);
 }
 .qr-poster-meta {
+  flex: none;
   display: grid;
   gap: 4px;
+  min-width: 0;
+  width: 100%;
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: #57534d;
+  overflow-wrap: anywhere;
+}
+.qr-poster-meta p {
+  min-width: 0;
 }
 .qr-poster-meta .is-accent {
   color: #c84b31;
   font-weight: 600;
 }
 .qr-poster-foot {
+  flex: none;
   width: 100%;
   margin-top: 2px;
   padding-top: 8px;

@@ -3,7 +3,7 @@
 <!-- [主提交通道在哪] 页头「新建问卷」是唯一主按钮；空态按钮降级为次级，创建弹窗内右侧单独承载「创建草稿」。 -->
 <!-- 列表和状态总数来自 API，不用示例答卷数填充界面。 -->
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, message, query } from '../api'
 import { useResource } from '../resource'
@@ -26,6 +26,7 @@ import {
   transitionSurvey,
   type CardAction,
 } from '../survey-actions'
+import { fetchPublishedTitle } from '../published-title'
 import '../editor.css'
 const route = useRoute()
 const router = useRouter()
@@ -142,6 +143,28 @@ async function performAction() {
   }
 }
 const qrTarget = ref<SurveySummary | null>(null)
+const qrTitle = ref('')
+let qrRequest = 0
+async function openQr(survey: SurveySummary) {
+  const request = ++qrRequest
+  actionError.value = ''
+  try {
+    const publishedTitle = await fetchPublishedTitle(survey.id)
+    if (request !== qrRequest) return
+    qrTitle.value = publishedTitle
+    qrTarget.value = survey
+  } catch (reason) {
+    if (request !== qrRequest) return
+    actionError.value = message(reason)
+  }
+}
+function closeQr() {
+  qrTarget.value = null
+  qrTitle.value = ''
+}
+onBeforeUnmount(() => {
+  qrRequest += 1
+})
 function scheduleNote(survey: SurveySummary) {
   if (survey.open_at && survey.deadline)
     return `${dateTime(survey.open_at)} 开放 · ${dateTime(survey.deadline)} 截止`
@@ -362,7 +385,7 @@ async function copySurveyLink(survey: SurveySummary) {
               v-if="survey.current_version_id"
               type="button"
               class="text-button"
-              @click="qrTarget = survey"
+              @click="openQr(survey)"
             >
               <Icon name="qr" />
               二维码
@@ -485,12 +508,12 @@ async function copySurveyLink(survey: SurveySummary) {
   <QrShareModal
     v-if="qrTarget"
     :survey-id="qrTarget.id"
-    :title="qrTarget.title"
+    :title="qrTitle"
     :open-at="qrTarget.open_at"
     :deadline="qrTarget.deadline"
     :has-access-code="qrTarget.has_access_code"
     :max-responses="qrTarget.max_responses"
     :complete-count="qrTarget.complete_count"
-    @close="qrTarget = null"
+    @close="closeQr"
   />
 </template>

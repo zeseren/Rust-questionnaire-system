@@ -14,7 +14,7 @@ use crate::logic::{
     error,
 };
 use crate::logic_document::{CompiledDocumentLogic, rewrite};
-use crate::piping::CompiledPiping;
+use crate::piping::{CompiledPiping, RenderedQuestions, Renderer};
 
 /// 流程节点总数上限。
 const MAX_FLOW_NODES: usize = 256;
@@ -191,6 +191,7 @@ pub(crate) enum Node {
         next: usize,
     },
     Branch {
+        id: Uuid,
         guards: Vec<(CompiledExpression, usize)>,
         otherwise: usize,
     },
@@ -459,10 +460,11 @@ pub(crate) fn compile_flow(
                 }
             }
             FlowNode::Branch {
+                id,
                 branches,
                 otherwise,
-                ..
             } => Node::Branch {
+                id: *id,
                 guards: compile_guards(branches, index, logic, context, &structure)?,
                 otherwise: structure.indices[otherwise],
             },
@@ -520,6 +522,9 @@ pub enum FlowEvent {
 #[derive(Debug, Default)]
 struct Projection {
     path: Vec<usize>,
+    branch_exits: BTreeMap<Uuid, usize>,
+    rendered: RenderedQuestions,
+    piping_error: Option<LogicError>,
     visible: Vec<Uuid>,
     required: Vec<Uuid>,
     answers: BTreeMap<Uuid, Value>,
@@ -560,6 +565,10 @@ pub struct FlowSnapshot<'a> {
     pub history: Vec<Uuid>,
     /// 根据当前答案推导出的页面及结束节点路径。
     pub path: Vec<Uuid>,
+    /// 实际选中的分支出口下标，从零开始，默认出口等于条件数。
+    pub branch_exits: &'a BTreeMap<Uuid, usize>,
+    /// 题面插值失败的位置和说明，改答后重新求值。
+    pub piping_error: Option<&'a LogicError>,
     /// 当前路径上的可见题目。
     pub visible: &'a [Uuid],
     /// 当前可见且必填的题目，包含动态必填。
@@ -575,11 +584,11 @@ pub struct FlowSnapshot<'a> {
     /// 最近一次改答清除的题目身份。
     pub cleared: &'a [Uuid],
     /// 含动态插值模板的可见题目渲染后标题；无模板题目不写入。
-    pub rendered_titles: BTreeMap<Uuid, String>,
+    pub rendered_titles: &'a BTreeMap<Uuid, String>,
     /// 含动态插值模板的可见题目渲染后说明；无模板题目不写入。
-    pub rendered_descriptions: BTreeMap<Uuid, String>,
+    pub rendered_descriptions: &'a BTreeMap<Uuid, String>,
     /// 抵达终点时经动态插值后的最终结束语（含回退到 `Document.thank_you` 的结果）；未抵达终点时为 `None`。
-    pub rendered_end_message: Option<String>,
+    pub rendered_end_message: Option<&'a str>,
 }
 
 /// 某题在最终有效路径上的适用性；跳过与可选未答不可混用。
@@ -605,7 +614,7 @@ pub struct EvaluatedResponse {
     pub path: Vec<Uuid>,
     /// 路径终点：正常完成或筛选结束；筛选结束同样可以持久化为正式记录。
     pub outcome: FlowOutcome,
-    /// 抵达结束节点时的自定义结束语；未配置时为 `None`。
+    /// 渲染后的节点文案或完成时的问卷结束语；两者均为空时由回执使用系统默认文案。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_message: Option<String>,
 }
@@ -787,13 +796,9 @@ impl CompiledPlan {
         let checked = self.check_projection(document, &projection, inputs)?;
         let question_states =
             Self::question_states(&document.questions, &projection, &checked.visible);
-        let end_message = self.render_evaluated_end_message(
-            document,
-            checked.end_index,
-            checked.outcome,
-            checked.end_message,
-            &projection.answers,
-        );
+        let end_message = self
+            .renderer(document, &projection.answers, &mut BTreeMap::new())
+            .render_end(checked.end_index, checked.outcome, checked.end_message)?;
         Ok(EvaluatedResponse {
             answers: projection.answers,
             question_states,
@@ -814,6 +819,9 @@ impl CompiledPlan {
             if let Some(failure) = projection.answer_error(question.id) {
                 return Err(failure);
             }
+        }
+        if let Some(failure) = &projection.piping_error {
+            return Err(error(failure.code, &failure.path, failure.question_id));
         }
         if let Some(code) = projection.route_error {
             return Err(error(code, "$.route", None));
@@ -850,107 +858,20 @@ impl CompiledPlan {
         })
     }
 
-    /// 渲染提交求值结果的最终结束语。
-    ///
-    /// - 节点配置了非空 `message` 时优先渲染节点模板（无模板时原样返回）；
-    /// - 否则在 `Complete` 终点下，若问卷级 `Document.thank_you` 含插值模板，返回插值结果供回执展示；
-    /// - 若无节点文案且 `thank_you` 不含模板，保持 `None` 以与无模板提交契约及服务端回退逻辑一致。
-    fn render_evaluated_end_message(
-        &self,
-        document: &Document,
-        end_index: usize,
-        outcome: FlowOutcome,
-        raw_end_message: Option<&str>,
-        answers: &BTreeMap<Uuid, Value>,
-    ) -> Option<String> {
-        let mut variables = BTreeMap::new();
-        if let Some(raw) = raw_end_message.filter(|text| !text.is_empty()) {
-            return Some(
-                self.piping
-                    .render_end_message(
-                        end_index,
-                        &document.questions,
-                        &self.questions,
-                        &self.logic,
-                        answers,
-                        &mut variables,
-                    )
-                    .unwrap_or_else(|| raw.to_owned()),
-            );
+    fn renderer<'a>(
+        &'a self,
+        document: &'a Document,
+        answers: &'a BTreeMap<Uuid, Value>,
+        variables: &'a mut BTreeMap<Uuid, LogicValue>,
+    ) -> Renderer<'a> {
+        Renderer {
+            piping: &self.piping,
+            document,
+            indices: &self.questions,
+            logic: &self.logic,
+            answers,
+            variables,
         }
-        if outcome == FlowOutcome::Complete {
-            return self.piping.render_thank_you(
-                &document.questions,
-                &self.questions,
-                &self.logic,
-                answers,
-                &mut variables,
-            );
-        }
-        None
-    }
-
-    /// 渲染会话快照的稀疏动态题干、说明与抵达终点时的最终结束语。
-    fn render_snapshot_piping(
-        &self,
-        document: &Document,
-        current: usize,
-        visible: &[Uuid],
-        answers: &BTreeMap<Uuid, Value>,
-    ) -> (
-        BTreeMap<Uuid, String>,
-        BTreeMap<Uuid, String>,
-        Option<String>,
-    ) {
-        let mut variables = BTreeMap::new();
-        let (rendered_titles, rendered_descriptions) = if self.piping.is_empty() {
-            (BTreeMap::new(), BTreeMap::new())
-        } else {
-            self.piping.render_visible_questions(
-                &document.questions,
-                &self.questions,
-                &self.logic,
-                visible,
-                answers,
-                &mut variables,
-            )
-        };
-        let rendered_end_message = match &self.flow.nodes[current] {
-            Node::End {
-                outcome, message, ..
-            } => {
-                if let Some(raw) = message.as_deref().filter(|text| !text.is_empty()) {
-                    Some(
-                        self.piping
-                            .render_end_message(
-                                current,
-                                &document.questions,
-                                &self.questions,
-                                &self.logic,
-                                answers,
-                                &mut variables,
-                            )
-                            .unwrap_or_else(|| raw.to_owned()),
-                    )
-                } else if *outcome == FlowOutcome::Complete && !document.thank_you.is_empty() {
-                    Some(
-                        self.piping
-                            .render_thank_you(
-                                &document.questions,
-                                &self.questions,
-                                &self.logic,
-                                answers,
-                                &mut variables,
-                            )
-                            .unwrap_or_else(|| document.thank_you.clone()),
-                    )
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        (rendered_titles, rendered_descriptions, rendered_end_message)
     }
 
     fn question_states(
@@ -996,20 +917,30 @@ impl CompiledPlan {
                     }
                     current = *next;
                 }
-                Node::Branch { guards, otherwise } => {
-                    let Some(target) =
+                Node::Branch {
+                    id,
+                    guards,
+                    otherwise,
+                } => {
+                    let Some((exit, target)) =
                         self.project_branch(guards, *otherwise, &mut result, &mut variables)
                     else {
-                        return result;
+                        break;
                     };
+                    result.branch_exits.insert(*id, exit);
                     current = target;
                 }
                 Node::End { .. } => {
                     result.path.push(current);
-                    return result;
+                    break;
                 }
             }
         }
+        result.piping_error = self
+            .renderer(document, &result.answers, &mut variables)
+            .render_questions(&result.visible, &mut result.rendered)
+            .err();
+        result
     }
 
     /// 处理单题：可见性、动态必填、答案规范化与自定义校验。
@@ -1114,13 +1045,13 @@ impl CompiledPlan {
         otherwise: usize,
         result: &mut Projection,
         variables: &mut BTreeMap<Uuid, LogicValue>,
-    ) -> Option<usize> {
-        for (guard, next) in guards {
+    ) -> Option<(usize, usize)> {
+        for (index, (guard, next)) in guards.iter().enumerate() {
             match self
                 .logic
                 .evaluate_expression(guard, &result.answers, variables)
             {
-                Ok(LogicValue::Boolean(true)) => return Some(*next),
+                Ok(LogicValue::Boolean(true)) => return Some((index, *next)),
                 Ok(LogicValue::Boolean(false)) => {}
                 Ok(_) => {
                     result.route_error = Some(LogicErrorCode::UnknownCondition);
@@ -1132,7 +1063,7 @@ impl CompiledPlan {
                 }
             }
         }
-        Some(otherwise)
+        Some((guards.len(), otherwise))
     }
 }
 
@@ -1143,6 +1074,7 @@ pub struct FlowSession {
     inputs: BTreeMap<Uuid, Value>,
     history: Vec<usize>,
     projection: Projection,
+    rendered_end_message: Option<String>,
     cleared: Vec<Uuid>,
 }
 
@@ -1169,6 +1101,7 @@ impl FlowSession {
             inputs: BTreeMap::new(),
             history: vec![0],
             projection,
+            rendered_end_message: None,
             cleared: Vec::new(),
         })
     }
@@ -1191,19 +1124,14 @@ impl FlowSession {
             } => (Some(*outcome), message.as_deref()),
             _ => (None, None),
         };
-        let (rendered_titles, rendered_descriptions, rendered_end_message) =
-            self.evaluator.plan.render_snapshot_piping(
-                &self.evaluator.document,
-                current,
-                &self.projection.visible,
-                &self.projection.answers,
-            );
         FlowSnapshot {
             current_node: self.evaluator.plan.flow.id(current),
             outcome,
             end_message,
             history: self.evaluator.plan.flow.ids(&self.history),
             path: self.evaluator.plan.flow.ids(&self.projection.path),
+            branch_exits: &self.projection.branch_exits,
+            piping_error: self.projection.piping_error.as_ref(),
             visible: &self.projection.visible,
             required: &self.projection.required,
             answers: &self.projection.answers,
@@ -1211,9 +1139,9 @@ impl FlowSession {
             error_messages: &self.projection.error_messages,
             route_error: self.projection.route_error,
             cleared: &self.cleared,
-            rendered_titles,
-            rendered_descriptions,
-            rendered_end_message,
+            rendered_titles: &self.projection.rendered.titles,
+            rendered_descriptions: &self.projection.rendered.descriptions,
+            rendered_end_message: self.rendered_end_message.as_deref(),
         }
     }
 
@@ -1263,6 +1191,7 @@ impl FlowSession {
                     return Err(invalid());
                 }
                 self.history.pop();
+                self.rendered_end_message = None;
                 self.cleared.clear();
             }
             FlowEvent::Next => {
@@ -1305,6 +1234,34 @@ impl FlowSession {
                         None,
                     ));
                 };
+                if let Some(failure) = &self.projection.piping_error {
+                    let blocked = match &self.evaluator.plan.flow.nodes[next] {
+                        Node::Page {
+                            questions: upcoming,
+                            ..
+                        } => failure
+                            .question_id
+                            .is_some_and(|id| questions.contains(&id) || upcoming.contains(&id)),
+                        _ => true,
+                    };
+                    if blocked {
+                        return Err(error(failure.code, &failure.path, failure.question_id));
+                    }
+                }
+                if let Node::End {
+                    outcome, message, ..
+                } = &self.evaluator.plan.flow.nodes[next]
+                {
+                    self.rendered_end_message = self
+                        .evaluator
+                        .plan
+                        .renderer(
+                            &self.evaluator.document,
+                            &self.projection.answers,
+                            &mut BTreeMap::new(),
+                        )
+                        .render_end(next, *outcome, message.as_deref())?;
+                }
                 self.history.push(next);
                 self.cleared.clear();
             }

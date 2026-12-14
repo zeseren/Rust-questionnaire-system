@@ -213,7 +213,8 @@ $Stats | Select-Object version_number, total_count, timezone
 | 问卷 | `GET` / `DELETE` | `/api/surveys/{id}` | 获取问卷详情与草稿 / 删除从未发布的草稿 |
 | 问卷 | `PUT` / `GET` | `/api/surveys/{id}/draft`、`/api/surveys/{id}/preview` | 保存草稿（校验 `revision`）/ 预览已保存草稿与发布校验结果 |
 | 问卷 | `POST` | `/api/surveys/{id}/copy`、`/api/surveys/{id}/publish` | 复制为全新草稿 / 发布指定 `revision` 为不可变版本 |
-| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 三态增量更新 `mode`、`open_at`、`deadline`、`max_responses` 与 `access_code`（仅存摘要） |
+| 问卷 | `GET` | `/api/surveys/{id}/published-title` | 读取本人当前发布版本的海报标题，未发布时返回 404 |
+| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 只提交改动的字段。`mode` 首次发布后冻结，`open_at`、`deadline`、`max_responses` 与 `access_code` 可传 null 清空。时间截断到微秒 |
 | 问卷 | `POST` | `/api/surveys/{id}/close`、`.../resume`、`.../archive` | 关闭回收 / 显式恢复回收（校验未到期且未满额）/ 不可撤销归档 |
 | 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、支持 `channel`/`min_duration_seconds`/`outcome` 筛选的答卷分页、含原版本题面/渠道/耗时的答卷详情 |
 | 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/耗时摘要/趋势/渠道/逐题统计、支持废卷过滤的文本题分页回答、含 `channel` 与 `duration_ms` 列的 UTF-8 CSV 导出 |
@@ -261,7 +262,7 @@ $Stats | Select-Object version_number, total_count, timezone
 | `backend/src/tests/surveys_and_submissions.rs` | 纯策略与契约：有效状态计算、实体枚举与 `schema.sql` 对齐、回收资格优先级、定时开放/满额/口令校验、乐观锁与状态转移矩阵、模式冻结、UUIDv4/UUIDv7 幂等键、渠道与耗时（`duration_ms`）校验及提交载荷哈希 |
 | `backend/src/tests/stats_math.rs` | 纯数学交叉分析单元测试：教材卡方真值表（误差 `< 1e-9`）、Cochran 低期望预警边界、三态跳过剔除恒等式、零边缘行列剔除、Welford 分组数值统计与多选/数字题禁卡方说明 |
 | `backend/src/tests/reports.rs` | 三态统计恒等式、完成/甄别率、`min_duration_seconds` 废卷过滤与耗时摘要、双序列趋势、渠道聚合与 `__direct__` 筛选、交叉表 JSON/CSV/OpenAPI 边界及防公式注入 CSV（含 `channel` 与 `duration_ms` 列） |
-| `backend/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 集成测试：自动迁移、字面标题筛选、`duration_ms` 约束与持久化、`login_once` + `screen_out` 唯一约束及高并发抢名额零超发（`max_responses` 与满额自动关闭） |
+| `backend/src/tests/pg_integration.rs` | 设置 `TEST_DATABASE_URL` 后，在独立 schema 中验证 PostgreSQL 18 的标题筛选、耗时约束、限次唯一性及真实 HTTP 并发抢名额、满额关闭和回执重放。测试账号需要创建 schema 的权限 |
 
 编写约定：单元测试只验证本模块不变量，跨模块语义放进 `logic-core/tests/` 的契约集成测试，服务端真实 HTTP 路由与中间件行为在 `backend/src/tests/` 断言，避免同一路径被多层重复覆盖。
 

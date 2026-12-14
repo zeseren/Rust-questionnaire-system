@@ -3,7 +3,7 @@
 <!-- [主提交通道在哪] 本组件不设主按钮，工具栏仅提供「适应画布 / 100%」缩放切换。 -->
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue'
-import { buildFlowGraph } from '../flow-graph'
+import { applyFlowGraphStatus, buildFlowGraphLayout } from '../flow-graph'
 import type {
   FlowGraphDirection,
   FlowGraphEdge,
@@ -36,13 +36,19 @@ const emit = defineEmits<{ select: [id: string] }>()
 const zoomMode = ref<'fit' | 'actual'>('fit')
 const svgScopeId = useId()
 
+// 静态布局只依赖流程结构；改答或聚焦只叠加状态，避免每次触发全量重排。
+const staticLayout = computed(() =>
+  buildFlowGraphLayout(props.flow, props.questions, {
+    aliases: props.aliases,
+    direction: props.direction,
+  }),
+)
+
 const graph = computed(() =>
-  buildFlowGraph(props.flow, props.questions, {
+  applyFlowGraphStatus(staticLayout.value, {
     errorNodeIds: props.errorNodeIds,
     snapshot: props.snapshot,
     activeNodeId: props.activeNodeId,
-    aliases: props.aliases,
-    direction: props.direction,
   }),
 )
 

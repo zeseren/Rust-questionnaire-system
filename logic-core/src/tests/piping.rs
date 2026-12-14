@@ -422,6 +422,171 @@ fn piping_dominance_checks_merge_pages_end_nodes_and_thank_you_intersection() {
         .expect("仅剩晚终点回退 thank_you 时 q2 在支配集中应通过");
 }
 
+/// 单字段和全部题面累计展开均须受限，未达预算仍可正常访问。
+#[test]
+fn piping_bounds_single_fields_and_total_rendered_bytes() {
+    let label = "校".repeat(500);
+    let source = 多选题(1, "课程", &[(101, &label), (102, &label)]);
+    let answers = || {
+        vec![Answer {
+            question_id: id(1),
+            value: json!([id(101), id(102)]),
+        }]
+    };
+    // 43 次展开为 129129 字节，44 次为 132132 字节。
+    let mut doc = 文档(vec![source], &"{{q1}}".repeat(43), None);
+    let evaluate = |doc: &Document| {
+        crate::domain::FlowEvaluator::new(doc)
+            .unwrap()
+            .evaluate_answers(answers())
+    };
+    assert_eq!(evaluate(&doc).unwrap().end_message.unwrap().len(), 129_129);
+    doc.thank_you.push_str("{{q1}}");
+    let err = evaluate(&doc).unwrap_err();
+    assert_eq!(err.code, LogicErrorCode::LimitExceeded);
+    assert_eq!(err.path, "$.thank_you");
+    doc.thank_you.clear();
+    for index in 2..=9 {
+        doc.questions.push(文本题(index, &"{{q1}}".repeat(43), ""));
+    }
+    let err = evaluate(&doc).unwrap_err();
+    assert_eq!(err.code, LogicErrorCode::LimitExceeded);
+    assert_eq!(err.path, "$.questions[8].title");
+    assert_eq!(err.question_id, Some(id(9)));
+}
+
+/// 运行时错误保留变量的精确路径，失败前进不得修改历史；缺失值仍走兜底。
+#[test]
+fn piping_distinguishes_missing_values_from_arithmetic_errors() {
+    let logic = DocumentLogic {
+        dsl_version: 版本(),
+        semantics_version: 版本(),
+        rules: Vec::new(),
+        flow: None,
+        aliases: BTreeMap::new(),
+        variables: vec![ComputedVariable {
+            id: id(2001),
+            value_type: LogicValueType::Number,
+            expression: json!({"op":"arithmetic", "operator":"divide", "left":{"op":"number","value":"1"}, "right":{"op":"answer","question_id":id(1)}}),
+        }],
+    };
+    let doc = 文档(vec![数字题(1, "除数")], "{{v1 | \"未作答\"}}", Some(logic));
+    let mut session = FlowSession::new(&doc).unwrap();
+    assert_eq!(
+        session
+            .evaluate_answers(vec![])
+            .unwrap()
+            .end_message
+            .as_deref(),
+        Some("未作答")
+    );
+    for value in [0.0, 1e-310] {
+        session
+            .dispatch(FlowEvent::Change {
+                question_id: id(1),
+                value: json!(value),
+            })
+            .unwrap();
+        let failure = session.dispatch(FlowEvent::Next).unwrap_err();
+        assert_eq!(failure.code, LogicErrorCode::ArithmeticError);
+        assert!(failure.path.starts_with("$.logic.variables[0]"));
+        assert_eq!(session.snapshot().outcome, None);
+        let submit = session
+            .evaluate_answers(vec![Answer {
+                question_id: id(1),
+                value: json!(value),
+            }])
+            .unwrap_err();
+        assert_eq!(submit.path, failure.path);
+        assert_eq!(submit.code, failure.code);
+    }
+}
+
+/// 题面计算失败时不泄露模板，停在能改答的页面并允许改正后继续。
+#[test]
+fn failed_question_piping_blocks_navigation_until_corrected() {
+    let mut doc = 菱形问卷();
+    doc.questions[3].title = "倒数 {{safe_score}}".into();
+    doc.logic.as_mut().unwrap().variables[1].expression = json!({
+        "op":"arithmetic", "operator":"divide", "left":{"op":"number","value":"1"},
+        "right":{"op":"coalesce","value":{"op":"answer", "question_id": id(2)},"fallback":{"op":"number","value":"1"}}
+    });
+    let mut session = FlowSession::new(&doc).unwrap();
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!(id(101)),
+        })
+        .unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(2),
+            value: json!(0),
+        })
+        .unwrap();
+    let before = session.snapshot().current_node;
+    assert_eq!(session.snapshot().rendered_titles[&id(4)], "");
+    let err = session.dispatch(FlowEvent::Next).unwrap_err();
+    assert_eq!(err.code, LogicErrorCode::ArithmeticError);
+    assert_eq!(err.question_id, Some(id(4)));
+    assert_eq!(session.snapshot().current_node, before);
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(2),
+            value: json!(2),
+        })
+        .unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(session.snapshot().rendered_titles[&id(4)], "倒数 0.5");
+}
+
+/// 节点模板展开为空时继续渲染问卷结束语，空结果不暴露模板源码。
+#[test]
+fn empty_rendered_messages_fall_back_without_exposing_templates() {
+    let mut doc = 文档(vec![文本题(1, "姓名", "")], "{{q1}}", None);
+    let mut session = FlowSession::new(&doc).unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(session.snapshot().rendered_end_message, None);
+    assert_eq!(session.evaluate_answers(vec![]).unwrap().end_message, None);
+    doc.thank_you = "感谢 {{ q1 | \"同学\" }}".into();
+    doc.logic = Some(DocumentLogic {
+        dsl_version: 版本(),
+        semantics_version: 版本(),
+        rules: Vec::new(),
+        variables: Vec::new(),
+        aliases: BTreeMap::new(),
+        flow: Some(FlowDefinition {
+            entry: id(11),
+            nodes: vec![
+                FlowNode::Page {
+                    id: id(11),
+                    question_ids: vec![id(1)],
+                    next: id(12),
+                },
+                FlowNode::End {
+                    id: id(12),
+                    outcome: FlowOutcome::Complete,
+                    message: Some("{{q1}}".into()),
+                },
+            ],
+        }),
+    });
+    let mut session = FlowSession::new(&doc).unwrap();
+    session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(session.snapshot().rendered_end_message, Some("感谢 同学"));
+    assert_eq!(
+        session
+            .evaluate_answers(vec![])
+            .unwrap()
+            .end_message
+            .as_deref(),
+        Some("感谢 同学")
+    );
+    session.dispatch(FlowEvent::Previous).unwrap();
+    assert_eq!(session.snapshot().rendered_end_message, None);
+}
+
 /// 运行时纯文本格式化覆盖六类题型布尔变量转义与防二次插值
 #[test]
 fn piping_runtime_formatting_covers_all_types_escape_and_no_double_interpolation() {
@@ -543,10 +708,7 @@ fn piping_runtime_formatting_covers_all_types_escape_and_no_double_interpolation
     session.dispatch(FlowEvent::Next).unwrap();
     let end = session.snapshot();
     assert_eq!(end.outcome, Some(FlowOutcome::Complete));
-    assert_eq!(
-        end.rendered_end_message.as_deref(),
-        Some("结束：信息学院=88.5")
-    );
+    assert_eq!(end.rendered_end_message, Some("结束：信息学院=88.5"));
 }
 
 /// 复制问卷重写身份后默认别名与自定义别名插值无需改写模板仍保持有效

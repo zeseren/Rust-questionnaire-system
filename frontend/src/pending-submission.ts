@@ -51,18 +51,50 @@ export function pendingKeyFor(surveyId: string, scope: string): string {
   return `${STORAGE_PREFIX}${surveyId}:pending:${scope}`
 }
 
+/** 从本地存储键解析本问卷的未决提交作用域；不属于本问卷或后缀为空返回 null。 */
+export function pendingScopeFromKey(surveyId: string, key: string): string | null {
+  const prefix = pendingKeyFor(surveyId, '')
+  if (!key.startsWith(prefix)) return null
+  const scope = key.slice(prefix.length)
+  return scope || null
+}
+
+/** 未决提交只允许匿名作用域或当前登录账号的匹配作用域恢复。 */
+export function isRestorablePendingScope(scope: string, accountId: string | null): boolean {
+  return scope === ANONYMOUS_SCOPE || (accountId !== null && scope === accountId)
+}
+
 /**
  * 从不可信本地存储恢复未决提交：只接受完整 Submission（含合法可选 channel 与 duration_ms），
- * 并用调用方指定的存储键作用域包装成内存冻结对象。
+ * 并用调用方指定的存储键作用域包装成内存冻结对象；重新构造载荷以剥离存储里的额外字段（如口令）。
  */
 export function freezePending(value: unknown, scope: string): FrozenPending | null {
   if (!isSubmission(value)) return null
-  if ('channel' in value && value.channel !== undefined && value.channel !== null) {
-    if (typeof value.channel !== 'string' || sanitizeChannel(value.channel) !== value.channel)
-      return null
+  let channel: string | null | undefined
+  if (value.channel === undefined || value.channel === null) {
+    channel = value.channel
+  } else if (
+    typeof value.channel === 'string' &&
+    sanitizeChannel(value.channel) === value.channel
+  ) {
+    channel = value.channel
+  } else {
+    return null
   }
-  if ('duration_ms' in value && value.duration_ms !== undefined && value.duration_ms !== null) {
-    if (!isValidDurationMs(value.duration_ms)) return null
+  let durationMs: number | null | undefined
+  if (value.duration_ms === undefined || value.duration_ms === null) {
+    durationMs = value.duration_ms
+  } else if (isValidDurationMs(value.duration_ms)) {
+    durationMs = value.duration_ms
+  } else {
+    return null
   }
-  return { scope, payload: value }
+  const payload: Submission = {
+    version_id: value.version_id,
+    idempotency_key: value.idempotency_key,
+    answers: value.answers,
+  }
+  if (channel !== undefined) payload.channel = channel
+  if (durationMs !== undefined) payload.duration_ms = durationMs
+  return { scope, payload }
 }

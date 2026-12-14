@@ -9,6 +9,24 @@ import {
   versionInfoBits,
 } from '../../src/qr.ts'
 
+/** @typedef {import('../../src/qr.ts').QrMatrix} QrMatrix */
+/**
+ * @typedef {object} VersionSpec
+ * @property {number} version
+ * @property {number} ecPerBlock
+ * @property {number} g1
+ * @property {number} d1
+ * @property {number} g2
+ * @property {number} d2
+ * @property {readonly number[]} alignment
+ */
+/**
+ * @typedef {object} QrBlock
+ * @property {Uint8Array} data
+ * @property {Uint8Array} ec
+ */
+
+/** @type {readonly VersionSpec[]} */
 const VERSION_SPECS = [
   { version: 1, ecPerBlock: 10, g1: 1, d1: 16, g2: 0, d2: 0, alignment: [] },
   { version: 2, ecPerBlock: 16, g1: 1, d1: 28, g2: 0, d2: 0, alignment: [6, 18] },
@@ -37,10 +55,21 @@ const GF_LOG = new Uint8Array(256)
   for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255]
 }
 
+/**
+ * @param {number} a
+ * @param {number} b
+ * @returns {number}
+ */
 function gfMul(a, b) {
   return a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]
 }
 
+/**
+ * @param {number} mask
+ * @param {number} r
+ * @param {number} c
+ * @returns {boolean}
+ */
 function maskBit(mask, r, c) {
   switch (mask) {
     case 0:
@@ -64,7 +93,11 @@ function maskBit(mask, r, c) {
   }
 }
 
-/** 独立从二维码矩阵反解格式信息、校验 RS 伴随式并还原 UTF-8 文本，验证全链路符合 ISO/IEC 18004。 */
+/**
+ * 独立从二维码矩阵反解格式信息、校验 RS 伴随式并还原 UTF-8 文本，验证全链路符合 ISO/IEC 18004。
+ * @param {QrMatrix} qr
+ * @returns {string}
+ */
 function decodeAndVerifyQr(qr) {
   const { version, size, mask, modules } = qr
   const spec = VERSION_SPECS[version - 1]
@@ -107,7 +140,15 @@ function decodeAndVerifyQr(qr) {
   }
 
   // 标记功能区以便读取数据区比特流
+  /** @type {boolean[][]} */
   const fn = Array.from({ length: size }, () => Array(size).fill(false))
+  /**
+   * @param {number} r0
+   * @param {number} c0
+   * @param {number} r1
+   * @param {number} c1
+   * @returns {void}
+   */
   const markRect = (r0, c0, r1, c1) => {
     for (let r = Math.max(0, r0); r <= Math.min(size - 1, r1); r++) {
       for (let c = Math.max(0, c0); c <= Math.min(size - 1, c1); c++) fn[r][c] = true
@@ -134,6 +175,7 @@ function decodeAndVerifyQr(qr) {
   }
 
   // 之字形反解比特流并去掩模
+  /** @type {number[]} */
   const rawBits = []
   let upward = true
   for (let right = size - 1; right >= 1; right -= 2) {
@@ -161,6 +203,7 @@ function decodeAndVerifyQr(qr) {
   }
 
   // 反交织数据块与纠错块，并对每个块计算全部 RS 伴随式
+  /** @type {QrBlock[]} */
   const blocks = []
   for (let i = 0; i < spec.g1; i++)
     blocks.push({ data: new Uint8Array(spec.d1), ec: new Uint8Array(spec.ecPerBlock) })
@@ -196,11 +239,16 @@ function decodeAndVerifyQr(qr) {
     dataBytes.set(block.data, pos)
     pos += block.data.length
   }
+  /** @type {number[]} */
   const bitStream = []
   for (const byte of dataBytes) {
     for (let b = 7; b >= 0; b--) bitStream.push((byte >>> b) & 1)
   }
   let cursor = 0
+  /**
+   * @param {number} len
+   * @returns {number}
+   */
   const readBits = (len) => {
     let val = 0
     for (let i = 0; i < len; i++) val = (val << 1) | bitStream[cursor++]
@@ -267,6 +315,10 @@ test('encodes and round-trip verifies all versions 1 through 12 including UTF-8 
     { text: 'Hello, world!', expectedVersion: 1 },
     { text: 'a'.repeat(14), expectedVersion: 1 },
     { text: 'a'.repeat(15), expectedVersion: 2 },
+    { text: 'a'.repeat(42), expectedVersion: 3 },
+    { text: 'a'.repeat(43), expectedVersion: 4 },
+    { text: 'a'.repeat(62), expectedVersion: 4 },
+    { text: 'a'.repeat(63), expectedVersion: 5 },
     {
       text: 'https://campus.example/s/0195a000-0000-7000-8000-000000000001?ch=一食堂海报',
       expectedVersion: 5,
