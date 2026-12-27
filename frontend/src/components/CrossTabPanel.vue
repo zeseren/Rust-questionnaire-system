@@ -34,6 +34,8 @@ const props = defineProps<{
 const notice = useNotice()
 const rowQuestionId = ref('')
 const colQuestionId = ref('')
+const rowSubId = ref('')
+const colSubId = ref('')
 const metricMode = ref<MetricMode>('row')
 const exporting = ref(false)
 const exportError = ref('')
@@ -47,10 +49,15 @@ const modeOptions: { value: MetricMode; label: string }[] = [
 
 function isCategoricalEligible(question: QuestionStatistics): boolean {
   if (question.type === 'single_choice' || question.type === 'multiple_choice') return true
+  if (question.type === 'matrix_single') return question.rows.length > 0
   if (question.type === 'rating') {
     return question.max >= question.min && question.max - question.min <= 20
   }
   return false
+}
+
+function canSelfCross(question: QuestionStatistics): boolean {
+  return question.type === 'matrix_single' && question.rows.length >= 2
 }
 
 const questionOrder = computed(() => {
@@ -68,13 +75,54 @@ const colCandidates = computed(() =>
   ),
 )
 
+const rowQuestion = computed(
+  () => props.questions.find((question) => question.question_id === rowQuestionId.value) ?? null,
+)
+const colQuestion = computed(
+  () => props.questions.find((question) => question.question_id === colQuestionId.value) ?? null,
+)
+const rowMatrixRows = computed(() =>
+  rowQuestion.value?.type === 'matrix_single' ? rowQuestion.value.rows : [],
+)
+const colMatrixRows = computed(() =>
+  colQuestion.value?.type === 'matrix_single' ? colQuestion.value.rows : [],
+)
+const sameMatrixQuestion = computed(
+  () =>
+    Boolean(rowQuestionId.value) &&
+    rowQuestionId.value === colQuestionId.value &&
+    rowQuestion.value?.type === 'matrix_single',
+)
+
 const hasEnoughQuestions = computed(
   () =>
-    rowCandidates.value.length >= 1 &&
-    colCandidates.value.some((q) =>
-      rowCandidates.value.some((r) => r.question_id !== q.question_id),
-    ),
+    rowCandidates.value.some(canSelfCross) ||
+    (rowCandidates.value.length >= 1 &&
+      colCandidates.value.some((q) =>
+        rowCandidates.value.some((r) => r.question_id !== q.question_id),
+      )),
 )
+
+function syncSubRows() {
+  const rRows = rowMatrixRows.value
+  const cRows = colMatrixRows.value
+  if (!rRows.length) {
+    rowSubId.value = ''
+  } else if (!rRows.some((row) => row.row_id === rowSubId.value)) {
+    rowSubId.value = rRows[0]?.row_id ?? ''
+  }
+
+  if (!cRows.length) {
+    colSubId.value = ''
+  } else if (
+    !cRows.some((row) => row.row_id === colSubId.value) ||
+    (sameMatrixQuestion.value && colSubId.value === rowSubId.value)
+  ) {
+    colSubId.value = sameMatrixQuestion.value
+      ? (cRows.find((row) => row.row_id !== rowSubId.value)?.row_id ?? '')
+      : (cRows[0]?.row_id ?? '')
+  }
+}
 
 watch(
   () => props.questions,
@@ -84,23 +132,42 @@ watch(
     if (!rows.some((question) => question.question_id === rowQuestionId.value)) {
       rowQuestionId.value = rows[0]?.question_id ?? ''
     }
+    const currentRow = rows.find((question) => question.question_id === rowQuestionId.value)
+    const allowSame = currentRow ? canSelfCross(currentRow) : false
     if (
       !cols.some((question) => question.question_id === colQuestionId.value) ||
-      colQuestionId.value === rowQuestionId.value
+      (colQuestionId.value === rowQuestionId.value && !allowSame)
     ) {
       colQuestionId.value =
-        cols.find((question) => question.question_id !== rowQuestionId.value)?.question_id ?? ''
+        cols.find((question) => question.question_id !== rowQuestionId.value)?.question_id ??
+        (allowSame ? rowQuestionId.value : '')
     }
+    syncSubRows()
   },
   { immediate: true },
 )
+
+watch([rowQuestionId, colQuestionId], () => {
+  syncSubRows()
+})
+
+const sameDimension = computed(() => {
+  if (!rowQuestionId.value || !colQuestionId.value) return true
+  if (rowQuestionId.value !== colQuestionId.value) return false
+  if (rowQuestion.value?.type === 'matrix_single') {
+    return !rowSubId.value || !colSubId.value || rowSubId.value === colSubId.value
+  }
+  return true
+})
 
 const canQuery = computed(
   () =>
     Boolean(props.selection.version_id) &&
     Boolean(rowQuestionId.value) &&
     Boolean(colQuestionId.value) &&
-    rowQuestionId.value !== colQuestionId.value,
+    (!rowMatrixRows.value.length || Boolean(rowSubId.value)) &&
+    (!colMatrixRows.value.length || Boolean(colSubId.value)) &&
+    !sameDimension.value,
 )
 
 const canSwap = computed(
@@ -113,8 +180,11 @@ const canSwap = computed(
 function swapQuestions() {
   if (!canSwap.value) return
   const prevRow = rowQuestionId.value
+  const prevRowSub = rowSubId.value
   rowQuestionId.value = colQuestionId.value
   colQuestionId.value = prevRow
+  rowSubId.value = colSubId.value
+  colSubId.value = prevRowSub
 }
 
 const crossTab = useResource(
@@ -125,10 +195,12 @@ const crossTab = useResource(
             ...props.selection,
             row_question_id: rowQuestionId.value,
             col_question_id: colQuestionId.value,
+            row_sub_id: rowSubId.value || undefined,
+            col_sub_id: colSubId.value || undefined,
           })}`,
         )
       : Promise.resolve(null),
-  [() => props.selection, rowQuestionId, colQuestionId],
+  [() => props.selection, rowQuestionId, colQuestionId, rowSubId, colSubId],
 )
 
 const data = computed(() => crossTab.data.value)
@@ -262,8 +334,15 @@ const hasNumericSummary = computed(() =>
 )
 
 const ratingScaleMax = computed(() => {
-  const question = props.questions.find((item) => item.question_id === colQuestionId.value)
-  return question?.type === 'rating' && question.max > 0 ? question.max : null
+  const question = colQuestion.value
+  if (question?.type === 'rating' && question.max > 0) return question.max
+  if (question?.type === 'matrix_single' && question.columns.length) {
+    const scores = question.columns.map((column) => column.score)
+    const min = Math.min(...scores)
+    const max = Math.max(...scores)
+    if (min >= 0 && max > 0) return max
+  }
+  return null
 })
 
 const meanScale = computed(() => {
@@ -315,6 +394,8 @@ async function exportCrossTabCsv() {
         ...props.selection,
         row_question_id: rowQuestionId.value,
         col_question_id: colQuestionId.value,
+        row_sub_id: rowSubId.value || undefined,
+        col_sub_id: colSubId.value || undefined,
       })}`,
       `crosstab-${props.surveyId}-${props.selection.version_id}.csv`,
     )
@@ -355,27 +436,47 @@ defineExpose({ refresh: crossTab.refresh })
       <Icon name="chart" />
       <h3>当前版本暂无可用于交叉分析的题目组合</h3>
       <p>
-        自变量（行题）支持单选、多选与跨度 ≤ 20
-        的评分题；因变量（列题）支持上述题型及数字题，且至少需要两道不同题目。
+        自变量（行题）支持单选、多选、矩阵量表题与跨度 ≤ 20
+        的评分题；因变量（列题）支持上述题型及数字题，且至少需要两个不同题目或矩阵子维度。
       </p>
     </div>
 
     <template v-else>
       <div class="crosstab-controls">
-        <label class="field crosstab-select-field">
-          自变量（行题 · 分组维度）
-          <select v-model="rowQuestionId">
-            <option
-              v-for="question in rowCandidates"
-              :key="question.question_id"
-              :value="question.question_id"
-              :disabled="question.question_id === colQuestionId"
-            >
-              {{ questionOptionLabel(question)
-              }}{{ question.question_id === colQuestionId ? '（已选为列题）' : '' }}
-            </option>
-          </select>
-        </label>
+        <div class="crosstab-axis-group">
+          <label class="field crosstab-select-field">
+            自变量（行题 · 分组维度）
+            <select v-model="rowQuestionId">
+              <option
+                v-for="question in rowCandidates"
+                :key="question.question_id"
+                :value="question.question_id"
+                :disabled="question.question_id === colQuestionId && !canSelfCross(question)"
+              >
+                {{ questionOptionLabel(question)
+                }}{{
+                  question.question_id === colQuestionId && !canSelfCross(question)
+                    ? '（已选为列题）'
+                    : ''
+                }}
+              </option>
+            </select>
+          </label>
+          <label v-if="rowMatrixRows.length" class="field crosstab-sub-field">
+            矩阵行题子维度
+            <select v-model="rowSubId">
+              <option
+                v-for="sub in rowMatrixRows"
+                :key="sub.row_id"
+                :value="sub.row_id"
+                :disabled="sameMatrixQuestion && sub.row_id === colSubId"
+              >
+                {{ sub.label
+                }}{{ sameMatrixQuestion && sub.row_id === colSubId ? '（已选为列子维度）' : '' }}
+              </option>
+            </select>
+          </label>
+        </div>
 
         <button
           type="button"
@@ -387,20 +488,40 @@ defineExpose({ refresh: crossTab.refresh })
           互换行列
         </button>
 
-        <label class="field crosstab-select-field">
-          因变量（列题 · 观测维度）
-          <select v-model="colQuestionId">
-            <option
-              v-for="question in colCandidates"
-              :key="question.question_id"
-              :value="question.question_id"
-              :disabled="question.question_id === rowQuestionId"
-            >
-              {{ questionOptionLabel(question)
-              }}{{ question.question_id === rowQuestionId ? '（已选为行题）' : '' }}
-            </option>
-          </select>
-        </label>
+        <div class="crosstab-axis-group">
+          <label class="field crosstab-select-field">
+            因变量（列题 · 观测维度）
+            <select v-model="colQuestionId">
+              <option
+                v-for="question in colCandidates"
+                :key="question.question_id"
+                :value="question.question_id"
+                :disabled="question.question_id === rowQuestionId && !canSelfCross(question)"
+              >
+                {{ questionOptionLabel(question)
+                }}{{
+                  question.question_id === rowQuestionId && !canSelfCross(question)
+                    ? '（已选为行题）'
+                    : ''
+                }}
+              </option>
+            </select>
+          </label>
+          <label v-if="colMatrixRows.length" class="field crosstab-sub-field">
+            矩阵列题子维度
+            <select v-model="colSubId">
+              <option
+                v-for="sub in colMatrixRows"
+                :key="sub.row_id"
+                :value="sub.row_id"
+                :disabled="sameMatrixQuestion && sub.row_id === rowSubId"
+              >
+                {{ sub.label
+                }}{{ sameMatrixQuestion && sub.row_id === rowSubId ? '（已选为行子维度）' : '' }}
+              </option>
+            </select>
+          </label>
+        </div>
       </div>
 
       <ErrorNotice :message="crossTab.error.value" retry @retry="crossTab.refresh" />

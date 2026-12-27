@@ -105,6 +105,43 @@
         <rect x="5" y="10.5" width="14" height="10" rx="2" />
         <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3" />
       </symbol>
+      <symbol id="i-compass" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <polygon points="15.8 8.2 13.8 13.8 8.2 15.8 10.2 10.2 15.8 8.2" />
+      </symbol>
+      <symbol id="i-printer" viewBox="0 0 24 24">
+        <path
+          d="M7 9V4h10v5M6 17H4.5A1.5 1.5 0 0 1 3 15.5v-5A1.5 1.5 0 0 1 4.5 9h15a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H18"
+        />
+        <rect x="7" y="14" width="10" height="6" rx="1" />
+      </symbol>
+      <symbol id="i-present" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="12" rx="1.5" />
+        <path d="M8 20h8M12 16v4M8 12v-2M12 12V8M16 12v-3" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24">
+        <path d="M2.5 12S6 6.5 12 6.5 21.5 12 21.5 12 18 17.5 12 17.5 2.5 12 2.5 12Z" />
+        <circle cx="12" cy="12" r="2.75" />
+      </symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24">
+        <path
+          d="M3 3l18 18M10.6 6.7A9.4 9.4 0 0 1 12 6.5c6 0 9.5 5.5 9.5 5.5a16.8 16.8 0 0 1-3.1 3.5M6.3 7.8A16.7 16.7 0 0 0 2.5 12s3.5 5.5 9.5 5.5c1.5 0 2.9-.3 4.1-.9"
+        />
+        <path d="M10.2 10.2a2.7 2.7 0 0 0 3.6 3.6" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M20 11a8 8 0 1 0 1.8 5.2M20 4v7h-7" />
+      </symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24">
+        <path d="m15 6-6 6 6 6" />
+      </symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24">
+        <path d="m9 6 6 6-6 6" />
+      </symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M12 7.5V12l3 2" />
+      </symbol>
     </defs>
   </svg>
 </template>

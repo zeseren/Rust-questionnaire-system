@@ -1,9 +1,9 @@
-<!-- [入口在哪] 问卷的答卷与统计页；顶栏常驻「刷新数据 / 查看问卷 / 导出 CSV」，页签支持「统计概览 / 交叉分析 / 答卷明细」。 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间、渠道、最短耗时与状态条件并恢复最新版本。 -->
+<!-- [入口在哪] 问卷的答卷与统计页；顶栏常驻「课堂投屏 / 打印 PDF / 刷新数据 / 查看问卷 / 导出 CSV」，页签支持「统计概览 / 交叉分析 / 答卷明细」。 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 筛选栏与空结果区都有「重置筛选」，一次清空时间、渠道、最短耗时与状态条件并恢复最新版本；投屏舞台左侧常驻「退出投屏（Esc）」。 -->
 <!-- [主提交通道在哪] 筛选栏右侧唯一主按钮「应用筛选」；长答卷详情弹窗底部固定「关闭」。 -->
 <!-- 统计、交叉分析、答卷列表与 CSV 共用已应用的版本、时间、渠道与最短耗时筛选；答卷状态筛选仅作用于答卷明细与 CSV 导出。 -->
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { api, download, message, query } from '../api'
 import { answerText, dateTime, toTimestamp } from '../format'
@@ -22,6 +22,7 @@ import type {
 } from '../types'
 import QuestionStats from '../components/QuestionStats.vue'
 import CrossTabPanel from '../components/CrossTabPanel.vue'
+import PresentationOverlay from '../components/PresentationOverlay.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
@@ -46,7 +47,13 @@ const durationPreset = ref<DurationPreset>('none')
 const customDurationSeconds = ref('')
 const actionError = ref('')
 const exporting = ref(false)
+const presenting = ref(false)
+const silentRefreshing = ref(false)
+const printedAt = ref('')
 const crossTabPanel = ref<InstanceType<typeof CrossTabPanel>>()
+/** 保留最近一份统计快照，确保课堂投屏静默轮询期间不闪烁、不卸载舞台。 */
+const liveStatistics = shallowRef<Statistics | null>(null)
+let silentRequestSeq = 0
 /** 统计、交叉分析与逐题接口共用的筛选（不含 outcome，避免扭曲全局完成/甄别漏斗概览）。 */
 const selection = ref<
   Pick<ReportSelection, 'version_id' | 'from' | 'to'> & {
@@ -115,6 +122,7 @@ const statistics = useResource(
 )
 watch(statistics.data, (value) => {
   if (!value) return
+  liveStatistics.value = value
   crossTabSnapshot.value = { version_id: value.version_id, questions: value.questions }
   if (!value.channels.length) return
   const merged = new Set(knownChannels.value)
@@ -123,6 +131,35 @@ watch(statistics.data, (value) => {
   }
   knownChannels.value = [...merged]
 })
+const presentationStats = computed(() => statistics.data.value ?? liveStatistics.value)
+const printPeriodLabel = computed(() => {
+  const start = selection.value.from ? dateTime(selection.value.from) : ''
+  const end = selection.value.to ? dateTime(selection.value.to) : ''
+  if (start && end) return `${start} 至 ${end}（北京时间）`
+  if (start) return `${start} 起（北京时间）`
+  if (end) return `截至 ${end}（北京时间）`
+  return '全时段（北京时间 Asia/Shanghai）'
+})
+const printTimestamp = computed(() => printedAt.value || dateTime(new Date().toISOString()))
+async function silentRefreshStatistics() {
+  if (!selection.value.version_id || silentRefreshing.value) return
+  const seq = ++silentRequestSeq
+  silentRefreshing.value = true
+  try {
+    const latest = await api<Statistics>(`/api/surveys/${id}/statistics${query(selection.value)}`)
+    if (seq !== silentRequestSeq) return
+    statistics.data.value = latest
+    liveStatistics.value = latest
+  } catch {
+    // 课堂轮询偶发抖动静默忽略，保留上次有效数据，待下一轮自动恢复。
+  } finally {
+    if (seq === silentRequestSeq) silentRefreshing.value = false
+  }
+}
+function printReport() {
+  printedAt.value = dateTime(new Date().toISOString())
+  void nextTick(() => window.print())
+}
 const responses = useResource(
   () =>
     selection.value.version_id
@@ -305,13 +342,26 @@ async function openReceipt(receipt: string) {
 }
 </script>
 <template>
-  <div class="page-heading editor-heading">
+  <div class="page-heading editor-heading reports-screen-heading">
     <div>
       <p class="eyebrow">答卷与统计</p>
       <h1>{{ metadata.data.value?.survey.draft.title || '回收数据' }}</h1>
       <p class="heading-note">按发布版本查看，每一份回答都有自己的来处。</p>
     </div>
     <div class="actions">
+      <button
+        type="button"
+        class="button"
+        :disabled="!presentationStats"
+        @click="presenting = true"
+      >
+        <Icon name="present" />
+        课堂投屏
+      </button>
+      <button type="button" class="button" :disabled="!presentationStats" @click="printReport">
+        <Icon name="printer" />
+        打印 / 导出 PDF
+      </button>
       <button class="button" :disabled="metadata.loading.value" @click="refresh">刷新数据</button>
       <RouterLink class="button" :to="`/surveys/${id}/edit`">查看问卷</RouterLink>
       <button class="button" :disabled="!selection.version_id || exporting" @click="exportCsv">
@@ -320,6 +370,56 @@ async function openReceipt(receipt: string) {
       </button>
     </div>
   </div>
+  <header v-if="presentationStats && metadata.data.value" class="print-masthead">
+    <div class="print-masthead-top">
+      <div class="print-brand">
+        <span class="brand-mark" aria-hidden="true">问</span>
+        <div>
+          <p class="eyebrow">WENXU · 学术级统计分析报告</p>
+          <strong>问序动态问卷系统</strong>
+        </div>
+      </div>
+      <span class="edition-tag mono">
+        版本 V{{ presentationStats.version_number }} · 共
+        {{ presentationStats.questions.length }} 题
+      </span>
+    </div>
+    <h1 class="print-masthead-title">
+      {{ metadata.data.value.survey.draft.title || '未命名问卷统计报告' }}
+    </h1>
+    <dl class="print-masthead-meta mono">
+      <div>
+        <dt>统计时间范围</dt>
+        <dd>{{ printPeriodLabel }}</dd>
+      </div>
+      <div>
+        <dt>样本口径</dt>
+        <dd>
+          总收卷 {{ presentationStats.total_count }} 份 · 有效完成
+          {{ presentationStats.complete_count }} 份（{{
+            formatRate(presentationStats.completion_rate)
+          }}）· 甄别 {{ presentationStats.screen_out_count }} 份（{{
+            formatRate(presentationStats.screen_out_rate)
+          }}）
+        </dd>
+      </div>
+      <div>
+        <dt>渠道与废卷过滤</dt>
+        <dd>
+          渠道：{{ selection.channel ? channelDisplay(selection.channel) : '全部渠道' }} ·
+          {{
+            selection.min_duration_seconds
+              ? `排除 < ${selection.min_duration_seconds} 秒（已剔除 ${presentationStats.excluded_fast_count} 份）`
+              : '未启用最短耗时过滤'
+          }}
+        </dd>
+      </div>
+      <div>
+        <dt>报告生成时间</dt>
+        <dd>{{ printTimestamp }}（北京时间）</dd>
+      </div>
+    </dl>
+  </header>
   <ErrorNotice :message="metadata.error.value" retry @retry="metadata.refresh" />
   <ErrorNotice :message="actionError" />
   <LoadingState v-if="metadata.loading.value" />
@@ -738,4 +838,18 @@ async function openReceipt(receipt: string) {
       </div>
     </template>
   </Modal>
+  <PresentationOverlay
+    v-if="presenting && presentationStats && metadata.data.value"
+    :survey-id="id"
+    :title="metadata.data.value.survey.draft.title"
+    :statistics="presentationStats"
+    :refreshing="silentRefreshing"
+    :open-at="metadata.data.value.survey.open_at"
+    :deadline="metadata.data.value.survey.deadline"
+    :max-responses="metadata.data.value.survey.max_responses"
+    :has-access-code="metadata.data.value.survey.has_access_code"
+    :selection="selection"
+    @close="presenting = false"
+    @refresh="silentRefreshStatistics"
+  />
 </template>

@@ -29,6 +29,7 @@ before(async () => {
   for (const route of [
     { path: '/', name: 'home', meta: { auth: true, title: '工作台' } },
     { path: '/surveys', name: 'surveys', meta: { auth: true, title: '我的问卷' } },
+    { path: '/plaza', name: 'plaza', meta: { public: true, title: '校园问卷广场' } },
     { path: '/login', name: 'login', meta: { standalone: true, title: '登录' } },
     { path: '/admin', name: 'admin', meta: { auth: true, admin: true, title: '平台管理' } },
   ])
@@ -95,12 +96,17 @@ test('route table is fully configured: lazy loading, unique names and key permis
   }
   assert.equal(routes.at(-1).name, 'not-found')
 
-  // 登录、注册、填写与兜底页对外公开，其余业务路由一律要求登录。
-  const publicNames = new Set(['login', 'register', 'fill', 'not-found'])
+  // 校园问卷广场、登录、注册、填写与兜底页对外公开，其余业务路由一律要求登录。
+  const publicNames = new Set(['plaza', 'login', 'register', 'fill', 'not-found'])
   for (const route of routes) {
     if (!publicNames.has(route.name))
       assert.equal(route.meta.auth, true, `${route.name} 必须要求登录`)
   }
+  assert.equal(byName.get('plaza').path, '/plaza')
+  assert.equal(byName.get('plaza').meta.public, true)
+  assert.equal(byName.get('plaza').meta.auth, undefined)
+  assert.equal(byName.get('plaza').meta.standalone, undefined)
+  assert.equal(byName.get('plaza').meta.title, '校园问卷广场')
   assert.equal(byName.get('admin').meta.admin, true)
   // 独立布局路由不套用主框架：登录、注册、填写与兜底页。
   for (const name of ['login', 'register', 'fill', 'not-found'])
@@ -140,4 +146,27 @@ test('admin access to platform admin is allowed and afterEach updates the page t
 
   assert.equal(router.currentRoute.value.name, 'admin')
   assert.equal(env.document.title, '平台管理 · 问序')
+})
+
+// 未登录访客访问校园问卷广场直接放行，并更新页面标题
+test('unauthenticated visitor accessing campus plaza is allowed and updates the page title', async () => {
+  setActivePinia(createPinia())
+  env.fetch = async () => errorResponse(401, { code: 'unauthorized', message: '未登录' })
+
+  await router.push('/plaza')
+
+  assert.equal(router.currentRoute.value.name, 'plaza')
+  assert.equal(router.currentRoute.value.path, '/plaza')
+  assert.equal(env.document.title, '校园问卷广场 · 问序')
+})
+
+// 已登录用户访问校园问卷广场直接放行，并保留页面标题
+test('authenticated user accessing campus plaza is allowed and keeps the page title', async () => {
+  setActivePinia(createPinia())
+  env.fetch = async () => jsonResponse(USER)
+
+  await router.push('/plaza')
+
+  assert.equal(router.currentRoute.value.name, 'plaza')
+  assert.equal(env.document.title, '校园问卷广场 · 问序')
 })

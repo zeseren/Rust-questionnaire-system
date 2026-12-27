@@ -1,6 +1,6 @@
-<!-- [入口在哪] 应用外壳进入工作台/问卷/归档/设置；standalone 路由使用公共顶栏 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 已登录用户在公共顶栏可返回工作台，工作台侧栏账户区与移动导航常驻退出登录；会话过期弹窗底栏左侧提供“退出并稍后处理” -->
-<!-- [主提交通道在哪] 各视图页头右侧与固定底栏右侧的唯一主按钮；重新登录弹窗由表单主按钮提交 -->
+<!-- [入口在哪] 应用外壳进入工作台/问卷/问卷广场/归档/设置；standalone 路由与未登录访客的公开广场使用公共顶栏 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 已登录用户在公共顶栏可返回工作台，未登录访客在公共顶栏可切换主题或直达登录/问卷广场；工作台侧栏账户区与移动导航常驻退出登录 -->
+<!-- [主提交通道在哪] 各视图页头右侧与固定底栏右侧的唯一主按钮；未登录访客广场报头右侧提供「登录 / 发布问卷」入口；重新登录弹窗由表单主按钮提交 -->
 <!-- 纸本与松烟墨布局共用浅深主题；会话过期时保留当前页面与未保存输入。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -19,7 +19,9 @@ const notice = useNotice()
 const mobileOpen = ref(false)
 const mobileDialog = ref<HTMLDialogElement>()
 const standalone = computed(() => Boolean(route.meta.standalone))
-/** 引擎状态来自真实加载结果；只在工作台外壳按需动态导入，登录页等 standalone 路由不为侧边栏提前拉取 wasm。 */
+/** 未登录访客访问免登录公开路由（如 /plaza）时与 standalone 一致使用公共报头外壳；已登录师生保留工作台侧栏。 */
+const publicShell = computed(() => standalone.value || (Boolean(route.meta.public) && !auth.user))
+/** 引擎状态来自真实加载结果；只在工作台外壳按需动态导入，登录页与访客广场不为侧边栏提前拉取 wasm。 */
 const wasmReady = ref(false)
 let engineRequested = false
 async function loadEngineStatus() {
@@ -32,18 +34,23 @@ async function loadEngineStatus() {
   }
 }
 watch(
-  [() => route.matched.length, standalone],
+  [() => route.matched.length, publicShell],
   ([matched, value]) => {
-    // 首次导航落定前 route 仍是 START_LOCATION，此时 standalone 为 false，不能据此加载。
+    // 首次导航落定前 route 仍是 START_LOCATION，此时 publicShell 为 false，不能据此加载。
     if (matched > 0 && !value) void loadEngineStatus()
   },
   { immediate: true },
 )
 // 公共顶栏只在已登录时提供返回工作台；匿名受访者在 /s/:id 不会被引向登录页。
 const showWorkspaceExit = computed(() => Boolean(auth.user))
+const showGuestPlazaCta = computed(() => !auth.user && route.name === 'plaza')
+const showGuestPlazaLink = computed(
+  () => !auth.user && (route.name === 'login' || route.name === 'register'),
+)
 const links = computed(() => [
   { to: '/', label: '工作台', icon: 'home' },
   { to: '/surveys', label: '我的问卷', icon: 'forms' },
+  { to: '/plaza', label: '问卷广场', icon: 'compass' },
   { to: '/archive', label: '已归档', icon: 'archive' },
   ...(auth.user?.role === 'admin' ? [{ to: '/admin', label: '平台管理', icon: 'people' }] : []),
   { to: '/settings', label: '账户设置', icon: 'person' },
@@ -100,7 +107,7 @@ watch(() => route.fullPath, closeMobile)
 <template>
   <Icons />
   <a class="skip-link" href="#main-content">跳至主要内容</a>
-  <template v-if="!standalone">
+  <template v-if="!publicShell">
     <aside class="sidebar desktop-sidebar" aria-label="工作区导航">
       <div class="brand-row">
         <RouterLink class="brand" to="/">
@@ -227,7 +234,7 @@ watch(() => route.fullPath, closeMobile)
   </template>
   <template v-else>
     <header class="public-header">
-      <RouterLink class="brand" to="/">
+      <RouterLink class="brand" :to="auth.user ? '/' : '/plaza'">
         <span class="brand-mark" aria-hidden="true">问</span>
         <span class="brand-title">
           <strong class="brand-name">问序工坊</strong>
@@ -239,6 +246,10 @@ watch(() => route.fullPath, closeMobile)
           <Icon name="home" />
           返回工作台
         </RouterLink>
+        <RouterLink v-if="showGuestPlazaLink" class="text-button" to="/plaza">
+          <Icon name="compass" />
+          问卷广场
+        </RouterLink>
         <button
           class="icon-button"
           :aria-label="appearance.dark ? '切换浅色模式' : '切换深色模式'"
@@ -246,6 +257,7 @@ watch(() => route.fullPath, closeMobile)
         >
           <Icon :name="appearance.dark ? 'sun' : 'moon'" />
         </button>
+        <RouterLink v-if="showGuestPlazaCta" class="button" to="/login">登录 / 发布问卷</RouterLink>
       </div>
     </header>
     <main id="main-content" tabindex="-1">

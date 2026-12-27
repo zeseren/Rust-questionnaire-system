@@ -829,10 +829,14 @@ onBeforeUnmount(() => {
         <code class="receipt">回执编号：{{ receipt.receipt_id }}</code>
         <p class="hint mt">你的回答已成功提交。</p>
       </template>
-      <div v-if="auth.user" class="actions mt">
-        <RouterLink class="button" to="/">返回工作台</RouterLink>
+      <div class="actions receipt-actions mt">
+        <RouterLink v-if="auth.user" class="button" to="/">返回工作台</RouterLink>
+        <RouterLink class="text-button" to="/plaza">
+          <Icon name="compass" />
+          浏览校园问卷广场
+        </RouterLink>
       </div>
-      <p v-else class="hint mt">无需其他操作，可以关闭此页面。</p>
+      <p v-if="!auth.user" class="hint mt">无需其他操作，可以关闭此页面。</p>
     </section>
     <template v-else>
       <section v-if="terminalStatus" class="panel fill-status-panel" role="status">

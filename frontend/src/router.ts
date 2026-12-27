@@ -26,6 +26,12 @@ export const router = createRouter({
       meta: { auth: true, title: '我的问卷' },
     },
     {
+      path: '/plaza',
+      name: 'plaza',
+      component: () => import('./views/PlazaView.vue'),
+      meta: { public: true, title: '校园问卷广场' },
+    },
+    {
       path: '/archive',
       name: 'archive',
       component: () => import('./views/DashboardView.vue'),

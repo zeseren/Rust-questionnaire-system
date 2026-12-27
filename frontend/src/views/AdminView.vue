@@ -8,7 +8,14 @@ import { api, message, query } from '../api'
 import { dateTime, statusNames } from '../format'
 import { useResource } from '../resource'
 import { useAuth, useNotice } from '../stores'
-import type { AdminSurvey, AdminUser, Audit, Status, SurveyDocument } from '../types'
+import type {
+  AdminSurvey,
+  AdminUser,
+  Audit,
+  CampusCategory,
+  Status,
+  SurveyDocument,
+} from '../types'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
@@ -195,6 +202,13 @@ const actionNames: Record<string, string> = {
   take_down: '下架问卷',
   restore_survey: '恢复问卷',
 }
+const categoryNames: Record<CampusCategory, string> = {
+  course_feedback: '课程反馈',
+  event_signup: '活动报名',
+  academic_research: '学术调研',
+  campus_life: '校园生活',
+  self_assessment: '轻量测评',
+}
 </script>
 <template>
   <div class="page-heading">
@@ -316,6 +330,7 @@ const actionNames: Record<string, string> = {
           <tr>
             <th>问卷</th>
             <th>发布者账号 ID</th>
+            <th>广场公开 / 分类</th>
             <th>回收状态</th>
             <th>治理状态</th>
             <th>操作</th>
@@ -326,6 +341,16 @@ const actionNames: Record<string, string> = {
             <td>{{ survey.title || '无标题问卷' }}</td>
             <td>
               <code>{{ survey.owner_id }}</code>
+            </td>
+            <td>
+              <div class="admin-plaza-tags">
+                <span class="plaza-public-tag" :class="survey.is_public ? 'is-public' : 'is-link'">
+                  {{ survey.is_public ? '广场公开' : '仅链接访问' }}
+                </span>
+                <span v-if="survey.category" class="campus-badge" :class="`is-${survey.category}`">
+                  {{ categoryNames[survey.category] }}
+                </span>
+              </div>
             </td>
             <td>{{ statusNames[survey.status] }}</td>
             <td>{{ survey.taken_down ? '已下架' : '正常' }}</td>
@@ -431,10 +456,22 @@ const actionNames: Record<string, string> = {
         发布者账号 ID：
         <code>{{ detail.survey.owner_id }}</code>
       </p>
-      <p class="hint mt">
-        {{ statusNames[detail.survey.status] }} ·
-        {{ detail.survey.taken_down ? '已下架' : '未下架' }}
-      </p>
+      <div class="actions admin-plaza-tags mt">
+        <span class="hint">
+          {{ statusNames[detail.survey.status] }} ·
+          {{ detail.survey.taken_down ? '已下架' : '未下架' }}
+        </span>
+        <span class="plaza-public-tag" :class="detail.survey.is_public ? 'is-public' : 'is-link'">
+          {{ detail.survey.is_public ? '广场公开' : '仅链接访问' }}
+        </span>
+        <span
+          v-if="detail.survey.category"
+          class="campus-badge"
+          :class="`is-${detail.survey.category}`"
+        >
+          {{ categoryNames[detail.survey.category] }}
+        </span>
+      </div>
       <template v-if="detail.published_document">
         <p class="plain-text subtle mt">{{ detail.published_document.description }}</p>
         <p class="plain-text hint mt">收集目的：{{ detail.published_document.purpose }}</p>
@@ -446,6 +483,11 @@ const actionNames: Record<string, string> = {
           <h3>{{ index + 1 }}. {{ question.title }}</h3>
           <p v-if="'options' in question" class="plain-text">
             {{ question.options.map((option) => option.label).join('\n') }}
+          </p>
+          <p v-else-if="question.type === 'matrix_single'" class="plain-text">
+            子问题：{{ question.rows.map((row) => row.label).join('、') }} {{ '\n' }}量表等级：{{
+              question.columns.map((column) => `${column.label}(${column.score}分)`).join(' / ')
+            }}
           </p>
         </div>
       </template>

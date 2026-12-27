@@ -49,6 +49,10 @@
   --rose: #9e3b33;
   --rose-soft: #f9e8e6;
 
+  --plum: #6b3a5d;
+  --plum-soft: #f3eaf0;
+  --plum-border: #d6bcd0;
+
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -116,6 +120,10 @@
 
   --rose: #e07a72;
   --rose-soft: rgba(224, 122, 114, 0.14);
+
+  --plum: #c88bb5;
+  --plum-soft: rgba(200, 139, 181, 0.14);
+  --plum-border: rgba(200, 139, 181, 0.34);
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 28px -12px rgba(0, 0, 0, 0.55);
   --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.5), 0 24px 48px -12px rgba(0, 0, 0, 0.7);
@@ -1529,5 +1537,93 @@ h1 {
   }
   .hero-art {
     display: none;
+  }
+}
+
+/* Editorial Craft 印刷级 A4 PDF 基线：强制宣纸白底与松烟墨色盘，保持矢量图表准确显色 */
+@page {
+  size: A4 portrait;
+  margin: 15mm 14mm;
+}
+
+@media print {
+  :root,
+  :root[data-theme='dark'] {
+    color-scheme: light;
+    --bg-canvas: #ffffff;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f5f3ee;
+    --bg-well: #ece8df;
+    --bg-ink-panel: #181715;
+    --text-primary: #181715;
+    --text-secondary: #4a4640;
+    --text-muted: #6e6860;
+    --text-on-accent: #ffffff;
+    --border-hairline: #d8d2c6;
+    --border-strong: #9f988c;
+    --border-focus: #181715;
+    --surface: #ffffff;
+    --text: #181715;
+    --text-tertiary: #6e6860;
+    --accent: #b83f28;
+    --accent-fill: #b83f28;
+    --accent-soft: #faeae5;
+    --accent-border: #e5b3a4;
+    --jade: #1a5c47;
+    --jade-soft: #e4f1ec;
+    --jade-border: #a8d2c3;
+    --indigo: #254570;
+    --indigo-soft: #e7eef7;
+    --indigo-border: #b3c8e2;
+    --amber: #8a5612;
+    --amber-soft: #f9efe0;
+    --amber-border: #dfc294;
+    --rose: #9e3b33;
+    --rose-soft: #f9e8e6;
+    --plum: #6b3a5d;
+    --plum-soft: #f3eaf0;
+    --plum-border: #d6bcd0;
+    --shadow-card: none;
+    --shadow-float: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #181715 !important;
+    font-size: 11.5pt;
+    line-height: 1.5;
+  }
+
+  .sidebar,
+  .desktop-sidebar,
+  .mobile-nav-dialog,
+  .topbar,
+  .public-header,
+  .skip-link,
+  .toast,
+  .toolbar,
+  .no-print {
+    display: none !important;
+  }
+
+  .app {
+    margin-left: 0 !important;
+    display: block !important;
+    min-height: auto !important;
+  }
+
+  .main-content {
+    max-width: none !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 }

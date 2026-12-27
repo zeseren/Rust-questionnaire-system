@@ -7,7 +7,14 @@ import { computed, ref, watch } from 'vue'
 import { api, query } from '../api'
 import { dateTime, exact } from '../format'
 import { useResource } from '../resource'
-import type { Page, QuestionStatistics, ReportSelection, TextResponse } from '../types'
+import type {
+  MatrixRowStatistics,
+  OptionFrequency,
+  Page,
+  QuestionStatistics,
+  ReportSelection,
+  TextResponse,
+} from '../types'
 import ErrorNotice from './ErrorNotice.vue'
 import LoadingState from './LoadingState.vue'
 import Pagination from './Pagination.vue'
@@ -22,11 +29,74 @@ const props = defineProps<{
 }>()
 defineEmits<{ receipt: [id: string] }>()
 const page = ref(1)
+const matrixSort = ref<'original' | 'mean_desc'>('original')
 const maximum = computed(() =>
   props.question.type === 'rating'
     ? props.question.distribution.reduce((max, item) => Math.max(max, item.count), 1)
     : 1,
 )
+const matrixScale = computed(() => {
+  if (props.question.type !== 'matrix_single' || !props.question.columns.length) {
+    return { min: 0, max: 1 }
+  }
+  const scores = props.question.columns.map((column) => column.score)
+  const min = Math.min(...scores)
+  const max = Math.max(...scores)
+  return { min, max }
+})
+const sortedMatrixRows = computed<MatrixRowStatistics[]>(() => {
+  if (props.question.type !== 'matrix_single') return []
+  const indexed = props.question.rows.map((row, order) => ({ row, order }))
+  if (matrixSort.value === 'mean_desc') {
+    indexed.sort((a, b) => {
+      const am = a.row.mean
+      const bm = b.row.mean
+      if (am == null && bm == null) return a.order - b.order
+      if (am == null) return 1
+      if (bm == null) return -1
+      if (bm !== am) return bm - am
+      return a.order - b.order
+    })
+  }
+  return indexed.map((entry) => entry.row)
+})
+const topMatrixMean = computed<number | null>(() => {
+  if (props.question.type !== 'matrix_single') return null
+  const means = props.question.rows
+    .map((row) => row.mean)
+    .filter((value): value is number => value != null && Number.isFinite(value))
+  if (means.length < 2) return null
+  const max = Math.max(...means)
+  const min = Math.min(...means)
+  return max > min ? max : null
+})
+function formatScore(value: number | null | undefined): string {
+  return value == null || !Number.isFinite(value) ? '暂无数据' : value.toFixed(2)
+}
+function matrixMeanWidth(mean: number | null): string {
+  if (mean == null || !Number.isFinite(mean)) return '0%'
+  const { min, max } = matrixScale.value
+  if (min < 0) {
+    const span = max - min
+    const ratio = span > 0 ? ((mean - min) / span) * 100 : 100
+    return `${Math.max(4, Math.min(100, ratio))}%`
+  }
+  const ceiling = Math.max(max, mean, 1)
+  return `${Math.max(0, Math.min(100, (mean / ceiling) * 100))}%`
+}
+function matrixCell(row: MatrixRowStatistics, optionId: string): OptionFrequency | undefined {
+  return row.options.find((option) => option.option_id === optionId)
+}
+function matrixHeatLevel(option: OptionFrequency | undefined): number {
+  if (!option || option.count <= 0) return 0
+  const ratio = option.proportion ?? 0
+  if (ratio <= 0) return 0
+  if (ratio <= 0.15) return 1
+  if (ratio <= 0.35) return 2
+  if (ratio <= 0.55) return 3
+  if (ratio <= 0.75) return 4
+  return 5
+}
 const isText = computed(() => props.question.type === 'text' || props.question.type === 'textarea')
 const responses = useResource(
   () =>
@@ -120,6 +190,134 @@ function width(value: number | null) {
         <strong>{{ exact(question.max) }}</strong>
       </div>
     </div>
+    <template v-else-if="question.type === 'matrix_single'">
+      <div class="number-stats matrix-stats-summary">
+        <div>
+          <span class="hint">整题总均分</span>
+          <strong class="mono">{{ formatScore(question.overall_mean) }}</strong>
+        </div>
+        <div>
+          <span class="hint">量表分值区间</span>
+          <strong class="mono">{{ matrixScale.min }}–{{ matrixScale.max }} 分</strong>
+        </div>
+        <div>
+          <span class="hint">子问题维度</span>
+          <strong class="mono">{{ question.rows.length }} 项</strong>
+        </div>
+      </div>
+
+      <div class="matrix-mean-section">
+        <div class="matrix-subhead">
+          <div>
+            <h3>各维度均分对比</h3>
+            <p class="hint">按量表列分值计算各子问题算术均分，支持按题面原序或均分降序对比。</p>
+          </div>
+          <div class="crosstab-mode-group matrix-sort-toggle" role="group" aria-label="维度排序">
+            <button
+              type="button"
+              class="tab"
+              :aria-pressed="matrixSort === 'original'"
+              @click="matrixSort = 'original'"
+            >
+              原序
+            </button>
+            <button
+              type="button"
+              class="tab"
+              :aria-pressed="matrixSort === 'mean_desc'"
+              @click="matrixSort = 'mean_desc'"
+            >
+              按均分降序
+            </button>
+          </div>
+        </div>
+
+        <div class="matrix-mean-list">
+          <div v-for="(row, rowIdx) in sortedMatrixRows" :key="row.row_id" class="matrix-mean-row">
+            <div class="matrix-mean-label-row">
+              <span class="matrix-mean-title">
+                <span v-if="matrixSort === 'mean_desc'" class="matrix-rank-tag mono">
+                  #{{ rowIdx + 1 }}
+                </span>
+                {{ row.label }}
+                <span
+                  v-if="topMatrixMean != null && row.mean === topMatrixMean"
+                  class="metric-badge is-jade"
+                >
+                  均分最高
+                </span>
+              </span>
+              <span class="matrix-mean-score mono">
+                {{ formatScore(row.mean) }}
+                <span class="hint">（{{ row.answered_count }} 份）</span>
+              </span>
+            </div>
+            <div class="bar-track matrix-mean-track" aria-hidden="true">
+              <div
+                class="bar-fill"
+                :class="{ 'is-top': topMatrixMean != null && row.mean === topMatrixMean }"
+                :style="{ width: matrixMeanWidth(row.mean) }"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="matrix-heat-section">
+        <div class="matrix-subhead">
+          <div>
+            <h3>选项分布热力明细表</h3>
+            <p class="hint">各子行占比分母为该子行有效回答数，列头括号标注李克特计分值。</p>
+          </div>
+          <div class="crosstab-heat-legend" aria-hidden="true">
+            <span>低</span>
+            <i class="heat-swatch is-heat-1"></i>
+            <i class="heat-swatch is-heat-2"></i>
+            <i class="heat-swatch is-heat-3"></i>
+            <i class="heat-swatch is-heat-4"></i>
+            <i class="heat-swatch is-heat-5"></i>
+            <span>高</span>
+          </div>
+        </div>
+
+        <div class="table-container matrix-heat-wrap">
+          <table class="crosstab-table matrix-heat-table">
+            <thead>
+              <tr>
+                <th class="crosstab-corner">子问题维度</th>
+                <th v-for="col in question.columns" :key="col.option_id">
+                  <div>{{ col.label }}</div>
+                  <div class="matrix-col-score mono">{{ col.score }} 分</div>
+                </th>
+                <th class="crosstab-total-col">均分</th>
+                <th class="crosstab-total-col">有效答卷</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in sortedMatrixRows" :key="row.row_id">
+                <th scope="row" class="crosstab-row-head">{{ row.label }}</th>
+                <td
+                  v-for="col in question.columns"
+                  :key="col.option_id"
+                  class="crosstab-cell"
+                  :class="`is-heat-${matrixHeatLevel(matrixCell(row, col.option_id))}`"
+                  :title="`${row.label} · ${col.label}（${col.score} 分）：${matrixCell(row, col.option_id)?.count ?? 0} 份 · ${percent(matrixCell(row, col.option_id)?.proportion ?? null)}`"
+                >
+                  <span class="crosstab-cell-main mono">
+                    {{ percent(matrixCell(row, col.option_id)?.proportion ?? null) }}
+                  </span>
+                  <span class="crosstab-cell-sub mono">
+                    {{ matrixCell(row, col.option_id)?.count ?? 0 }} 份
+                  </span>
+                </td>
+                <td class="crosstab-total-cell mono">{{ formatScore(row.mean) }}</td>
+                <td class="crosstab-total-cell mono">{{ row.answered_count }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
     <template v-else>
       <ErrorNotice :message="responses.error.value" retry @retry="responses.refresh" />
       <LoadingState v-if="responses.loading.value" />
