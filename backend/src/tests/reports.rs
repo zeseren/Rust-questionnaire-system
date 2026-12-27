@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    domain::{AnswerState, Choice, Document, DocumentLogic, Question, QuestionKind},
+    domain::{
+        AnswerState, Choice, Document, DocumentLogic, MatrixColumn, MatrixRow, Question,
+        QuestionKind,
+    },
     entities::Outcome,
     error::{AppError, AppResult},
     http::ApiQuery,
@@ -1374,7 +1377,7 @@ fn cross_tab_csv_export_encodes_all_sections_and_protects_formula_cells() {
         col_answer: Some(&s1),
     });
 
-    let computed = compute_cross_tab(&row_q, &col_q, &samples).expect("计算成功");
+    let computed = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
     let range = TimeRange::parse(&过滤(None, None)).expect("空时间合法");
     let resp = CrossTabResponse {
         selection: range.selection(Uuid::now_v7(), 2),
@@ -1420,4 +1423,304 @@ async fn openapi_includes_cross_tab_json_and_csv_routes() {
             .unwrap_or_else(|| panic!("OpenAPI 缺少路由：{path}"));
         assert!(item.get("get").is_some(), "{path} 必须声明 GET");
     }
+}
+
+fn 矩阵题目(title: &str) -> (Question, Vec<MatrixRow>, Vec<MatrixColumn>) {
+    let rows = vec![
+        MatrixRow {
+            id: Uuid::now_v7(),
+            label: "教学准备".to_owned(),
+        },
+        MatrixRow {
+            id: Uuid::now_v7(),
+            label: "课堂互动".to_owned(),
+        },
+        MatrixRow {
+            id: Uuid::now_v7(),
+            label: "作业反馈".to_owned(),
+        },
+    ];
+    let columns = vec![
+        MatrixColumn {
+            id: Uuid::now_v7(),
+            label: "不满意".to_owned(),
+            score: 1,
+        },
+        MatrixColumn {
+            id: Uuid::now_v7(),
+            label: "一般".to_owned(),
+            score: 3,
+        },
+        MatrixColumn {
+            id: Uuid::now_v7(),
+            label: "非常满意".to_owned(),
+            score: 5,
+        },
+    ];
+    let question = 题目(
+        Uuid::now_v7(),
+        title,
+        QuestionKind::MatrixSingle {
+            rows: rows.clone(),
+            columns: columns.clone(),
+        },
+    );
+    (question, rows, columns)
+}
+
+/// 矩阵量表题统计按子行计算频次占比与李克特均分并排除空子行求总均分
+#[tokio::test]
+async fn matrix_single_statistics_compute_row_frequencies_means_and_overall_mean() {
+    let (题, mrows, mcols) = 矩阵题目("课程教学质量评价");
+    let 时间 = 时刻("2026-10-20T00:00:00Z");
+
+    // 1. 空样本集：均分与占比均为 None
+    let 空统计 = summarize_question(&题, &[]).expect("空样本统计成功");
+    match 空统计.statistics {
+        QuestionStatisticsData::MatrixSingle {
+            columns,
+            rows,
+            overall_mean,
+        } => {
+            assert_eq!(columns.len(), 3);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(overall_mean, None);
+            assert!(
+                rows.iter()
+                    .all(|r| r.answered_count == 0 && r.mean.is_none())
+            );
+        }
+        _ => panic!("矩阵题必须返回矩阵统计"),
+    }
+
+    // 2. 4 份 complete（2 份作答含部分子行、1 份适用未答、1 份规则跳过）+ 1 份 screen_out
+    // r0: [col2(5), col1(3)] -> answered=2, unanswered=1 (applicable=3), mean=4.0
+    // r1: [col0(1)] -> answered=1, unanswered=2, mean=1.0
+    // r2: [] -> answered=0, unanswered=3, mean=None
+    // overall_mean = (4.0 + 1.0) / 2 = 2.5（仅平均非空子行均值）
+    let rows = vec![
+        单题行(
+            时间,
+            题.id,
+            Some(json!({
+                mrows[0].id.to_string(): mcols[2].id.to_string(),
+                mrows[1].id.to_string(): mcols[0].id.to_string(),
+            })),
+            AnswerState::Answered,
+        ),
+        单题行(
+            时间,
+            题.id,
+            Some(json!({
+                mrows[0].id.to_string(): mcols[1].id.to_string(),
+            })),
+            AnswerState::Answered,
+        ),
+        单题行(时间, 题.id, None, AnswerState::Unanswered),
+        单题行(时间, 题.id, None, AnswerState::Skipped),
+        SnapshotRow {
+            outcome: Outcome::ScreenOut,
+            ..单题行(
+                时间,
+                题.id,
+                Some(json!({
+                    mrows[2].id.to_string(): mcols[2].id.to_string(),
+                })),
+                AnswerState::Answered,
+            )
+        },
+    ];
+
+    let 统计 = summarize_question(&题, &rows).expect("矩阵统计成功");
+    assert_eq!(统计.answered_count, 2);
+    assert_eq!(统计.applicable_count, 3);
+    assert_eq!(统计.unanswered_count, 1);
+    assert_eq!(统计.skipped_count, 1);
+    match 统计.statistics {
+        QuestionStatisticsData::MatrixSingle {
+            columns,
+            rows,
+            overall_mean,
+        } => {
+            assert_eq!(columns.len(), 3);
+            assert_eq!(columns[0].score, 1);
+            assert_eq!(columns[2].score, 5);
+            assert_eq!(rows[0].answered_count, 2);
+            assert_eq!(rows[0].unanswered_count, 1);
+            assert_eq!(rows[0].options[0].count, 0);
+            assert_eq!(rows[0].options[1].count, 1);
+            assert_eq!(rows[0].options[1].proportion, Some(0.5));
+            assert_eq!(rows[0].options[2].count, 1);
+            assert_eq!(rows[0].options[2].proportion, Some(0.5));
+            assert_eq!(rows[0].mean, Some(4.0));
+
+            assert_eq!(rows[1].answered_count, 1);
+            assert_eq!(rows[1].unanswered_count, 2);
+            assert_eq!(rows[1].options[0].count, 1);
+            assert_eq!(rows[1].options[0].proportion, Some(1.0));
+            assert_eq!(rows[1].mean, Some(1.0));
+
+            assert_eq!(rows[2].answered_count, 0);
+            assert_eq!(rows[2].unanswered_count, 3);
+            assert!(
+                rows[2]
+                    .options
+                    .iter()
+                    .all(|o| o.count == 0 && o.proportion.is_none())
+            );
+            assert_eq!(rows[2].mean, None);
+
+            assert_eq!(
+                overall_mean,
+                Some(2.5),
+                "总体均分只对非空子行均值取算术平均"
+            );
+        }
+        _ => panic!("矩阵题必须返回矩阵统计"),
+    }
+
+    // 3. 损坏的已存矩阵答案返回 500 且不泄露内容
+    for bad in [
+        json!("不是对象"),
+        json!({ Uuid::now_v7().to_string(): mcols[0].id.to_string() }),
+        json!({ mrows[0].id.to_string(): "未知列秘密" }),
+    ] {
+        let bad_rows = vec![单题行(时间, 题.id, Some(bad), AnswerState::Answered)];
+        let err = summarize_question(&题, &bad_rows)
+            .err()
+            .expect("损坏矩阵答案必须报错");
+        let (status, _, body) = error_json(err).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.to_string().contains("未知列秘密"));
+    }
+}
+
+/// 矩阵量表题_csv_按子行展开为独立列防护公式注入且有规则时末尾附单列状态
+#[test]
+fn csv_export_expands_matrix_single_subrows_with_formula_protection_and_optional_state() {
+    let (题, mrows, mcols) = 矩阵题目("=教学评教");
+    let 时间 = 时刻("2026-10-20T00:00:00Z");
+    let 版本 = Uuid::now_v7();
+
+    let rows = vec![
+        单题行(
+            时间,
+            题.id,
+            Some(json!({
+                mrows[0].id.to_string(): mcols[2].id.to_string(),
+                mrows[2].id.to_string(): mcols[0].id.to_string(),
+            })),
+            AnswerState::Answered,
+        ),
+        单题行(时间, 题.id, None, AnswerState::Skipped),
+    ];
+
+    // 无逻辑版本：7 固定列 + 3 子行列 = 10 列
+    let 无逻辑文档 = 单题文档(题.clone());
+    let 字节 = encode_csv(&无逻辑文档, 版本, 1, &rows).expect("无逻辑导出成功");
+    let (表头, 记录) = 解析_csv(&字节);
+    assert_eq!(表头.len(), 10);
+    for (idx, mrow) in mrows.iter().enumerate() {
+        assert_eq!(
+            &表头[7 + idx],
+            format!("'=教学评教 · {} [{}:{}]", mrow.label, 题.id, mrow.id).as_str(),
+            "矩阵子行表头必须按约定展开并防护公式注入"
+        );
+    }
+    assert_eq!(&记录[0][7], mcols[2].id.to_string().as_str());
+    assert_eq!(&记录[0][8], "", "未答子行必须留空");
+    assert_eq!(&记录[0][9], mcols[0].id.to_string().as_str());
+    assert_eq!(&记录[1][7], "");
+    assert_eq!(&记录[1][8], "");
+    assert_eq!(&记录[1][9], "");
+
+    // 有逻辑版本：7 固定列 + 3 子行列 + 1 状态列 = 11 列
+    let mut 有逻辑文档 = 无逻辑文档;
+    有逻辑文档.logic = Some(DocumentLogic {
+        flow: None,
+        dsl_version: 1u32.into(),
+        semantics_version: 1u32.into(),
+        variables: Vec::new(),
+        rules: Vec::new(),
+        aliases: BTreeMap::new(),
+    });
+    let 字节 = encode_csv(&有逻辑文档, 版本, 1, &rows).expect("有逻辑导出成功");
+    let (表头, 记录) = 解析_csv(&字节);
+    assert_eq!(表头.len(), 11, "矩阵题有规则时只在最后一列后附 1 列状态");
+    assert_eq!(&表头[10], format!("状态 [{}]", 题.id).as_str());
+    assert_eq!(&记录[0][10], "已答");
+    assert_eq!(&记录[1][10], "规则跳过");
+}
+
+/// 交叉分析查询支持矩阵子行参数并输出含李克特分组均值的交叉表_csv
+#[tokio::test]
+async fn cross_tab_query_extracts_matrix_sub_ids_and_exports_matrix_csv() {
+    let (单选, 甲, 乙) = 单选题目();
+    let (矩阵, mrows, mcols) = 矩阵题目("=课程量表");
+
+    let uri = format!(
+        "/api/surveys/s/cross-tab?row_question_id={}&col_question_id={}&col_sub_id={}",
+        单选.id, 矩阵.id, mrows[0].id
+    );
+    let parsed: CrossTabQuery = 抽取查询(&uri).await.expect("带矩阵子行的查询必须可抽取");
+    assert_eq!(parsed.row_question_id, 单选.id);
+    assert_eq!(parsed.row_sub_id, None);
+    assert_eq!(parsed.col_question_id, 矩阵.id);
+    assert_eq!(parsed.col_sub_id, Some(mrows[0].id));
+
+    查询拒绝::<CrossTabQuery>(&format!(
+        "/api/surveys/s/cross-tab?row_question_id={}&col_question_id={}&col_sub_id=not-a-uuid",
+        单选.id, 矩阵.id
+    ))
+    .await;
+
+    let va = json!(甲.id);
+    let vb = json!(乙.id);
+    let m_high = json!({ mrows[0].id.to_string(): mcols[2].id.to_string() });
+    let m_low = json!({ mrows[0].id.to_string(): mcols[0].id.to_string() });
+    let mut samples = Vec::new();
+    for _ in 0..8 {
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&va),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_high),
+        });
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&vb),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_low),
+        });
+    }
+    let computed = compute_cross_tab(&单选, None, &矩阵, Some(mrows[0].id), &samples)
+        .expect("矩阵交叉计算成功");
+    let range = TimeRange::parse(&过滤(None, None)).expect("空时间合法");
+    let resp = CrossTabResponse {
+        selection: range.selection(Uuid::now_v7(), 1),
+        sample_summary: computed.sample_summary,
+        row_question: computed.row_question,
+        col_question: computed.col_question,
+        columns: computed.columns,
+        rows: computed.rows,
+        column_totals: computed.column_totals,
+        chi_square: computed.chi_square,
+        chi_square_note: computed.chi_square_note,
+    };
+    let bytes = encode_cross_tab_csv(&resp, &ChannelFilter::All, None).expect("矩阵交叉 CSV 成功");
+    let text = String::from_utf8(bytes).expect("UTF-8");
+    assert!(
+        text.contains("'=课程量表 · 教学准备"),
+        "矩阵子行题干公式前缀必须防护"
+    );
+    assert!(
+        text.contains("分组数值统计"),
+        "矩阵量表列题必须输出李克特分组数值统计"
+    );
+    assert!(text.contains("5.0000"), "高分组均值应为 5.0000");
+    assert!(text.contains("1.0000"), "低分组均值应为 1.0000");
+    assert!(
+        text.contains("卡方统计量 (chi2)"),
+        "矩阵子行互斥列联必须输出卡方摘要"
+    );
 }

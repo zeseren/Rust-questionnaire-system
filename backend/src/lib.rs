@@ -8,6 +8,7 @@ mod entities;
 mod error;
 mod http;
 mod migration;
+mod plaza;
 mod reports;
 mod repository;
 mod security;
@@ -140,6 +141,7 @@ fn router(state: AppState) -> Router {
         .merge(auth::router())
         .merge(surveys::router())
         .merge(submissions::router())
+        .merge(plaza::router())
         .merge(reports::router())
         .merge(admin::router())
         .routes(routes!(health))

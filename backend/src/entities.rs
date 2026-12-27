@@ -60,6 +60,24 @@ pub(crate) enum FillingMode {
     LoginOnce,
 }
 
+/// 校园问卷广场五大分类；与 `surveys.category` 的 CHECK 约束及前端 DTO 一一对应。
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, EnumIter, DeriveActiveEnum,
+)]
+#[serde(rename_all = "snake_case")]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub(crate) enum CampusCategory {
+    CourseFeedback,
+    EventSignup,
+    AcademicResearch,
+    CampusLife,
+    SelfAssessment,
+}
+
 /// 账号角色；注册只能创建 user，admin 仅由受控 CLI 创建。
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, EnumIter, DeriveActiveEnum,
@@ -155,7 +173,7 @@ pub(crate) mod session {
 }
 
 pub(crate) mod survey {
-    use super::{FillingMode, SurveyStatus};
+    use super::{CampusCategory, FillingMode, SurveyStatus};
     use sea_orm::entity::prelude::*;
 
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -171,6 +189,8 @@ pub(crate) mod survey {
         pub max_responses: Option<i32>,
         pub complete_count: i32,
         pub access_code_hash: Option<String>,
+        pub is_public: bool,
+        pub category: Option<CampusCategory>,
         pub taken_down: bool,
         #[sea_orm(column_type = "JsonBinary")]
         pub draft: Json,

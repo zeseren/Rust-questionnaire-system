@@ -82,6 +82,8 @@ pub(crate) fn survey_model() -> survey::Model {
         max_responses: None,
         complete_count: 0,
         access_code_hash: None,
+        is_public: false,
+        category: None,
         taken_down: false,
         draft: serde_json::to_value(survey_document()).expect("草稿必须可序列化"),
         revision: 1,

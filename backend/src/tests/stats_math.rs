@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    domain::{AnswerState, Choice, Question, QuestionKind},
+    domain::{AnswerState, Choice, MatrixColumn, MatrixRow, Question, QuestionKind},
     stats_math::{
         CrossTabSample, chi_square_p_value, compute_cross_tab, ln_gamma, numeric_summary,
         pearson_chi_square_from_counts, regularized_gamma_q, validate_cross_tab_questions,
@@ -266,7 +266,7 @@ fn three_state_skipped_samples_are_excluded_and_preserve_identity() {
         },
     ];
 
-    let res = compute_cross_tab(&row_q, &col_q, &samples).expect("计算成功");
+    let res = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
     let s = &res.sample_summary;
     assert_eq!(s.complete_count, 7);
     assert_eq!(s.excluded_skipped_count, 3);
@@ -290,7 +290,8 @@ fn three_state_skipped_samples_are_excluded_and_preserve_identity() {
         col_state: Some(AnswerState::Skipped),
         col_answer: None,
     }];
-    let empty_res = compute_cross_tab(&row_q, &col_q, &all_skipped).expect("全跳过空表合法");
+    let empty_res =
+        compute_cross_tab(&row_q, None, &col_q, None, &all_skipped).expect("全跳过空表合法");
     assert_eq!(empty_res.sample_summary.complete_count, 1);
     assert_eq!(empty_res.sample_summary.excluded_skipped_count, 1);
     assert_eq!(empty_res.sample_summary.joint_answered_count, 0);
@@ -346,7 +347,7 @@ fn multiple_choice_disables_chi_square_and_explains_reason() {
         },
     ];
 
-    let res = compute_cross_tab(&row_q, &col_q, &samples).expect("计算成功");
+    let res = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
     assert!(res.col_question.multiple);
     assert!(!res.row_question.multiple);
     assert!(res.chi_square.is_none(), "多选题不能输出卡方结果");
@@ -425,7 +426,8 @@ fn rating_and_number_column_questions_compute_grouped_numeric_summaries() {
             col_answer: Some(&s1),
         },
     ];
-    let rating_res = compute_cross_tab(&row_q, &rating_q, &rating_samples).expect("评分交叉成功");
+    let rating_res =
+        compute_cross_tab(&row_q, None, &rating_q, None, &rating_samples).expect("评分交叉成功");
     assert_eq!(rating_res.columns.len(), 3);
     assert_eq!(rating_res.columns[0].key, "1");
     assert_eq!(rating_res.columns[0].label, "1 分");
@@ -482,7 +484,8 @@ fn rating_and_number_column_questions_compute_grouped_numeric_summaries() {
             col_answer: Some(&n40),
         },
     ];
-    let num_res = compute_cross_tab(&row_q, &number_q, &num_samples).expect("数字列题交叉成功");
+    let num_res =
+        compute_cross_tab(&row_q, None, &number_q, None, &num_samples).expect("数字列题交叉成功");
     assert!(num_res.columns.is_empty());
     assert!(num_res.column_totals.is_empty());
     assert!(num_res.rows[0].cells.is_empty());
@@ -634,13 +637,13 @@ async fn cross_tab_question_validation_enforces_type_and_span_boundaries() {
         rating_wide.clone(),
     ];
 
-    validate_cross_tab_questions(&questions, single.id, rating_ok.id)
+    validate_cross_tab_questions(&questions, single.id, None, rating_ok.id, None)
         .expect("单选 × 跨度 20 评分合法");
-    validate_cross_tab_questions(&questions, rating_ok.id, number.id)
+    validate_cross_tab_questions(&questions, rating_ok.id, None, number.id, None)
         .expect("跨度 20 评分 × 数字合法");
 
     // 缺失题目 -> 404
-    let missing = validate_cross_tab_questions(&questions, Uuid::new_v4(), single.id)
+    let missing = validate_cross_tab_questions(&questions, Uuid::new_v4(), None, single.id, None)
         .expect_err("未知题目应 404");
     assert_eq!(error_json(missing).await.0, StatusCode::NOT_FOUND);
 
@@ -653,8 +656,8 @@ async fn cross_tab_question_validation_enforces_type_and_span_boundaries() {
         ("超跨度评分作行题", rating_wide.id, single.id),
         ("超跨度评分作列题", single.id, rating_wide.id),
     ] {
-        let err =
-            validate_cross_tab_questions(&questions, row_id, col_id).expect_err("非法组合必须 422");
+        let err = validate_cross_tab_questions(&questions, row_id, None, col_id, None)
+            .expect_err("非法组合必须 422");
         let (status, _, body) = error_json(err).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{desc}");
         assert_eq!(body["error"]["code"], "validation_failed", "{desc}");
@@ -687,8 +690,281 @@ async fn cross_tab_rejects_corrupted_stored_answer_without_leaking_value() {
         col_state: Some(AnswerState::Answered),
         col_answer: Some(&bad_col),
     }];
-    let err = compute_cross_tab(&row_q, &col_q, &samples).expect_err("损坏答案必须报错");
+    let err =
+        compute_cross_tab(&row_q, None, &col_q, None, &samples).expect_err("损坏答案必须报错");
     let (status, _, body) = error_json(err).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!body.to_string().contains("敏感文本"));
+}
+
+fn 矩阵夹具() -> (Question, Vec<MatrixRow>, Vec<MatrixColumn>) {
+    let rows = vec![
+        MatrixRow {
+            id: Uuid::now_v7(),
+            label: "授课清晰".to_owned(),
+        },
+        MatrixRow {
+            id: Uuid::now_v7(),
+            label: "收获程度".to_owned(),
+        },
+    ];
+    let cols = vec![
+        MatrixColumn {
+            id: Uuid::now_v7(),
+            label: "不同意".to_owned(),
+            score: 1,
+        },
+        MatrixColumn {
+            id: Uuid::now_v7(),
+            label: "同意".to_owned(),
+            score: 5,
+        },
+    ];
+    let q = 题目(
+        "课程评教矩阵",
+        QuestionKind::MatrixSingle {
+            rows: rows.clone(),
+            columns: cols.clone(),
+        },
+    );
+    (q, rows, cols)
+}
+
+/// 矩阵子行交叉校验允许同矩阵不同子行交叉并拦截缺子行非法子行与同子行自交叉
+#[tokio::test]
+async fn matrix_single_cross_tab_validation_allows_distinct_subrows_and_rejects_invalid_combinations()
+ {
+    let single = 题目(
+        "年级",
+        QuestionKind::SingleChoice {
+            options: vec![选项("大一"), 选项("大二")],
+        },
+    );
+    let number = 题目(
+        "绩点",
+        QuestionKind::Number {
+            integer: false,
+            min: None,
+            max: None,
+        },
+    );
+    let (matrix, mrows, _) = 矩阵夹具();
+    let questions = vec![single.clone(), number.clone(), matrix.clone()];
+
+    // 合法组合
+    validate_cross_tab_questions(&questions, single.id, None, matrix.id, Some(mrows[0].id))
+        .expect("单选 × 矩阵子行合法");
+    validate_cross_tab_questions(&questions, matrix.id, Some(mrows[0].id), single.id, None)
+        .expect("矩阵子行 × 单选合法");
+    validate_cross_tab_questions(&questions, matrix.id, Some(mrows[0].id), number.id, None)
+        .expect("矩阵子行 × 数字题合法");
+    validate_cross_tab_questions(
+        &questions,
+        matrix.id,
+        Some(mrows[0].id),
+        matrix.id,
+        Some(mrows[1].id),
+    )
+    .expect("同一矩阵题的不同子行之间允许交叉分析");
+
+    let unknown_sub = Uuid::now_v7();
+    for (desc, r_id, r_sub, c_id, c_sub) in [
+        ("行矩阵缺子行", matrix.id, None, single.id, None),
+        ("列矩阵缺子行", single.id, None, matrix.id, None),
+        (
+            "行矩阵未知子行",
+            matrix.id,
+            Some(unknown_sub),
+            single.id,
+            None,
+        ),
+        (
+            "列矩阵未知子行",
+            single.id,
+            None,
+            matrix.id,
+            Some(unknown_sub),
+        ),
+        (
+            "同矩阵同子行自交叉",
+            matrix.id,
+            Some(mrows[0].id),
+            matrix.id,
+            Some(mrows[0].id),
+        ),
+        (
+            "非矩阵行题误传子行",
+            single.id,
+            Some(mrows[0].id),
+            matrix.id,
+            Some(mrows[0].id),
+        ),
+        (
+            "非矩阵列题误传子行",
+            matrix.id,
+            Some(mrows[0].id),
+            single.id,
+            Some(mrows[0].id),
+        ),
+    ] {
+        let err = validate_cross_tab_questions(&questions, r_id, r_sub, c_id, c_sub)
+            .expect_err("非法矩阵交叉组合必须返回 422");
+        let (status, _, body) = error_json(err).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{desc}");
+        assert_eq!(body["error"]["code"], "validation_failed", "{desc}");
+    }
+}
+
+/// 矩阵子行交叉分析同步计算列联卡方与李克特分值分组均值并正确处理部分作答与同矩阵双子行
+#[test]
+fn matrix_single_subrow_cross_tab_computes_contingency_chi_square_and_likert_score_summary() {
+    let g1 = 选项("文科");
+    let g2 = 选项("理工");
+    let single = 题目(
+        "学科",
+        QuestionKind::SingleChoice {
+            options: vec![g1.clone(), g2.clone()],
+        },
+    );
+    let (matrix, mrows, mcols) = 矩阵夹具();
+
+    let vg1 = json!(g1.id);
+    let vg2 = json!(g2.id);
+    // 文科：3 份选 col1(5 分)，1 份选 col0(1 分) -> mean = 4.0, median = 5.0
+    // 理工：1 份选 col1(5 分)，3 份选 col0(1 分) -> mean = 2.0, median = 1.0
+    let m_both_high = json!({
+        mrows[0].id.to_string(): mcols[1].id.to_string(),
+        mrows[1].id.to_string(): mcols[1].id.to_string(),
+    });
+    let m_both_low = json!({
+        mrows[0].id.to_string(): mcols[0].id.to_string(),
+        mrows[1].id.to_string(): mcols[0].id.to_string(),
+    });
+    let m_partial_only_r1 = json!({
+        mrows[1].id.to_string(): mcols[1].id.to_string(),
+    });
+
+    let mut samples = Vec::new();
+    for _ in 0..3 {
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&vg1),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_both_high),
+        });
+        samples.push(CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&vg2),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_both_low),
+        });
+    }
+    samples.push(CrossTabSample {
+        row_state: Some(AnswerState::Answered),
+        row_answer: Some(&vg1),
+        col_state: Some(AnswerState::Answered),
+        col_answer: Some(&m_both_low),
+    });
+    samples.push(CrossTabSample {
+        row_state: Some(AnswerState::Answered),
+        row_answer: Some(&vg2),
+        col_state: Some(AnswerState::Answered),
+        col_answer: Some(&m_both_high),
+    });
+    // 可选矩阵只答了 r1 未答 r0 -> 对 r0 交叉分析须计入 unanswered_either_count
+    samples.push(CrossTabSample {
+        row_state: Some(AnswerState::Answered),
+        row_answer: Some(&vg1),
+        col_state: Some(AnswerState::Answered),
+        col_answer: Some(&m_partial_only_r1),
+    });
+    // 规则跳过 -> 计入 excluded_skipped_count
+    samples.push(CrossTabSample {
+        row_state: Some(AnswerState::Answered),
+        row_answer: Some(&vg2),
+        col_state: Some(AnswerState::Skipped),
+        col_answer: None,
+    });
+
+    let res = compute_cross_tab(&single, None, &matrix, Some(mrows[0].id), &samples)
+        .expect("单选 × 矩阵子行计算成功");
+    assert_eq!(res.col_question.kind, "matrix_single");
+    assert_eq!(res.col_question.title, "课程评教矩阵 · 授课清晰");
+    assert!(!res.col_question.multiple);
+    assert_eq!(res.sample_summary.complete_count, 10);
+    assert_eq!(res.sample_summary.excluded_skipped_count, 1);
+    assert_eq!(res.sample_summary.both_applicable_count, 9);
+    assert_eq!(res.sample_summary.unanswered_either_count, 1);
+    assert_eq!(res.sample_summary.joint_answered_count, 8);
+
+    // 2×2 列联表 [[1, 3], [3, 1]] -> chi2 = 2.0, df = 1, Cramer's V = 0.5
+    let chi = res
+        .chi_square
+        .as_ref()
+        .expect("矩阵子行应计算 Pearson 卡方");
+    assert!((chi.value - 2.0).abs() < 1e-12);
+    assert_eq!(chi.degrees_of_freedom, 1);
+    assert!((chi.cramers_v.expect("V") - 0.5).abs() < 1e-12);
+
+    let num0 = res.rows[0].numeric_summary.as_ref().expect("文科均分摘要");
+    assert_eq!(num0.count, 4);
+    assert_eq!(num0.mean, Some(4.0));
+    assert_eq!(num0.median, Some(5.0));
+    let num1 = res.rows[1].numeric_summary.as_ref().expect("理工均分摘要");
+    assert_eq!(num1.count, 4);
+    assert_eq!(num1.mean, Some(2.0));
+    assert_eq!(num1.median, Some(1.0));
+
+    // 同矩阵不同子行之间交叉：r0 × r1
+    let same_matrix_samples = vec![
+        CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&m_both_high),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_both_high),
+        },
+        CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&m_both_low),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_both_low),
+        },
+        CrossTabSample {
+            row_state: Some(AnswerState::Answered),
+            row_answer: Some(&m_partial_only_r1),
+            col_state: Some(AnswerState::Answered),
+            col_answer: Some(&m_partial_only_r1),
+        },
+    ];
+    let self_res = compute_cross_tab(
+        &matrix,
+        Some(mrows[0].id),
+        &matrix,
+        Some(mrows[1].id),
+        &same_matrix_samples,
+    )
+    .expect("同矩阵不同子行交叉成功");
+    assert_eq!(self_res.row_question.title, "课程评教矩阵 · 授课清晰");
+    assert_eq!(self_res.col_question.title, "课程评教矩阵 · 收获程度");
+    assert_eq!(self_res.sample_summary.joint_answered_count, 2);
+    assert_eq!(self_res.sample_summary.unanswered_either_count, 1);
+    assert_eq!(self_res.rows[0].cells[0].count, 1);
+    assert_eq!(self_res.rows[1].cells[1].count, 1);
+    assert_eq!(
+        self_res.rows[0]
+            .numeric_summary
+            .as_ref()
+            .expect("r1 均分")
+            .mean,
+        Some(1.0)
+    );
+    assert_eq!(
+        self_res.rows[1]
+            .numeric_summary
+            .as_ref()
+            .expect("r1 均分")
+            .mean,
+        Some(5.0)
+    );
+    assert!(self_res.chi_square.is_some());
 }

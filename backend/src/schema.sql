@@ -25,6 +25,8 @@ CREATE TABLE surveys (
     max_responses integer CHECK (max_responses IS NULL OR (max_responses >= 1 AND max_responses <= 1000000)),
     complete_count integer NOT NULL DEFAULT 0 CHECK (complete_count >= 0),
     access_code_hash text CHECK (access_code_hash IS NULL OR char_length(access_code_hash) = 64),
+    is_public boolean NOT NULL DEFAULT false,
+    category text CHECK (category IN ('course_feedback', 'event_signup', 'academic_research', 'campus_life', 'self_assessment')),
     taken_down boolean NOT NULL DEFAULT false,
     draft jsonb NOT NULL CHECK (jsonb_typeof(draft) = 'object'),
     revision bigint NOT NULL CHECK (revision > 0),
@@ -32,12 +34,16 @@ CREATE TABLE surveys (
     created_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL,
     CHECK (open_at IS NULL OR deadline IS NULL OR open_at < deadline),
+    CHECK (NOT is_public OR category IS NOT NULL),
     CHECK ((status = 'unpublished' AND current_version_id IS NULL)
         OR (status <> 'unpublished' AND current_version_id IS NOT NULL AND mode IS NOT NULL))
 );
 CREATE INDEX surveys_owner_created ON surveys(owner_id, created_at DESC, id DESC);
 CREATE INDEX surveys_owner_updated ON surveys(owner_id, updated_at DESC, id DESC);
 CREATE INDEX surveys_created ON surveys(created_at DESC, id DESC);
+-- 校园问卷广场专属部分索引：只索引公开收录、未下架且处于回收态的活跃问卷
+CREATE INDEX surveys_plaza ON surveys(category, updated_at DESC, id DESC)
+    WHERE is_public = true AND taken_down = false AND status = 'collecting';
 CREATE TABLE versions (
     id uuid PRIMARY KEY,
     survey_id uuid NOT NULL REFERENCES surveys(id),

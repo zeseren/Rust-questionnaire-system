@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     domain::PreparedDocument,
-    entities::{FillingMode, SurveyStatus, survey, version},
+    entities::{CampusCategory, FillingMode, SurveyStatus, survey, version},
     error::{AppError, AppResult},
 };
 
@@ -50,6 +50,8 @@ pub(crate) struct SurveyMetaRow {
     pub max_responses: Option<i32>,
     pub complete_count: i32,
     pub access_code_hash: Option<String>,
+    pub is_public: bool,
+    pub category: Option<CampusCategory>,
     pub taken_down: bool,
     pub revision: i64,
     pub current_version_id: Option<Uuid>,
@@ -69,6 +71,8 @@ impl From<&survey::Model> for SurveyMetaRow {
             max_responses: record.max_responses,
             complete_count: record.complete_count,
             access_code_hash: record.access_code_hash.clone(),
+            is_public: record.is_public,
+            category: record.category,
             taken_down: record.taken_down,
             revision: record.revision,
             current_version_id: record.current_version_id,
@@ -79,7 +83,7 @@ impl From<&survey::Model> for SurveyMetaRow {
 }
 
 /// 元数据投影的列清单，供只读题面与行锁共用，避免两处字段顺序漂移。
-pub(crate) fn survey_meta_columns() -> [survey::Column; 14] {
+pub(crate) fn survey_meta_columns() -> [survey::Column; 16] {
     [
         survey::Column::Id,
         survey::Column::OwnerId,
@@ -90,6 +94,8 @@ pub(crate) fn survey_meta_columns() -> [survey::Column; 14] {
         survey::Column::MaxResponses,
         survey::Column::CompleteCount,
         survey::Column::AccessCodeHash,
+        survey::Column::IsPublic,
+        survey::Column::Category,
         survey::Column::TakenDown,
         survey::Column::Revision,
         survey::Column::CurrentVersionId,

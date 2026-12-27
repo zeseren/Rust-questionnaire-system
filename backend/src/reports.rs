@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::AuthUser,
-    domain::{AnswerState, Choice, Document, Question, QuestionKind},
+    domain::{AnswerState, Choice, Document, MatrixColumn, MatrixRow, Question, QuestionKind},
     entities::{Outcome, response, version},
     error::{AppError, AppResult, ErrorResponse},
     http::{ApiPath, ApiQuery, Page, Pagination},
@@ -91,7 +91,7 @@ pub(crate) struct ResponseListQuery {
     pagination: Pagination,
 }
 
-/// 双题交叉分析查询参数：复用报表筛选条件并指定行题与列题。
+/// 双题交叉分析查询参数：复用报表筛选条件并指定行题、列题及可选矩阵子行。
 #[derive(Debug, Deserialize, ToSchema)]
 pub(crate) struct CrossTabQuery {
     #[serde(flatten)]
@@ -100,6 +100,12 @@ pub(crate) struct CrossTabQuery {
     pub(crate) row_question_id: Uuid,
     /// 统计列题 UUID（因变量）。
     pub(crate) col_question_id: Uuid,
+    /// 分组行题为矩阵题时必须指定的子问题行 UUID。
+    #[serde(default)]
+    pub(crate) row_sub_id: Option<Uuid>,
+    /// 统计列题为矩阵题时必须指定的子问题行 UUID。
+    #[serde(default)]
+    pub(crate) col_sub_id: Option<Uuid>,
 }
 
 /// 发布版本及本次报表实际使用的时间范围。
@@ -755,8 +761,10 @@ async fn export_csv(
     params(
         ("id" = Uuid, Path, description = "本人问卷 UUID"),
         ReportFilter,
-        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选或跨度 <= 20 的评分题）"),
-        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、跨度 <= 20 的评分题或数字题）")
+        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选、矩阵量表子行或跨度 <= 20 的评分题）"),
+        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、矩阵量表子行、跨度 <= 20 的评分题或数字题）"),
+        ("row_sub_id" = Option<Uuid>, Query, description = "分组行题为矩阵题时必须指定的子行 UUID"),
+        ("col_sub_id" = Option<Uuid>, Query, description = "统计列题为矩阵题时必须指定的子行 UUID")
     ),
     responses(
         (status = 200, description = "双题交叉列联表、分组数值统计与卡方检验结果", body = CrossTabResponse),
@@ -789,8 +797,10 @@ async fn cross_tab(
     params(
         ("id" = Uuid, Path, description = "本人问卷 UUID"),
         ReportFilter,
-        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选或跨度 <= 20 的评分题）"),
-        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、跨度 <= 20 的评分题或数字题）")
+        ("row_question_id" = Uuid, Query, description = "分组行题 UUID（单选、多选、矩阵量表子行或跨度 <= 20 的评分题）"),
+        ("col_question_id" = Uuid, Query, description = "统计列题 UUID（单选、多选、矩阵量表子行、跨度 <= 20 的评分题或数字题）"),
+        ("row_sub_id" = Option<Uuid>, Query, description = "分组行题为矩阵题时必须指定的子行 UUID"),
+        ("col_sub_id" = Option<Uuid>, Query, description = "统计列题为矩阵题时必须指定的子行 UUID")
     ),
     responses(
         (status = 200, description = "UTF-8 BOM CSV；所有单元格均防护公式注入", body = String,
@@ -850,11 +860,13 @@ async fn load_cross_tab(
     let version = repository::load_version(&state.db, &state.versions, survey_id, version_id)
         .await?
         .ok_or_else(AppError::not_found)?;
-    // 查答卷之前先校验两题归属与题型，非法请求快速返回 404/422。
+    // 查答卷之前先校验两题归属、题型与矩阵子行，非法请求快速返回 404/422。
     let _ = validate_cross_tab_questions(
         &version.prepared.document().questions,
         query.row_question_id,
+        query.row_sub_id,
         query.col_question_id,
+        query.col_sub_id,
     )?;
     // 交叉分析只统计有效完成样本，只投影 answers 与 question_states 两列。
     let stored = filtered_responses(
@@ -872,10 +884,17 @@ async fn load_cross_tab(
     .await?;
     let document = version.prepared.document_arc();
     let row_question_id = query.row_question_id;
+    let row_sub_id = query.row_sub_id;
     let col_question_id = query.col_question_id;
+    let col_sub_id = query.col_sub_id;
     let computed = tokio::task::spawn_blocking(move || {
-        let (row_q, col_q) =
-            validate_cross_tab_questions(&document.questions, row_question_id, col_question_id)?;
+        let (row_q, col_q) = validate_cross_tab_questions(
+            &document.questions,
+            row_question_id,
+            row_sub_id,
+            col_question_id,
+            col_sub_id,
+        )?;
         let row_key = row_question_id.to_string();
         let col_key = col_question_id.to_string();
         let mut samples = Vec::with_capacity(stored.len());
@@ -892,7 +911,7 @@ async fn load_cross_tab(
                 col_answer: answers.get(&col_key),
             });
         }
-        compute_cross_tab(row_q, col_q, &samples)
+        compute_cross_tab(row_q, row_sub_id, col_q, col_sub_id, &samples)
     })
     .await
     .map_err(|error| AppError::internal(error))??;
@@ -1401,43 +1420,14 @@ fn summarize_complete_question(
         QuestionKind::MatrixSingle {
             rows: matrix_rows,
             columns,
-        } => {
-            // 最小编译适配：完整矩阵子行频次与均分聚合由阶段三报表批次实现。
-            for row in rows {
-                let _ = observe_row(row, question.id, &mut answered_count, &mut skipped_count);
-            }
-            let applicable = rows.len() as u64 - skipped_count;
-            QuestionStatisticsData::MatrixSingle {
-                columns: columns
-                    .iter()
-                    .map(|column| MatrixColumnSummary {
-                        option_id: column.id,
-                        label: column.label.clone(),
-                        score: column.score,
-                    })
-                    .collect(),
-                rows: matrix_rows
-                    .iter()
-                    .map(|row| MatrixRowStatistics {
-                        row_id: row.id,
-                        label: row.label.clone(),
-                        answered_count: 0,
-                        unanswered_count: applicable,
-                        options: columns
-                            .iter()
-                            .map(|column| OptionFrequency {
-                                option_id: column.id,
-                                label: column.label.clone(),
-                                count: 0,
-                                proportion: None,
-                            })
-                            .collect(),
-                        mean: None,
-                    })
-                    .collect(),
-                overall_mean: None,
-            }
-        }
+        } => summarize_matrix_single(
+            matrix_rows,
+            columns,
+            question.id,
+            rows,
+            &mut answered_count,
+            &mut skipped_count,
+        )?,
     };
     let applicable_count = rows.len() as u64 - skipped_count;
     Ok(QuestionStatistics {
@@ -1507,6 +1497,111 @@ fn summarize_choices(
         .collect())
 }
 
+/// 矩阵单选 / 李克特量表题聚合：统计各子行已答/未答数、列频次占比、子行均分与总体均分。
+fn summarize_matrix_single(
+    matrix_rows: &[MatrixRow],
+    columns: &[MatrixColumn],
+    question_id: Uuid,
+    rows: &[&SnapshotRow],
+    answered_count: &mut u64,
+    skipped_count: &mut u64,
+) -> AppResult<QuestionStatisticsData> {
+    let row_index: HashMap<String, usize> = matrix_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (row.id.to_string(), idx))
+        .collect();
+    let col_index: HashMap<String, usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| (col.id.to_string(), idx))
+        .collect();
+    let mut counts = vec![vec![0u64; columns.len()]; matrix_rows.len()];
+
+    for row in rows {
+        let Some(value) = observe_row(row, question_id, answered_count, skipped_count) else {
+            continue;
+        };
+        let Value::Object(entries) = value else {
+            return Err(invalid_stored_answer());
+        };
+        for (row_key, col_value) in entries {
+            let Some(&r_idx) = row_index.get(row_key) else {
+                return Err(invalid_stored_answer());
+            };
+            let Some(col_key) = col_value.as_str() else {
+                return Err(invalid_stored_answer());
+            };
+            let Some(&c_idx) = col_index.get(col_key) else {
+                return Err(invalid_stored_answer());
+            };
+            counts[r_idx][c_idx] += 1;
+        }
+    }
+
+    let applicable = rows.len() as u64 - *skipped_count;
+    let mut row_mean_sum = 0.0_f64;
+    let mut non_empty_rows = 0u64;
+    let row_stats: Vec<MatrixRowStatistics> = matrix_rows
+        .iter()
+        .enumerate()
+        .map(|(r_idx, matrix_row)| {
+            let row_counts = &counts[r_idx];
+            let row_answered: u64 = row_counts.iter().sum();
+            let row_unanswered = applicable.saturating_sub(row_answered);
+            let options: Vec<OptionFrequency> = columns
+                .iter()
+                .enumerate()
+                .map(|(c_idx, col)| {
+                    let count = row_counts[c_idx];
+                    OptionFrequency {
+                        option_id: col.id,
+                        label: col.label.clone(),
+                        count,
+                        proportion: (row_answered > 0)
+                            .then_some(count as f64 / row_answered as f64),
+                    }
+                })
+                .collect();
+            let mean = if row_answered > 0 {
+                let score_sum: i128 = row_counts
+                    .iter()
+                    .enumerate()
+                    .map(|(c_idx, &count)| i128::from(columns[c_idx].score) * i128::from(count))
+                    .sum();
+                let value = score_sum as f64 / row_answered as f64;
+                row_mean_sum += value;
+                non_empty_rows += 1;
+                Some(value)
+            } else {
+                None
+            };
+            MatrixRowStatistics {
+                row_id: matrix_row.id,
+                label: matrix_row.label.clone(),
+                answered_count: row_answered,
+                unanswered_count: row_unanswered,
+                options,
+                mean,
+            }
+        })
+        .collect();
+    let overall_mean = (non_empty_rows > 0).then_some(row_mean_sum / non_empty_rows as f64);
+
+    Ok(QuestionStatisticsData::MatrixSingle {
+        columns: columns
+            .iter()
+            .map(|column| MatrixColumnSummary {
+                option_id: column.id,
+                label: column.label.clone(),
+                score: column.score,
+            })
+            .collect(),
+        rows: row_stats,
+        overall_mean,
+    })
+}
+
 pub(crate) fn invalid_stored_answer() -> AppError {
     // 不在诊断信息里拼接答案正文。
     AppError::internal("已保存答案与发布题型不一致")
@@ -1565,10 +1660,26 @@ pub(crate) fn encode_csv_header(document: &Document) -> AppResult<Vec<u8>> {
     // 单个缓冲区复用整次表头编码，避免每个单元格都分配新字符串。
     let mut header_buf: String = String::with_capacity(128);
     for question in &document.questions {
-        header_buf.clear();
-        write!(&mut header_buf, "{} [{}]", question.title, question.id)
-            .map_err(|error| AppError::internal(error))?;
-        write_cell(&mut writer, &header_buf)?;
+        match &question.kind {
+            QuestionKind::MatrixSingle { rows, .. } => {
+                for matrix_row in rows {
+                    header_buf.clear();
+                    write!(
+                        &mut header_buf,
+                        "{} · {} [{}:{}]",
+                        question.title, matrix_row.label, question.id, matrix_row.id
+                    )
+                    .map_err(|error| AppError::internal(error))?;
+                    write_cell(&mut writer, &header_buf)?;
+                }
+            }
+            _ => {
+                header_buf.clear();
+                write!(&mut header_buf, "{} [{}]", question.title, question.id)
+                    .map_err(|error| AppError::internal(error))?;
+                write_cell(&mut writer, &header_buf)?;
+            }
+        }
         if with_states {
             header_buf.clear();
             write!(&mut header_buf, "状态 [{}]", question.id)
@@ -1616,17 +1727,40 @@ pub(crate) fn encode_csv_rows(
             .to_rfc3339_opts(SecondsFormat::AutoSi, false);
         write_cell(&mut writer, &timestamp)?;
         for question in &document.questions {
-            match row.answers.get(&question.id) {
-                None => write_cell(&mut writer, "")?,
-                Some(Value::String(value)) => write_cell(&mut writer, value)?,
-                // 多选保持 JSON 数组，不用逗号连接，以免丢失集合与 CSV 字段边界。
-                Some(value) => {
-                    json_buf.clear();
-                    serde_json::to_writer(&mut json_buf, value)?;
-                    let json = std::str::from_utf8(&json_buf)
-                        .map_err(|error| AppError::internal(error))?;
-                    write_cell(&mut writer, json)?;
-                }
+            match &question.kind {
+                QuestionKind::MatrixSingle {
+                    rows: matrix_rows, ..
+                } => match row.answers.get(&question.id) {
+                    None => {
+                        for _ in matrix_rows {
+                            write_cell(&mut writer, "")?;
+                        }
+                    }
+                    Some(Value::Object(entries)) => {
+                        for matrix_row in matrix_rows {
+                            let row_key: &str =
+                                matrix_row.id.hyphenated().encode_lower(&mut id_buf);
+                            match entries.get(row_key) {
+                                None => write_cell(&mut writer, "")?,
+                                Some(Value::String(col_id)) => write_cell(&mut writer, col_id)?,
+                                Some(_) => return Err(invalid_stored_answer()),
+                            }
+                        }
+                    }
+                    Some(_) => return Err(invalid_stored_answer()),
+                },
+                _ => match row.answers.get(&question.id) {
+                    None => write_cell(&mut writer, "")?,
+                    Some(Value::String(value)) => write_cell(&mut writer, value)?,
+                    // 多选保持 JSON 数组，不用逗号连接，以免丢失集合与 CSV 字段边界。
+                    Some(value) => {
+                        json_buf.clear();
+                        serde_json::to_writer(&mut json_buf, value)?;
+                        let json = std::str::from_utf8(&json_buf)
+                            .map_err(|error| AppError::internal(error))?;
+                        write_cell(&mut writer, json)?;
+                    }
+                },
             }
             if with_states {
                 let state = row

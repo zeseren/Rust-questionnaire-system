@@ -32,7 +32,7 @@ use crate::{
     security,
 };
 
-pub(crate) use crate::entities::{FillingMode, SurveyStatus};
+pub(crate) use crate::entities::{CampusCategory, FillingMode, SurveyStatus};
 
 /// 创建时可以提交空文档；不完整的题面可以保存，但不能发布。
 #[derive(Debug, Deserialize, ToSchema)]
@@ -68,6 +68,12 @@ pub(crate) const MAX_RESPONSES_LIMIT: i32 = 1_000_000;
 pub(crate) struct CollectionSettings {
     /// 首次发布前必须选定；发布后只能传原模式，不能更换。
     pub mode: Option<FillingMode>,
+    /// 是否公开收录至校园问卷广场；开启前须先选择校园分类。
+    pub is_public: Option<bool>,
+    /// 校园问卷广场分类（省略保留原值，null 清空，非空值替换）。
+    #[serde(default, deserialize_with = "deserialize_tri_state")]
+    #[schema(value_type = Option<CampusCategory>)]
+    pub category: Option<Option<CampusCategory>>,
     /// 定时开放时间（RFC 3339），服务端按 UTC 微秒比较；必须早于截止时间。
     #[serde(default, deserialize_with = "deserialize_collection_time")]
     #[schema(value_type = Option<DateTime<Utc>>)]
@@ -123,6 +129,8 @@ pub(crate) struct SurveyDetail {
     pub id: Uuid,
     pub status: SurveyStatus,
     pub mode: Option<FillingMode>,
+    pub is_public: bool,
+    pub category: Option<CampusCategory>,
     pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
     pub max_responses: Option<i32>,
@@ -142,6 +150,8 @@ pub(crate) struct SurveySummary {
     pub title: String,
     pub status: SurveyStatus,
     pub mode: Option<FillingMode>,
+    pub is_public: bool,
+    pub category: Option<CampusCategory>,
     pub open_at: Option<DateTime<Utc>>,
     pub deadline: Option<DateTime<Utc>>,
     pub max_responses: Option<i32>,
@@ -187,6 +197,8 @@ struct SurveyListRow {
     title: String,
     status: SurveyStatus,
     mode: Option<FillingMode>,
+    is_public: bool,
+    category: Option<CampusCategory>,
     open_at: Option<DateTime<Utc>>,
     deadline: Option<DateTime<Utc>>,
     max_responses: Option<i32>,
@@ -502,10 +514,11 @@ async fn publish(
     Ok((status, Json(result)))
 }
 
-/// 设置填写模式、定时开放、截止时间、有效份数上限与访问口令
+/// 设置填写模式、公开收录分类、定时开放、截止时间、有效份数上限与访问口令
 ///
 /// 先记录旧截止时间或旧上限已触发关闭的事实，再应用新配置；延后截止或扩容上限不会自动恢复回收。
 /// 填写模式在首次发布后永久冻结；若新上限小于等于当前已完成份数，同事务将回收中问卷置为已关闭。
+/// 启用公开收录到校园问卷广场前必须配置有效的校园分类。
 #[utoipa::path(
     patch, path = "/api/surveys/{id}/collection", tag = "问卷管理", request_body = CollectionSettings,
     security(("cookieAuth" = [])), params(("id" = Uuid, Path, description = "本人问卷 ID")),
@@ -704,6 +717,8 @@ async fn insert_draft(
         max_responses: Set(None),
         complete_count: Set(0),
         access_code_hash: Set(None),
+        is_public: Set(false),
+        category: Set(None),
         taken_down: Set(false),
         draft: Set(serde_json::to_value(document)?),
         revision: Set(1),
@@ -724,6 +739,8 @@ async fn insert_draft(
         max_responses: None,
         complete_count: 0,
         access_code_hash: None,
+        is_public: false,
+        category: None,
         taken_down: false,
         revision: 1,
         current_version_id: None,
@@ -795,6 +812,8 @@ async fn list_surveys(
             survey::Column::Id,
             survey::Column::Status,
             survey::Column::Mode,
+            survey::Column::IsPublic,
+            survey::Column::Category,
             survey::Column::OpenAt,
             survey::Column::Deadline,
             survey::Column::MaxResponses,
@@ -823,6 +842,8 @@ async fn list_surveys(
                 .status
                 .effective(row.deadline, row.max_responses, row.complete_count, now),
             mode: row.mode,
+            is_public: row.is_public,
+            category: row.category,
             open_at: row.open_at,
             deadline: row.deadline,
             max_responses: row.max_responses,
@@ -1038,8 +1059,13 @@ async fn update_collection(
     let next_open_at = input.open_at.unwrap_or(meta.open_at);
     let next_deadline = input.deadline.unwrap_or(meta.deadline);
     validate_collection_window(next_open_at, next_deadline)?;
+    let next_is_public = input.is_public.unwrap_or(meta.is_public);
+    let next_category = input.category.unwrap_or(meta.category);
+    validate_public_listing(next_is_public, next_category)?;
 
     let any_change = input.mode.is_some()
+        || input.is_public.is_some()
+        || input.category.is_some()
         || input.open_at.is_some()
         || input.deadline.is_some()
         || input.max_responses.is_some()
@@ -1055,6 +1081,14 @@ async fn update_collection(
         if let Some(mode) = input.mode {
             meta.mode = Some(mode);
             active.mode = Set(Some(mode));
+        }
+        if let Some(is_public) = input.is_public {
+            meta.is_public = is_public;
+            active.is_public = Set(is_public);
+        }
+        if let Some(category) = input.category {
+            meta.category = category;
+            active.category = Set(category);
         }
         if let Some(open_at) = input.open_at {
             meta.open_at = open_at;
@@ -1215,6 +1249,17 @@ pub(crate) fn next_collection_status(
     }
 }
 
+/// 公开收录到校园问卷广场前必须先选定校园分类。
+pub(crate) fn validate_public_listing(
+    is_public: bool,
+    category: Option<CampusCategory>,
+) -> AppResult<()> {
+    if is_public && category.is_none() {
+        return Err(AppError::validation("公开收录到问卷广场前请选择校园分类"));
+    }
+    Ok(())
+}
+
 /// 定时开放时间与截止时间同时配置时，`open_at` 必须严格早于 `deadline`。
 pub(crate) fn validate_collection_window(
     open_at: Option<DateTime<Utc>>,
@@ -1327,6 +1372,8 @@ pub(crate) fn survey_detail(
             .status
             .effective(meta.deadline, meta.max_responses, meta.complete_count, now),
         mode: meta.mode,
+        is_public: meta.is_public,
+        category: meta.category,
         open_at: meta.open_at,
         deadline: meta.deadline,
         max_responses: meta.max_responses,

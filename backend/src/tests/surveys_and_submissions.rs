@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::{
+    body::Body,
+    extract::FromRequestParts,
+    http::{HeaderMap, HeaderValue, Request, StatusCode},
+};
 use chrono::{Duration, Utc};
 use sea_orm::ActiveEnum;
 use serde::Serialize;
@@ -11,8 +15,13 @@ use uuid::Uuid;
 
 use crate::{
     domain::Document,
-    entities::{AuditAction, FillingMode, Outcome, SurveyStatus, UserRole},
+    entities::{AuditAction, CampusCategory, FillingMode, Outcome, SurveyStatus, UserRole},
     error::AppError,
+    http::{ApiQuery, Page},
+    plaza::{
+        DEFAULT_PLAZA_PAGE_SIZE, MAX_PLAZA_PAGE_SIZE, PlazaFilters, PlazaPage, PlazaRow, PlazaSort,
+        build_plaza_queries, normalize_keyword, order_by_clause,
+    },
     repository::{SurveyMetaRow, ensure_collecting, remaining_responses},
     security,
     submissions::{
@@ -26,9 +35,9 @@ use crate::{
         CollectionAction, CollectionSettings, SurveyFilters, ensure_editable,
         ensure_future_deadline, ensure_quota_remaining, ensure_revision, next_collection_status,
         survey_detail, validate_access_code, validate_collection_window, validate_max_responses,
-        validate_mode_change,
+        validate_mode_change, validate_public_listing,
     },
-    tests::support::{error_json, survey_model},
+    tests::support::{error_json, send_raw_http, survey_model, test_state},
 };
 
 async fn 三元组(error: AppError) -> (StatusCode, String, String) {
@@ -208,6 +217,16 @@ fn entity_enums_align_with_database_checks_and_serialized_values() {
         ],
         "outcome",
     );
+    断言枚举(
+        &[
+            (CampusCategory::CourseFeedback, "course_feedback"),
+            (CampusCategory::EventSignup, "event_signup"),
+            (CampusCategory::AcademicResearch, "academic_research"),
+            (CampusCategory::CampusLife, "campus_life"),
+            (CampusCategory::SelfAssessment, "self_assessment"),
+        ],
+        "category",
+    );
 }
 
 /// 新提交资格按问卷状态与满额上限给出具体错误
@@ -345,15 +364,19 @@ fn collection_settings_deadline_distinguishes_omitted_cleared_and_set() {
     let 省略 = serde_json::from_str::<CollectionSettings>(r#"{"mode":"anonymous"}"#)
         .expect("省略可清空字段合法");
     assert_eq!(省略.mode, Some(FillingMode::Anonymous));
+    assert_eq!(省略.is_public, None, "省略 is_public 保留原值");
+    assert_eq!(省略.category, None, "省略 category 保留原值");
     assert_eq!(省略.open_at, None, "省略 open_at 保留原值");
     assert_eq!(省略.deadline, None, "省略 deadline 保留原值");
     assert_eq!(省略.max_responses, None, "省略 max_responses 保留原值");
     assert_eq!(省略.access_code, None, "省略 access_code 保留原值");
 
     let 清空 = serde_json::from_str::<CollectionSettings>(
-        r#"{"mode":"anonymous","open_at":null,"deadline":null,"max_responses":null,"access_code":null}"#,
+        r#"{"mode":"anonymous","is_public":false,"category":null,"open_at":null,"deadline":null,"max_responses":null,"access_code":null}"#,
     )
     .expect("显式 null 合法");
+    assert_eq!(清空.is_public, Some(false));
+    assert_eq!(清空.category, Some(None), "显式 null 表示清空 category");
     assert_eq!(清空.open_at, Some(None), "显式 null 表示清空 open_at");
     assert_eq!(清空.deadline, Some(None), "显式 null 表示清空 deadline");
     assert_eq!(
@@ -368,10 +391,12 @@ fn collection_settings_deadline_distinguishes_omitted_cleared_and_set() {
     );
 
     let 设定 = serde_json::from_str::<CollectionSettings>(
-        r#"{"mode":"login_once","open_at":"2026-09-01T01:00:00Z","deadline":"2026-12-31T12:00:00Z","max_responses":120,"access_code":"CS2401"}"#,
+        r#"{"mode":"login_once","is_public":true,"category":"course_feedback","open_at":"2026-09-01T01:00:00Z","deadline":"2026-12-31T12:00:00Z","max_responses":120,"access_code":"CS2401"}"#,
     )
     .expect("设定全部回收字段合法");
     assert_eq!(设定.mode, Some(FillingMode::LoginOnce));
+    assert_eq!(设定.is_public, Some(true));
+    assert_eq!(设定.category, Some(Some(CampusCategory::CourseFeedback)));
     assert_eq!(
         设定.open_at.flatten().map(|t| t.to_rfc3339()),
         Some("2026-09-01T01:00:00+00:00".to_owned())
@@ -1180,4 +1205,229 @@ async fn duration_ms_validation_enforces_bounds_and_deserializes_optionally() {
     }))
     .expect("带 duration_ms 必须合法");
     assert_eq!(带耗时.duration_ms, Some(12_345));
+}
+
+/// 公开收录到问卷广场前必须先选择校园分类
+#[tokio::test]
+async fn public_listing_requires_campus_category_validation() {
+    validate_public_listing(false, None).expect("未公开允许无分类");
+    validate_public_listing(false, Some(CampusCategory::CampusLife)).expect("未公开允许预设分类");
+    validate_public_listing(true, Some(CampusCategory::CourseFeedback)).expect("公开且有分类合法");
+
+    let error = validate_public_listing(true, None).expect_err("公开但无分类必须拒绝");
+    let (状态, 码, 消息) = 三元组(error).await;
+    assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(码, "validation_failed");
+    assert_eq!(消息, "公开收录到问卷广场前请选择校园分类");
+}
+
+/// 校园问卷广场筛选分页关键词与无行锁只读投影_sql_契约
+#[tokio::test]
+async fn plaza_filters_bounds_keyword_and_sort_sql_contract() {
+    let 默认 = PlazaFilters::default().bounds().expect("默认分页合法");
+    assert_eq!(默认.page, 1);
+    assert_eq!(默认.page_size, DEFAULT_PLAZA_PAGE_SIZE);
+    assert_eq!(默认.page_size, 12);
+    assert_eq!(默认.offset, 0);
+
+    let 上限 = PlazaFilters {
+        page: Some(3),
+        page_size: Some(MAX_PLAZA_PAGE_SIZE),
+        ..Default::default()
+    }
+    .bounds()
+    .expect("上限 50 合法");
+    assert_eq!(上限.page, 3);
+    assert_eq!(上限.page_size, 50);
+    assert_eq!(上限.offset, 100);
+
+    for (page, page_size) in [(Some(0), Some(12)), (Some(1), Some(0)), (Some(1), Some(51))] {
+        let err = PlazaFilters {
+            page,
+            page_size,
+            ..Default::default()
+        }
+        .bounds()
+        .expect_err("越界分页必须 422");
+        assert_eq!(error_json(err).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    assert_eq!(normalize_keyword(None).expect("省略"), None);
+    assert_eq!(normalize_keyword(Some("")).expect("空串"), None);
+    assert_eq!(normalize_keyword(Some("  \t ")).expect("纯空白"), None);
+    assert_eq!(
+        normalize_keyword(Some("  100% 评教  ")).expect("保留字面子串"),
+        Some("100% 评教".to_owned())
+    );
+    let nul_err = normalize_keyword(Some("bad\0kw")).expect_err("NUL 必须拒绝");
+    assert_eq!(
+        error_json(nul_err).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 验证 ApiQuery 可直接抽取广场查询串
+    let state = test_state();
+    let mut parts = Request::builder()
+        .uri("/api/public/plaza?category=event_signup&keyword=讲座&sort=quota_tight&page=2&page_size=24")
+        .body(Body::empty())
+        .expect("测试请求可构造")
+        .into_parts()
+        .0;
+    let ApiQuery(解析) = ApiQuery::<PlazaFilters>::from_request_parts(&mut parts, &state)
+        .await
+        .expect("广场查询串必须可抽取");
+    assert_eq!(解析.category, Some(CampusCategory::EventSignup));
+    assert_eq!(解析.keyword.as_deref(), Some("讲座"));
+    assert_eq!(解析.sort, Some(PlazaSort::QuotaTight));
+    assert_eq!(解析.page, Some(2));
+    assert_eq!(解析.page_size, Some(24));
+
+    let mut bad_parts = Request::builder()
+        .uri("/api/public/plaza?sort=popular")
+        .body(Body::empty())
+        .expect("测试请求可构造")
+        .into_parts()
+        .0;
+    let bad = ApiQuery::<PlazaFilters>::from_request_parts(&mut bad_parts, &state)
+        .await
+        .err()
+        .expect("未知排序必须 400");
+    assert_eq!(error_json(bad).await.0, StatusCode::BAD_REQUEST);
+
+    // 验证三种排序 SQL 片段与只读/隐私/草稿隔离红线
+    assert_eq!(
+        order_by_clause(PlazaSort::Latest),
+        "ORDER BY v.published_at DESC, s.id DESC"
+    );
+    assert_eq!(
+        order_by_clause(PlazaSort::ClosingSoon),
+        "ORDER BY s.deadline ASC NULLS LAST, v.published_at DESC, s.id DESC"
+    );
+    assert_eq!(
+        order_by_clause(PlazaSort::QuotaTight),
+        "ORDER BY (s.max_responses - s.complete_count) ASC NULLS LAST, v.published_at DESC, s.id DESC"
+    );
+
+    let now = Utc::now();
+    let (count_sql, count_vals, list_sql, list_vals) = build_plaza_queries(
+        now,
+        Some(CampusCategory::CourseFeedback),
+        Some("100%"),
+        PlazaSort::ClosingSoon,
+        默认,
+    );
+    assert_eq!(count_vals.len(), 3, "now + category + keyword");
+    assert_eq!(
+        list_vals.len(),
+        5,
+        "now + category + keyword + limit + offset"
+    );
+    for sql in [&count_sql, &list_sql] {
+        assert!(sql.contains("s.is_public = true"));
+        assert!(sql.contains("s.status = 'collecting'"));
+        assert!(sql.contains("s.taken_down = false"));
+        assert!(sql.contains("u.disabled = false"));
+        assert!(sql.contains("s.deadline IS NULL OR s.deadline > $1"));
+        assert!(sql.contains("s.max_responses IS NULL OR s.complete_count < s.max_responses"));
+        assert!(sql.contains("strpos(lower(COALESCE(v.document ->> 'title', '')), lower($3)) > 0"));
+        assert!(!sql.contains("FOR UPDATE"), "只读广场绝不能加行锁");
+        assert!(!sql.contains("FOR SHARE"), "只读广场绝不能加行锁");
+        assert!(!sql.contains("draft"), "绝不能读取未发布草稿");
+        assert!(!sql.contains("username"), "绝不能暴露发布者用户名");
+    }
+    assert!(list_sql.contains("left(COALESCE(v.document ->> 'description', ''), 160)"));
+    assert!(list_sql.contains("jsonb_array_length(v.document -> 'questions')"));
+    assert!(list_sql.contains("(s.access_code_hash IS NOT NULL) AS requires_access_code"));
+    assert!(!list_sql.contains("s.owner_id AS"), "绝不能投影发布者 ID");
+}
+
+/// 广场卡片与分页响应暴露声明字段并严格隐藏发布者与草稿信息
+#[test]
+fn plaza_item_and_page_serialization_matches_contract_and_hides_private_fields() {
+    let now = Utc::now();
+    let row = PlazaRow {
+        id: Uuid::now_v7(),
+        title: "春季教学评价".to_owned(),
+        description_excerpt: "匿名收集本学期课堂反馈".to_owned(),
+        question_count: 6,
+        category: CampusCategory::CourseFeedback,
+        mode: FillingMode::Anonymous,
+        open_at: Some(now - Duration::hours(1)),
+        deadline: Some(now + Duration::hours(24)),
+        max_responses: Some(50),
+        complete_count: 42,
+        requires_access_code: true,
+        published_at: now - Duration::minutes(30),
+    };
+    let item = row.into_item();
+    assert_eq!(item.remaining_responses, Some(8));
+    assert!(item.requires_access_code);
+
+    let bounds = PlazaFilters::default().bounds().expect("默认分页合法");
+    let page = PlazaPage {
+        server_now: now,
+        page: Page::new(vec![item], 1, bounds),
+    };
+    let serialized = serde_json::to_value(&page).expect("广场分页可序列化");
+    let page_keys: std::collections::BTreeSet<&str> = serialized
+        .as_object()
+        .expect("分页是对象")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        page_keys,
+        ["items", "page", "page_size", "server_now", "total"]
+            .into_iter()
+            .collect()
+    );
+    let item_keys: std::collections::BTreeSet<&str> = serialized["items"][0]
+        .as_object()
+        .expect("卡片是对象")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_item_keys: std::collections::BTreeSet<&str> = [
+        "category",
+        "complete_count",
+        "deadline",
+        "description_excerpt",
+        "id",
+        "max_responses",
+        "mode",
+        "open_at",
+        "published_at",
+        "question_count",
+        "remaining_responses",
+        "requires_access_code",
+        "title",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        item_keys, expected_item_keys,
+        "广场卡片字段必须与契约逐一对齐"
+    );
+    assert!(serialized["items"][0].get("owner_id").is_none());
+    assert!(serialized["items"][0].get("username").is_none());
+    assert!(serialized["items"][0].get("draft").is_none());
+    assert!(serialized["items"][0].get("access_code_hash").is_none());
+}
+
+/// 开放文档登记免登录校园问卷广场接口且不要求_cookie_认证
+#[tokio::test]
+async fn openapi_includes_public_plaza_route_without_cookie_auth() {
+    let app = crate::router(test_state());
+    let req = "GET /api/openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (status, _, doc) = send_raw_http(app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let get_plaza = &doc["paths"]["/api/public/plaza"]["get"];
+    assert!(
+        get_plaza.is_object(),
+        "OpenAPI 必须声明 GET /api/public/plaza"
+    );
+    assert!(
+        get_plaza.get("security").is_none(),
+        "公开广场接口不能声明 cookieAuth 安全要求"
+    );
 }

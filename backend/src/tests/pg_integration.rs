@@ -992,3 +992,351 @@ async fn real_postgresql_concurrent_quota_prevents_oversubscription() {
 
     }).await;
 }
+
+async fn 创建管理员(db: &DatabaseConnection, 用户名: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    执行(
+        db,
+        r#"INSERT INTO users (id, username, password_hash, role, disabled, created_at)
+           VALUES ($1, $2, $3, 'admin', false, $4)"#,
+        vec![
+            id.into(),
+            用户名.to_owned().into(),
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$hash"
+                .to_owned()
+                .into(),
+            Utc::now().into(),
+        ],
+    )
+    .await
+    .expect("创建测试管理员失败");
+    id
+}
+
+/// 真实_postgresql_校园问卷广场筛选排序草稿隔离自动隐藏与管理员下架闭环
+#[tokio::test]
+async fn real_postgresql_plaza_filtering_sorting_isolation_and_governance_loop() {
+    在独立测试库运行(|db| async move {
+        let 发布者 = 创建用户(&db, "plaza_owner").await;
+        let 被禁用户 = 创建用户(&db, "plaza_disabled_owner").await;
+        let 管理员 = 创建管理员(&db, "plaza_admin").await;
+        let 发布者_cookie = format!("session={}", 创建会话(&db, 发布者).await);
+        let 管理员_cookie = format!("session={}", 创建会话(&db, 管理员).await);
+        let state = AppState {
+            db: db.clone(),
+            ..test_state()
+        };
+        let app = crate::router(state);
+
+        // 1. 验证数据库 CHECK 约束：is_public = true 且 category IS NULL 必须被拒绝；未知分类被拒绝。
+        let 未发布 = 创建问卷(&db, 发布者, "约束测试", "unpublished", None, None).await;
+        assert!(
+            执行(
+                &db,
+                "UPDATE surveys SET is_public = true WHERE id = $1",
+                vec![未发布.into()],
+            )
+            .await
+            .is_err(),
+            "is_public = true 且 category IS NULL 必须被 CHECK 拒绝"
+        );
+        assert!(
+            执行(
+                &db,
+                "UPDATE surveys SET category = 'unknown_cat' WHERE id = $1",
+                vec![未发布.into()],
+            )
+            .await
+            .is_err(),
+            "非法校园分类必须被 CHECK 拒绝"
+        );
+
+        // 2. 通过真实 HTTP 校验 PATCH /collection 强制先选分类。
+        let (状态, _, 拒绝响应) = send_raw_http(
+            app.clone(),
+            &报文(
+                "PATCH",
+                &format!("/api/surveys/{未发布}/collection"),
+                Some(&发布者_cookie),
+                Some(&json!({"is_public": true})),
+            ),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(拒绝响应["error"]["code"], "validation_failed");
+        assert_eq!(
+            拒绝响应["error"]["message"],
+            "公开收录到问卷广场前请选择校园分类"
+        );
+
+        // 3. 准备多份公开与隐藏问卷，覆盖分类、字面关键词、三种排序、草稿隔离、满额/过期/禁用隐藏。
+        let now = Utc::now();
+        let 问卷甲 = 创建问卷(
+            &db,
+            发布者,
+            "100% 课程评教",
+            "collecting",
+            Some("anonymous"),
+            Some(now + Duration::hours(2)),
+        )
+        .await;
+        let 问卷乙 = 创建问卷(
+            &db,
+            发布者,
+            "秋季社团纳新",
+            "collecting",
+            Some("login_once"),
+            Some(now + Duration::hours(24)),
+        )
+        .await;
+        let 问卷丙 = 创建问卷(
+            &db,
+            发布者,
+            "校园饮食调研",
+            "collecting",
+            Some("anonymous"),
+            None,
+        )
+        .await;
+        let 已过期 = 创建问卷(
+            &db,
+            发布者,
+            "已过期公开问卷",
+            "collecting",
+            Some("anonymous"),
+            Some(now - Duration::minutes(5)),
+        )
+        .await;
+        let 已满额 = 创建问卷(
+            &db,
+            发布者,
+            "已满额公开问卷",
+            "collecting",
+            Some("anonymous"),
+            Some(now + Duration::hours(5)),
+        )
+        .await;
+        let 未公开 = 创建问卷(
+            &db,
+            发布者,
+            "仅限链接问卷",
+            "collecting",
+            Some("anonymous"),
+            None,
+        )
+        .await;
+        let 禁用发布者问卷 = 创建问卷(
+            &db,
+            被禁用户,
+            "被禁用发布者公开问卷",
+            "collecting",
+            Some("anonymous"),
+            None,
+        )
+        .await;
+        assert_ne!(未公开, Uuid::nil());
+
+        // 配置公开分类、名额、访问口令与发布时间差
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'course_feedback', max_responses = 100, complete_count = 10, access_code_hash = repeat('a', 64) WHERE id = $1",
+            vec![问卷甲.into()],
+        )
+        .await
+        .expect("配置问卷甲失败");
+        执行(
+            &db,
+            "UPDATE versions SET published_at = $2 WHERE survey_id = $1",
+            vec![问卷甲.into(), (now - Duration::minutes(30)).into()],
+        )
+        .await
+        .expect("设置问卷甲发布时间");
+        // 修改问卷甲未发布草稿标题，验证草稿绝不泄露到广场
+        执行(
+            &db,
+            r#"UPDATE surveys SET draft = jsonb_set(draft, '{title}', '"未发布草稿新标题"'::jsonb) WHERE id = $1"#,
+            vec![问卷甲.into()],
+        )
+        .await
+        .expect("更新草稿失败");
+
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'event_signup', max_responses = 20, complete_count = 18 WHERE id = $1",
+            vec![问卷乙.into()],
+        )
+        .await
+        .expect("配置问卷乙失败");
+        执行(
+            &db,
+            "UPDATE versions SET published_at = $2 WHERE survey_id = $1",
+            vec![问卷乙.into(), (now - Duration::minutes(10)).into()],
+        )
+        .await
+        .expect("设置问卷乙发布时间");
+
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'campus_life' WHERE id = $1",
+            vec![问卷丙.into()],
+        )
+        .await
+        .expect("配置问卷丙失败");
+        执行(
+            &db,
+            "UPDATE versions SET published_at = $2 WHERE survey_id = $1",
+            vec![问卷丙.into(), (now - Duration::minutes(1)).into()],
+        )
+        .await
+        .expect("设置问卷丙发布时间");
+
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'campus_life' WHERE id = $1",
+            vec![已过期.into()],
+        )
+        .await
+        .expect("配置已过期问卷");
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'campus_life', max_responses = 5, complete_count = 5 WHERE id = $1",
+            vec![已满额.into()],
+        )
+        .await
+        .expect("配置已满额问卷");
+        执行(
+            &db,
+            "UPDATE surveys SET is_public = true, category = 'campus_life' WHERE id = $1",
+            vec![禁用发布者问卷.into()],
+        )
+        .await
+        .expect("配置被禁用户问卷");
+        执行(
+            &db,
+            "UPDATE users SET disabled = true WHERE id = $1",
+            vec![被禁用户.into()],
+        )
+        .await
+        .expect("禁用用户");
+
+        // 4. 免 Cookie 查询默认排序（latest）：仅返回 丙 -> 乙 -> 甲，过期/满额/未公开/禁用发布者均自动隐藏。
+        let (状态, _, 广场) =
+            send_raw_http(app.clone(), &报文("GET", "/api/public/plaza", None, None)).await;
+        assert_eq!(状态, StatusCode::OK, "广场查询失败：{广场}");
+        assert_eq!(广场["total"], 3);
+        let ids: Vec<Uuid> = 广场["items"]
+            .as_array()
+            .expect("items 是数组")
+            .iter()
+            .map(|item| 解析_uuid(&item["id"]))
+            .collect();
+        assert_eq!(ids, vec![问卷丙, 问卷乙, 问卷甲], "latest 须按发布时间倒序");
+        assert_eq!(
+            广场["items"][2]["title"], "100% 课程评教",
+            "广场必须显示已发布标题而非未发布草稿标题"
+        );
+        assert_eq!(广场["items"][2]["remaining_responses"], 90);
+        assert_eq!(广场["items"][2]["requires_access_code"], true);
+        assert!(广场["items"][2].get("owner_id").is_none());
+
+        // 5. closing_soon 排序：甲（+2h）-> 乙（+24h）-> 丙（NULL）
+        let (状态, _, 即将截止) = send_raw_http(
+            app.clone(),
+            &报文("GET", "/api/public/plaza?sort=closing_soon", None, None),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::OK);
+        let closing_ids: Vec<Uuid> = 即将截止["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| 解析_uuid(&item["id"]))
+            .collect();
+        assert_eq!(closing_ids, vec![问卷甲, 问卷乙, 问卷丙]);
+
+        // 6. quota_tight 排序：乙（剩 2）-> 甲（剩 90）-> 丙（不限 NULL）
+        let (状态, _, 名额紧俏) = send_raw_http(
+            app.clone(),
+            &报文("GET", "/api/public/plaza?sort=quota_tight", None, None),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::OK);
+        let tight_ids: Vec<Uuid> = 名额紧俏["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| 解析_uuid(&item["id"]))
+            .collect();
+        assert_eq!(tight_ids, vec![问卷乙, 问卷甲, 问卷丙]);
+
+        // 7. 字面关键词（% 不当通配符，且不匹配未发布草稿）与分类筛选
+        let (状态, _, 字面搜索) = send_raw_http(
+            app.clone(),
+            &报文("GET", "/api/public/plaza?keyword=%25", None, None),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::OK);
+        assert_eq!(字面搜索["total"], 1, "% 仅按字面命中 100% 课程评教");
+        assert_eq!(解析_uuid(&字面搜索["items"][0]["id"]), 问卷甲);
+
+        let (状态, _, 分类筛选) = send_raw_http(
+            app.clone(),
+            &报文("GET", "/api/public/plaza?category=event_signup", None, None),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::OK);
+        assert_eq!(分类筛选["total"], 1);
+        assert_eq!(解析_uuid(&分类筛选["items"][0]["id"]), 问卷乙);
+
+        // 8. 管理员列表展示 is_public / category，且 take_down 下架后广场实时消失、恢复后重新出现。
+        let (状态, _, 治理列表) = send_raw_http(
+            app.clone(),
+            &报文("GET", "/api/admin/surveys", Some(&管理员_cookie), None),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::OK);
+        let 治理甲 = 治理列表["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| 解析_uuid(&item["id"]) == 问卷甲)
+            .expect("治理列表包含问卷甲");
+        assert_eq!(治理甲["is_public"], true);
+        assert_eq!(治理甲["category"], "course_feedback");
+
+        let (状态, _, _) = send_raw_http(
+            app.clone(),
+            &报文(
+                "PATCH",
+                &format!("/api/admin/surveys/{问卷甲}"),
+                Some(&管理员_cookie),
+                Some(&json!({"taken_down": true, "reason": "内容审核下架"})),
+            ),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::NO_CONTENT);
+
+        let (状态, _, 下架后广场) =
+            send_raw_http(app.clone(), &报文("GET", "/api/public/plaza", None, None)).await;
+        assert_eq!(状态, StatusCode::OK);
+        assert_eq!(下架后广场["total"], 2, "下架后广场必须立即隐藏该问卷");
+
+        let (状态, _, _) = send_raw_http(
+            app.clone(),
+            &报文(
+                "PATCH",
+                &format!("/api/admin/surveys/{问卷甲}"),
+                Some(&管理员_cookie),
+                Some(&json!({"taken_down": false, "reason": "复审恢复"})),
+            ),
+        )
+        .await;
+        assert_eq!(状态, StatusCode::NO_CONTENT);
+
+        let (状态, _, 恢复后广场) =
+            send_raw_http(app.clone(), &报文("GET", "/api/public/plaza", None, None)).await;
+        assert_eq!(状态, StatusCode::OK);
+        assert_eq!(恢复后广场["total"], 3, "恢复后广场必须重新展示该问卷");
+    })
+    .await;
+}

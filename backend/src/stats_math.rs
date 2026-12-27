@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    domain::{AnswerState, Choice, Question, QuestionKind},
+    domain::{AnswerState, Choice, MatrixColumn, MatrixRow, Question, QuestionKind},
     error::{AppError, AppResult},
 };
 
@@ -120,11 +120,13 @@ pub(crate) struct CrossTabSample<'a> {
     pub(crate) col_answer: Option<&'a Value>,
 }
 
-/// 校验行题与列题是否属于发布版本、互不相同且题型满足交叉分析边界。
+/// 校验行题与列题是否属于发布版本、满足题型与矩阵子行边界，并禁止同一题或同一矩阵子行自身交叉。
 pub(crate) fn validate_cross_tab_questions(
     questions: &[Question],
     row_question_id: Uuid,
+    row_sub_id: Option<Uuid>,
     col_question_id: Uuid,
+    col_sub_id: Option<Uuid>,
 ) -> AppResult<(&Question, &Question)> {
     let row = questions
         .iter()
@@ -134,46 +136,77 @@ pub(crate) fn validate_cross_tab_questions(
         .iter()
         .find(|q| q.id == col_question_id)
         .ok_or_else(AppError::not_found)?;
-    if row_question_id == col_question_id {
-        return Err(AppError::validation("行题与列题不能为同一道题"));
-    }
     match &row.kind {
-        QuestionKind::SingleChoice { .. } | QuestionKind::MultipleChoice { .. } => {}
+        QuestionKind::SingleChoice { .. } | QuestionKind::MultipleChoice { .. } => {
+            if row_sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
+        }
         QuestionKind::Rating { min, max, .. } => {
+            if row_sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
             if i64::from(*max) - i64::from(*min) > MAX_RATING_CROSS_TAB_SPAN {
                 return Err(AppError::validation("分组行题的评分跨度不能超过 20"));
             }
         }
-        QuestionKind::Number { .. }
-        | QuestionKind::Text { .. }
-        | QuestionKind::Textarea { .. }
-        | QuestionKind::MatrixSingle { .. } => {
+        QuestionKind::MatrixSingle { rows, .. } => {
+            let sub_id = row_sub_id
+                .ok_or_else(|| AppError::validation("分组行题为矩阵题时必须指定具体子行"))?;
+            if !rows.iter().any(|r| r.id == sub_id) {
+                return Err(AppError::validation("指定的分组行题矩阵子行不存在"));
+            }
+        }
+        QuestionKind::Number { .. } | QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
             return Err(AppError::validation(
-                "分组行题仅支持单选题、多选题或跨度不超过 20 的评分题",
+                "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
             ));
         }
     }
     match &col.kind {
         QuestionKind::SingleChoice { .. }
         | QuestionKind::MultipleChoice { .. }
-        | QuestionKind::Number { .. } => {}
+        | QuestionKind::Number { .. } => {
+            if col_sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
+        }
         QuestionKind::Rating { min, max, .. } => {
+            if col_sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
             if i64::from(*max) - i64::from(*min) > MAX_RATING_CROSS_TAB_SPAN {
                 return Err(AppError::validation("统计列题的评分跨度不能超过 20"));
             }
         }
-        QuestionKind::Text { .. }
-        | QuestionKind::Textarea { .. }
-        | QuestionKind::MatrixSingle { .. } => {
+        QuestionKind::MatrixSingle { rows, .. } => {
+            let sub_id = col_sub_id
+                .ok_or_else(|| AppError::validation("统计列题为矩阵题时必须指定具体子行"))?;
+            if !rows.iter().any(|r| r.id == sub_id) {
+                return Err(AppError::validation("指定的统计列题矩阵子行不存在"));
+            }
+        }
+        QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
             return Err(AppError::validation(
-                "统计列题仅支持单选题、多选题、跨度不超过 20 的评分题或数字题",
+                "统计列题仅支持单选题、多选题、矩阵量表子行、跨度不超过 20 的评分题或数字题",
             ));
+        }
+    }
+    if row_question_id == col_question_id {
+        if matches!(&row.kind, QuestionKind::MatrixSingle { .. }) {
+            if row_sub_id == col_sub_id {
+                return Err(AppError::validation(
+                    "同一矩阵题不能对同一个子行自身进行交叉分析",
+                ));
+            }
+        } else {
+            return Err(AppError::validation("行题与列题不能为同一道题"));
         }
     }
     Ok((row, col))
 }
 
-fn question_meta(question: &Question) -> CrossTabQuestionMeta {
+fn question_meta(question: &Question, sub_id: Option<Uuid>) -> CrossTabQuestionMeta {
     let (kind, multiple) = match &question.kind {
         QuestionKind::SingleChoice { .. } => ("single_choice", false),
         QuestionKind::MultipleChoice { .. } => ("multiple_choice", true),
@@ -183,20 +216,36 @@ fn question_meta(question: &Question) -> CrossTabQuestionMeta {
         QuestionKind::Rating { .. } => ("rating", false),
         QuestionKind::MatrixSingle { .. } => ("matrix_single", false),
     };
+    let title = match (&question.kind, sub_id) {
+        (QuestionKind::MatrixSingle { rows, .. }, Some(sub_id)) => {
+            if let Some(sub_row) = rows.iter().find(|r| r.id == sub_id) {
+                format!("{} · {}", question.title, sub_row.label)
+            } else {
+                question.title.clone()
+            }
+        }
+        _ => question.title.clone(),
+    };
     CrossTabQuestionMeta {
         question_id: question.id,
-        title: question.title.clone(),
+        title,
         kind,
         multiple,
     }
 }
 
-/// 离散分类轴索引：把选项 UUID 或评分分值映射到连续的桶下标 `0..buckets.len()`。
+/// 离散分类轴索引：把选项 UUID、矩阵量表列或评分分值映射到连续的桶下标 `0..buckets.len()`。
 enum AxisSpec {
     Choice {
         buckets: Vec<CrossTabColumn>,
         index: HashMap<String, usize>,
         multiple: bool,
+    },
+    MatrixRow {
+        row_key: String,
+        buckets: Vec<CrossTabColumn>,
+        index: HashMap<String, usize>,
+        scores: Vec<i32>,
     },
     Rating {
         buckets: Vec<CrossTabColumn>,
@@ -207,11 +256,27 @@ enum AxisSpec {
 }
 
 impl AxisSpec {
-    fn from_question(question: &Question) -> AppResult<Self> {
+    fn from_question(question: &Question, sub_id: Option<Uuid>) -> AppResult<Self> {
         match &question.kind {
-            QuestionKind::SingleChoice { options } => Ok(Self::from_choices(options, false)),
-            QuestionKind::MultipleChoice { options, .. } => Ok(Self::from_choices(options, true)),
+            QuestionKind::SingleChoice { options } => {
+                if sub_id.is_some() {
+                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+                }
+                Ok(Self::from_choices(options, false))
+            }
+            QuestionKind::MultipleChoice { options, .. } => {
+                if sub_id.is_some() {
+                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+                }
+                Ok(Self::from_choices(options, true))
+            }
+            QuestionKind::MatrixSingle { rows, columns } => {
+                Self::from_matrix_row(rows, columns, sub_id)
+            }
             QuestionKind::Rating { min, max, .. } => {
+                if sub_id.is_some() {
+                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+                }
                 let span = i64::from(*max) - i64::from(*min);
                 if !(0..=MAX_RATING_CROSS_TAB_SPAN).contains(&span) {
                     return Err(AppError::validation("评分题跨度超出交叉分析允许范围"));
@@ -228,12 +293,14 @@ impl AxisSpec {
                     max: *max,
                 })
             }
-            QuestionKind::Number { .. } => Ok(Self::NumericOnly),
+            QuestionKind::Number { .. } => {
+                if sub_id.is_some() {
+                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+                }
+                Ok(Self::NumericOnly)
+            }
             QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
                 Err(AppError::validation("文本题不支持交叉列联分析"))
-            }
-            QuestionKind::MatrixSingle { .. } => {
-                Err(AppError::validation("矩阵题交叉分析需指定具体子行"))
             }
         }
     }
@@ -256,9 +323,40 @@ impl AxisSpec {
         }
     }
 
+    fn from_matrix_row(
+        rows: &[MatrixRow],
+        columns: &[MatrixColumn],
+        sub_id: Option<Uuid>,
+    ) -> AppResult<Self> {
+        let sub_id = sub_id.ok_or_else(|| AppError::validation("矩阵题交叉分析需指定具体子行"))?;
+        if !rows.iter().any(|row| row.id == sub_id) {
+            return Err(AppError::validation("指定的矩阵子行不存在"));
+        }
+        let mut buckets = Vec::with_capacity(columns.len());
+        let mut index = HashMap::with_capacity(columns.len());
+        let mut scores = Vec::with_capacity(columns.len());
+        for (i, col) in columns.iter().enumerate() {
+            let key = col.id.to_string();
+            index.insert(key.clone(), i);
+            buckets.push(CrossTabColumn {
+                key,
+                label: col.label.clone(),
+            });
+            scores.push(col.score);
+        }
+        Ok(Self::MatrixRow {
+            row_key: sub_id.to_string(),
+            buckets,
+            index,
+            scores,
+        })
+    }
+
     fn buckets(&self) -> &[CrossTabColumn] {
         match self {
-            Self::Choice { buckets, .. } | Self::Rating { buckets, .. } => buckets,
+            Self::Choice { buckets, .. }
+            | Self::MatrixRow { buckets, .. }
+            | Self::Rating { buckets, .. } => buckets,
             Self::NumericOnly => &[],
         }
     }
@@ -268,10 +366,13 @@ impl AxisSpec {
     }
 
     fn is_numeric_capable(&self) -> bool {
-        matches!(self, Self::Rating { .. } | Self::NumericOnly)
+        matches!(
+            self,
+            Self::MatrixRow { .. } | Self::Rating { .. } | Self::NumericOnly
+        )
     }
 
-    /// 提取样本在该轴上命中的离散桶下标与可选数值（数字/评分列题同时返回数值）。
+    /// 提取样本在该轴上命中的离散桶下标与可选数值（数字/评分/矩阵量表列题同时返回数值）。
     fn extract(&self, value: &Value, indices_out: &mut Vec<usize>) -> AppResult<Option<f64>> {
         indices_out.clear();
         match self {
@@ -299,6 +400,21 @@ impl AxisSpec {
                     }
                 }
                 Ok(None)
+            }
+            Self::MatrixRow {
+                row_key,
+                index,
+                scores,
+                ..
+            } => {
+                let map = value.as_object().ok_or_else(invalid_stored_answer)?;
+                let Some(selected) = map.get(row_key) else {
+                    return Ok(None);
+                };
+                let col_id = selected.as_str().ok_or_else(invalid_stored_answer)?;
+                let &bucket = index.get(col_id).ok_or_else(invalid_stored_answer)?;
+                indices_out.push(bucket);
+                Ok(Some(f64::from(scores[bucket])))
             }
             Self::Rating { min, max, .. } => {
                 let raw = value.as_f64().ok_or_else(invalid_stored_answer)?;
@@ -330,14 +446,16 @@ fn invalid_stored_answer() -> AppError {
 /// 对有效完成样本执行双题交叉列联聚合、分组数值统计与 Pearson 卡方独立性检验。
 pub(crate) fn compute_cross_tab(
     row_question: &Question,
+    row_sub_id: Option<Uuid>,
     col_question: &Question,
+    col_sub_id: Option<Uuid>,
     samples: &[CrossTabSample<'_>],
 ) -> AppResult<CrossTabResult> {
-    let row_axis = AxisSpec::from_question(row_question)?;
-    let col_axis = AxisSpec::from_question(col_question)?;
+    let row_axis = AxisSpec::from_question(row_question, row_sub_id)?;
+    let col_axis = AxisSpec::from_question(col_question, col_sub_id)?;
     if matches!(row_axis, AxisSpec::NumericOnly) {
         return Err(AppError::validation(
-            "分组行题仅支持单选题、多选题或跨度不超过 20 的评分题",
+            "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
         ));
     }
 
@@ -521,8 +639,8 @@ pub(crate) fn compute_cross_tab(
             unanswered_either_count,
             joint_answered_count,
         },
-        row_question: question_meta(row_question),
-        col_question: question_meta(col_question),
+        row_question: question_meta(row_question, row_sub_id),
+        col_question: question_meta(col_question, col_sub_id),
         columns: col_buckets.to_vec(),
         rows,
         column_totals,

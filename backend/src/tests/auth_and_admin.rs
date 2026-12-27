@@ -10,7 +10,7 @@ use crate::{
         AuthUser, UserProfile, hash_password, hash_secret, hash_secret_bytes, new_session_token,
         normalize_username, session_cookie, session_token, validate_password, verify_password,
     },
-    entities::{AuditAction, SurveyStatus, UserRole},
+    entities::{AuditAction, CampusCategory, SurveyStatus, UserRole},
     error::AppError,
     tests::support::{error_json, user_model},
 };
@@ -336,6 +336,8 @@ fn admin_list_materializes_status_by_deadline_and_preserves_fields() {
             owner_id: 所有者,
             title: "治理标题".to_owned(),
             status,
+            is_public: true,
+            category: Some(CampusCategory::CourseFeedback),
             taken_down: true,
             deadline,
             max_responses,
@@ -349,6 +351,8 @@ fn admin_list_materializes_status_by_deadline_and_preserves_fields() {
     assert_eq!(已到期.id, 编号);
     assert_eq!(已到期.owner_id, 所有者);
     assert_eq!(已到期.title, "治理标题");
+    assert!(已到期.is_public);
+    assert_eq!(已到期.category, Some(CampusCategory::CourseFeedback));
     assert!(已到期.taken_down);
     assert_eq!(已到期.deadline, Some(到期));
     assert!(已到期.current_version_id.is_some());
