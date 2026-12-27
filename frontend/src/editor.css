@@ -179,6 +179,12 @@
   font-family: var(--font-serif);
   font-size: 17px;
 }
+.template-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .template-icon {
   display: inline-flex;
   align-items: center;
@@ -191,10 +197,20 @@
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
 }
+.template-icon.accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
 .template-icon.violet {
-  color: var(--indigo);
-  background: var(--indigo-soft);
-  border-color: var(--indigo-border);
+  color: #7a3b5e;
+  background: rgba(122, 59, 94, 0.1);
+  border-color: rgba(122, 59, 94, 0.28);
+}
+:root[data-theme='dark'] .template-icon.violet {
+  color: #d38cb4;
+  background: rgba(211, 140, 180, 0.14);
+  border-color: rgba(211, 140, 180, 0.34);
 }
 .template-icon.blue {
   color: var(--indigo);
@@ -205,6 +221,61 @@
   color: var(--jade);
   background: var(--jade-soft);
   border-color: var(--jade-border);
+}
+.template-icon.amber {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+.template-category-tag,
+.card-category-tag,
+.card-plaza-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.card-plaza-tag {
+  color: var(--jade);
+  background: var(--jade-soft);
+  border-color: var(--jade-border);
+}
+.cat-course_feedback {
+  color: var(--jade);
+  background: var(--jade-soft);
+  border-color: var(--jade-border);
+}
+.cat-event_signup {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.cat-academic_research {
+  color: var(--indigo);
+  background: var(--indigo-soft);
+  border-color: var(--indigo-border);
+}
+.cat-campus_life {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+.cat-self_assessment {
+  color: #7a3b5e;
+  background: rgba(122, 59, 94, 0.1);
+  border-color: rgba(122, 59, 94, 0.28);
+}
+:root[data-theme='dark'] .cat-self_assessment {
+  color: #d38cb4;
+  background: rgba(211, 140, 180, 0.14);
+  border-color: rgba(211, 140, 180, 0.34);
 }
 .template-detail {
   margin-top: auto;
@@ -434,6 +505,17 @@
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+.condition-inputs.has-matrix-row {
+  grid-template-columns: minmax(120px, 1.25fr) minmax(110px, 1.1fr) minmax(115px, 1fr) minmax(
+      110px,
+      1fr
+    );
+}
+@media (max-width: 820px) {
+  .condition-inputs.has-matrix-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .condition-inputs > input {
   width: 100%;
@@ -1776,6 +1858,87 @@
 .editor-piping-banner .hint {
   color: var(--amber);
   opacity: 0.9;
+}
+
+/* 矩阵量表题编纂面板（子行维度 + 量表列分值 + 一键预设） */
+.matrix-editor {
+  display: grid;
+  gap: 14px;
+  margin-top: 10px;
+}
+.matrix-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.matrix-preset-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.matrix-preset-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.matrix-section {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+.matrix-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.matrix-row-item,
+.matrix-col-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.matrix-row-item > input,
+.matrix-col-item > input {
+  flex: 1;
+  min-width: 0;
+}
+.matrix-row-code {
+  flex-shrink: 0;
+  width: 28px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-align: center;
+}
+.matrix-score-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.matrix-score-input {
+  width: 72px;
+  text-align: right;
+}
+@media (max-width: 640px) {
+  .matrix-col-item {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 1080px) {

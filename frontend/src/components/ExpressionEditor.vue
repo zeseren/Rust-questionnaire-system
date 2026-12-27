@@ -4,7 +4,7 @@
 <!-- 每次编辑替换 AST 节点，数字常量保留原文，引用始终绑定稳定身份。 -->
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue'
-import type { Choice, ComputedVariable, Question } from '../types'
+import type { Choice, ComputedVariable, MatrixColumn, MatrixRow, Question } from '../types'
 import { comparisonNames, inputValue, selectValue } from '../condition-builder'
 import { editorDisabledKey } from '../editor-context'
 import { numberedQuestionLabel } from '../flow-tools'
@@ -42,6 +42,11 @@ const ops = {
   option: '选项常量',
   contains_any: '包含任一选项',
   contains_all: '包含全部选项',
+  row_answered: '矩阵子行已回答',
+  row_answer: '矩阵子行答案',
+  row_selected: '矩阵子行选中列',
+  row_score: '矩阵子行分值',
+  matrix_score: '矩阵总分',
   variable: '计算变量',
   not: '取反',
   all: '全部成立',
@@ -103,21 +108,55 @@ const list = computed<readonly unknown[]>(() => asList(node.value.expressions))
 const selectedOptionIds = computed<string[]>(() =>
   asList(node.value.option_ids).filter((item): item is string => typeof item === 'string'),
 )
+const MATRIX_OPS = ['row_answered', 'row_answer', 'row_selected', 'row_score', 'matrix_score']
+const MATRIX_ROW_OPS = ['row_answered', 'row_answer', 'row_selected', 'row_score']
 const question = computed(() => props.questions.find((q) => q.id === node.value.question_id))
 const options = computed(() =>
   question.value && 'options' in question.value ? question.value.options : [],
+)
+const matrixRows = computed<MatrixRow[]>(() =>
+  question.value?.type === 'matrix_single' ? question.value.rows : [],
+)
+const matrixColumns = computed<MatrixColumn[]>(() =>
+  question.value?.type === 'matrix_single' ? question.value.columns : [],
 )
 const choiceQuestions = computed(() =>
   props.questions.filter(
     (question): question is Question & { options: Choice[] } => 'options' in question,
   ),
 )
-const optionOwner = computed(() =>
-  choiceQuestions.value.find((question) =>
-    question.options.some((option) => option.id === node.value.option_id),
+const matrixQuestions = computed(() =>
+  props.questions.filter(
+    (
+      question,
+    ): question is Question & {
+      type: 'matrix_single'
+      rows: MatrixRow[]
+      columns: MatrixColumn[]
+    } => question.type === 'matrix_single',
   ),
 )
-const optionCandidates = computed(() => optionOwner.value?.options ?? [])
+const optionOwnerQuestions = computed(() =>
+  props.questions.filter((question) => 'options' in question || question.type === 'matrix_single'),
+)
+function questionOptionItems(target: Question): { id: string; label: string }[] {
+  if ('options' in target) return target.options
+  if (target.type === 'matrix_single') {
+    return target.columns.map((column) => ({
+      id: column.id,
+      label: `${column.label || '未命名等级'}（${column.score} 分）`,
+    }))
+  }
+  return []
+}
+const optionOwner = computed(() =>
+  optionOwnerQuestions.value.find((question) =>
+    questionOptionItems(question).some((option) => option.id === node.value.option_id),
+  ),
+)
+const optionCandidates = computed(() =>
+  optionOwner.value ? questionOptionItems(optionOwner.value) : [],
+)
 // digits 是 JSON 整数：输入框越界或留空时收敛到最近的合法值，避免写出非法 AST。
 function digitsValue(event: Event): number {
   const raw = inputValue(event)
@@ -126,31 +165,42 @@ function digitsValue(event: Event): number {
   return Math.min(6, Math.max(0, Math.trunc(parsed)))
 }
 function changeOptionQuestion(id: string) {
-  const target = choiceQuestions.value.find((question) => question.id === id)
-  update('option_id', target?.options[0]?.id ?? '')
+  const target = optionOwnerQuestions.value.find((question) => question.id === id)
+  update('option_id', target ? (questionOptionItems(target)[0]?.id ?? '') : '')
 }
 function update(key: string, value: unknown) {
   emit('update:modelValue', { ...node.value, [key]: value })
 }
-const referenceQuestions = computed(() =>
-  ['selected', 'contains_any', 'contains_all'].includes(String(node.value.op))
-    ? props.questions.filter((question) => 'options' in question)
-    : props.questions,
-)
+const referenceQuestions = computed(() => {
+  const op = String(node.value.op)
+  if (['selected', 'contains_any', 'contains_all'].includes(op)) return choiceQuestions.value
+  if (MATRIX_OPS.includes(op)) return matrixQuestions.value
+  return props.questions
+})
 function changeQuestion(id: string) {
-  const question = props.questions.find((question) => question.id === id)
-  const fields =
-    node.value.op === 'selected'
-      ? { option_id: question && 'options' in question ? (question.options[0]?.id ?? '') : '' }
-      : node.value.op === 'contains_any' || node.value.op === 'contains_all'
-        ? { option_ids: [] }
-        : {}
+  const target = props.questions.find((question) => question.id === id)
+  const op = String(node.value.op)
+  let fields: Record<string, unknown> = {}
+  if (op === 'selected') {
+    fields = { option_id: target && 'options' in target ? (target.options[0]?.id ?? '') : '' }
+  } else if (op === 'contains_any' || op === 'contains_all') {
+    fields = { option_ids: [] }
+  } else if (op === 'row_selected') {
+    fields = {
+      row_id: target?.type === 'matrix_single' ? (target.rows[0]?.id ?? '') : '',
+      option_id: target?.type === 'matrix_single' ? (target.columns[0]?.id ?? '') : '',
+    }
+  } else if (MATRIX_ROW_OPS.includes(op)) {
+    fields = { row_id: target?.type === 'matrix_single' ? (target.rows[0]?.id ?? '') : '' }
+  }
   emit('update:modelValue', { ...node.value, question_id: id, ...fields })
 }
 function switchOp(op: string) {
   const literal = { op: 'boolean', value: true }
   const number = { op: 'number', value: '0' }
   const selectedQuestion = choiceQuestions.value[0]
+  const firstMatrix = matrixQuestions.value[0]
+  const firstOptionOwner = optionOwnerQuestions.value[0]
   const question_id = props.questions[0]?.id ?? ''
   let fields: Record<string, unknown>
   switch (op) {
@@ -177,11 +227,31 @@ function switchOp(op: string) {
     case 'contains_all':
       fields = { question_id: selectedQuestion?.id ?? '', option_ids: [] }
       break
+    case 'row_answered':
+    case 'row_answer':
+    case 'row_score':
+      fields = {
+        question_id: firstMatrix?.id ?? '',
+        row_id: firstMatrix?.rows[0]?.id ?? '',
+      }
+      break
+    case 'row_selected':
+      fields = {
+        question_id: firstMatrix?.id ?? '',
+        row_id: firstMatrix?.rows[0]?.id ?? '',
+        option_id: firstMatrix?.columns[0]?.id ?? '',
+      }
+      break
+    case 'matrix_score':
+      fields = { question_id: firstMatrix?.id ?? '' }
+      break
     case 'variable':
       fields = { variable_id: props.variables[0]?.id ?? '' }
       break
     case 'option':
-      fields = { option_id: selectedQuestion?.options[0]?.id ?? '' }
+      fields = {
+        option_id: firstOptionOwner ? (questionOptionItems(firstOptionOwner)[0]?.id ?? '') : '',
+      }
       break
     case 'matches':
       fields = { text: { op: 'answer', question_id }, pattern: '' }
@@ -281,6 +351,34 @@ function toggleOption(id: string) {
         @update:model-value="changeQuestion"
       />
     </label>
+    <label v-if="MATRIX_ROW_OPS.includes(String(node.op))" class="field">
+      矩阵子行
+      <SearchSelect
+        :model-value="String(node.row_id ?? '')"
+        label="引用矩阵子行"
+        :options="
+          matrixRows.map((row, index) => ({
+            value: row.id,
+            label: row.label || `子问题 ${index + 1}`,
+          }))
+        "
+        @update:model-value="update('row_id', $event)"
+      />
+    </label>
+    <label v-if="node.op === 'row_selected'" class="field">
+      量表列
+      <SearchSelect
+        :model-value="String(node.option_id ?? '')"
+        label="引用量表列"
+        :options="
+          matrixColumns.map((column) => ({
+            value: column.id,
+            label: `${column.label || '未命名等级'}（${column.score} 分）`,
+          }))
+        "
+        @update:model-value="update('option_id', $event)"
+      />
+    </label>
     <label v-if="node.op === 'selected'" class="field">
       选项
       <SearchSelect
@@ -299,7 +397,7 @@ function toggleOption(id: string) {
           :model-value="optionOwner?.id ?? ''"
           label="所属题目"
           :options="
-            choiceQuestions.map((question) => ({
+            optionOwnerQuestions.map((question) => ({
               value: question.id,
               label: numberedQuestionLabel(
                 question,
@@ -311,7 +409,7 @@ function toggleOption(id: string) {
         />
       </label>
       <label class="field">
-        选项
+        选项 / 量表列
         <SearchSelect
           :model-value="String(node.option_id ?? '')"
           label="选项"

@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   answerText,
+  categoryNames,
   dateTime,
   exact,
   formatCountdown,
   localInput,
+  questionNames,
   sanitizeChannel,
   shareLink,
   toTimestamp,
@@ -54,6 +56,39 @@ test('answerText maps option labels and falls back for unknown identities', () =
   assert.equal(answerText(textQuestion(), '原文'), '原文')
   assert.equal(answerText(numberQuestion(), 0), '0')
   assert.equal(answerText(numberQuestion(), 12.5), '12.5')
+
+  const matrix = {
+    id: '00000000-0000-4000-8000-000000000007',
+    title: '课程评价',
+    required: true,
+    type: 'matrix_single',
+    rows: [
+      { id: 'r1', label: '教学准备' },
+      { id: 'r2', label: '课堂互动' },
+    ],
+    columns: [
+      { id: 'c1', label: '不满意', score: 1 },
+      { id: 'c5', label: '非常满意', score: 5 },
+    ],
+  }
+  assert.equal(answerText(matrix, {}), '未作答')
+  assert.equal(answerText(matrix, { r2: 'c1', r1: 'c5' }), '教学准备：非常满意；课堂互动：不满意')
+  assert.equal(
+    answerText(matrix, { r1: 'unknown-col', extra: 'c1' }),
+    '教学准备：unknown-col；extra：不满意',
+  )
+})
+
+// questionNames 与 categoryNames 覆盖矩阵题与五大校园分类中文名称
+test('questionNames and categoryNames expose matrix label and five campus categories', () => {
+  assert.equal(questionNames.matrix_single, '矩阵量表')
+  assert.deepEqual(categoryNames, {
+    course_feedback: '课程反馈',
+    event_signup: '活动报名',
+    academic_research: '学术调研',
+    campus_life: '校园生活',
+    self_assessment: '轻量测评',
+  })
 })
 
 // localInput 与 toTimestamp 在 +08:00 上往返

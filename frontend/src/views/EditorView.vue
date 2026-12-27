@@ -16,7 +16,15 @@ import {
 import { onBeforeRouteLeave, RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, downloadBlob, message } from '../api'
 import { encode } from '../json'
-import { dateTime, localInput, questionNames, shareLink, statusNames, toTimestamp } from '../format'
+import {
+  categoryNames,
+  dateTime,
+  localInput,
+  questionNames,
+  shareLink,
+  statusNames,
+  toTimestamp,
+} from '../format'
 import {
   duplicateQuestion,
   moveQuestion,
@@ -33,6 +41,7 @@ import {
 import { fetchPublishedTitle } from '../published-title'
 import { useNotice } from '../stores'
 import type {
+  CampusCategory,
   CollectionSettings,
   FillingMode,
   Preview,
@@ -51,7 +60,7 @@ import QuestionEditor from '../components/QuestionEditor.vue'
 import LogicEditor from '../components/LogicEditor.vue'
 import DraftPreview from '../components/DraftPreview.vue'
 import SurveyTemplatePicker from '../components/SurveyTemplatePicker.vue'
-import { createSurveyTemplate } from '../survey-templates'
+import { createSurveyTemplate, surveyTemplates } from '../survey-templates'
 import type { SurveyTemplateId } from '../survey-templates'
 import { editorDisabledKey } from '../editor-context'
 import { documentDiagnostic, editorDraftKey, pipingCandidates } from '../editor-logic'
@@ -98,6 +107,8 @@ const error = ref('')
 const fieldError = ref<{ id: string; message: string } | null>(null)
 const conflict = ref(false)
 const mode = ref<FillingMode | null>(null)
+const isPublic = ref(false)
+const category = ref<CampusCategory | null>(null)
 const openAt = ref('')
 const deadline = ref('')
 const maxResponses = ref('')
@@ -129,6 +140,8 @@ function collectionPatch(current: SurveyDetail, parsedMax: number | null): Colle
   const patch: CollectionSettings = {}
   if (!current.current_version_id && mode.value !== null && mode.value !== current.mode)
     patch.mode = mode.value
+  if (isPublic.value !== current.is_public) patch.is_public = isPublic.value
+  if (category.value !== current.category) patch.category = category.value
   if (openAt.value !== localInput(current.open_at)) patch.open_at = toTimestamp(openAt.value)
   if (deadline.value !== localInput(current.deadline)) patch.deadline = toTimestamp(deadline.value)
   const savedMax = current.max_responses != null ? String(current.max_responses) : ''
@@ -138,6 +151,9 @@ function collectionPatch(current: SurveyDetail, parsedMax: number | null): Colle
   else if (clearAccessCode.value && current.has_access_code) patch.access_code = null
   return patch
 }
+const plazaCategoryError = computed(() =>
+  isPublic.value && !category.value ? '公开收录到校园问卷广场前请选择校园分类。' : '',
+)
 const openAtError = computed(() => {
   if (!openAt.value || !deadline.value) return ''
   const openTs = toTimestamp(openAt.value)
@@ -172,12 +188,14 @@ const workspace = ref<WorkspaceId>('questions')
 const logicEditor = ref<InstanceType<typeof LogicEditor>>()
 const editorKey = ref(0)
 const templateDialog = ref(false)
-const selectedTemplate = ref<SurveyTemplateId | null>('feedback')
+const selectedTemplate = ref<SurveyTemplateId | null>('course_eval')
 const settingsDirty = computed(() => {
   if (!survey.value) return false
   const savedMax = survey.value.max_responses != null ? String(survey.value.max_responses) : ''
   return (
     (!survey.value.current_version_id && mode.value !== survey.value.mode) ||
+    isPublic.value !== survey.value.is_public ||
+    category.value !== survey.value.category ||
     openAt.value !== localInput(survey.value.open_at) ||
     deadline.value !== localInput(survey.value.deadline) ||
     maxResponses.value.trim() !== savedMax ||
@@ -292,6 +310,8 @@ function applySurveyDetail(result: SurveyDetail, resetDraft = true) {
   // 回收设置响应带回的修订号与本地不同，说明其他窗口已保存过草稿：不推进本地修订，交给冲突状态处理。
   else if (result.revision !== revision.value) conflict.value = true
   mode.value = result.mode
+  isPublic.value = result.is_public
+  category.value = result.category
   openAt.value = localInput(result.open_at)
   deadline.value = localInput(result.deadline)
   maxResponses.value = result.max_responses != null ? String(result.max_responses) : ''
@@ -365,7 +385,11 @@ async function commit() {
     form.reportValidity()
     return
   }
-  const settingsError = openAtError.value || maxResponsesError.value || accessCodeError.value
+  const settingsError =
+    plazaCategoryError.value ||
+    openAtError.value ||
+    maxResponsesError.value ||
+    accessCodeError.value
   if (settingsDirty.value && settingsError) {
     workspace.value = 'settings'
     error.value = settingsError
@@ -545,9 +569,11 @@ async function editRule(questionId: string) {
 }
 function applyTemplate() {
   if (locked.value || !selectedTemplate.value || textPending.value) return
+  const meta = surveyTemplates.find((item) => item.id === selectedTemplate.value)
   const replacement = createSurveyTemplate(selectedTemplate.value)
   if (draft.value?.title) replacement.title = draft.value.title
   draft.value = replacement
+  if (meta && category.value === null) category.value = meta.category
   editorKey.value++
   fieldError.value = null
   error.value = ''
@@ -871,7 +897,7 @@ onBeforeUnmount(() => {
             <div v-if="!draft.questions.length" class="empty-state mt">
               <Icon name="document" />
               <h3>添加你的第一个问题</h3>
-              <p>单选、多选、文本、数字与评分，选择适合的提问方式。</p>
+              <p>单选、多选、文本、数字、评分与矩阵量表，选择适合的提问方式。</p>
               <button
                 type="button"
                 class="button"
@@ -923,7 +949,7 @@ onBeforeUnmount(() => {
                     ? 'spark'
                     : type === 'number'
                       ? 'chart'
-                      : type === 'multiple_choice'
+                      : type === 'multiple_choice' || type === 'matrix_single'
                         ? 'grid'
                         : 'document'
                 "
@@ -977,6 +1003,31 @@ onBeforeUnmount(() => {
                     : '需登录，每个账号跨版本仅限一次；不属于完全匿名。'
               }}首次发布后不能更改。
             </p>
+            <div class="collection-divider form-stack">
+              <div class="actions between">
+                <label class="check-label">
+                  <input v-model="isPublic" form="editor-form" type="checkbox" :disabled="locked" />
+                  <span>公开收录至校园问卷广场</span>
+                </label>
+                <span v-if="isPublic" class="card-plaza-tag">广场公开</span>
+              </div>
+              <label class="field">
+                校园分类{{ isPublic ? '（公开收录必选）' : '（可选）' }}
+                <select v-model="category" form="editor-form" :disabled="locked">
+                  <option :value="null">{{ isPublic ? '请选择校园分类' : '未设置' }}</option>
+                  <option v-for="(label, key) in categoryNames" :key="key" :value="key">
+                    {{ label }}
+                  </option>
+                </select>
+              </label>
+              <p v-if="plazaCategoryError" class="danger-text hint" role="alert">
+                {{ plazaCategoryError }}
+              </p>
+              <p v-else class="hint">
+                开启后，问卷在「回收中」且未过期、未满额时将在校园问卷广场公开展出已发布版本标题与说明，不暴露草稿或发布者身份。
+              </p>
+            </div>
+
             <label class="field">
               定时开放时间（北京时间）
               <input v-model="openAt" form="editor-form" type="datetime-local" :disabled="locked" />

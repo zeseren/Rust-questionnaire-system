@@ -3,10 +3,75 @@ import { copy } from './json.ts'
 import { resolvePipingAliases } from './editor-logic.ts'
 import { pipingRewriter } from './wasm/index.ts'
 import { newId } from './uuid.ts'
-import type { FlowNode, Question, SurveyDocument } from './types.ts'
+import type { FlowNode, MatrixColumn, Question, SurveyDocument } from './types.ts'
 type PageNode = Extract<FlowNode, { type: 'page' }>
-// 与后端文本答案容量一致；新题默认使用上限，发布者可以调低。
+// 与后端文本答案与矩阵容量一致；新题默认使用上限，发布者可以调低。
 export const TEXT_ANSWER_LIMITS = { text: 200, textarea: 1000 } as const
+export const MAX_MATRIX_ROWS = 20
+export const MAX_MATRIX_COLUMNS = 10
+export const MAX_MATRIX_SCORE = 10_000
+
+export interface MatrixScalePreset {
+  readonly id: string
+  readonly label: string
+  readonly columns: readonly { readonly label: string; readonly score: number }[]
+}
+
+/** 常用矩阵量表等级一键预设（李克特 5 级满意度/同意度、4 级频率与反向计分）。 */
+export const MATRIX_SCALE_PRESETS: readonly MatrixScalePreset[] = [
+  {
+    id: 'satisfaction_5',
+    label: '五级满意度 1~5',
+    columns: [
+      { label: '非常不满意', score: 1 },
+      { label: '不太满意', score: 2 },
+      { label: '一般', score: 3 },
+      { label: '比较满意', score: 4 },
+      { label: '非常满意', score: 5 },
+    ],
+  },
+  {
+    id: 'agreement_5',
+    label: '五级同意度 1~5',
+    columns: [
+      { label: '非常不同意', score: 1 },
+      { label: '不太同意', score: 2 },
+      { label: '一般', score: 3 },
+      { label: '比较同意', score: 4 },
+      { label: '非常同意', score: 5 },
+    ],
+  },
+  {
+    id: 'frequency_4',
+    label: '四级频率 0~3',
+    columns: [
+      { label: '从不', score: 0 },
+      { label: '偶尔', score: 1 },
+      { label: '经常', score: 2 },
+      { label: '总是', score: 3 },
+    ],
+  },
+  {
+    id: 'reverse_5',
+    label: '反向计分 5~1',
+    columns: [
+      { label: '非常同意', score: 5 },
+      { label: '比较同意', score: 4 },
+      { label: '一般', score: 3 },
+      { label: '不太同意', score: 2 },
+      { label: '非常不同意', score: 1 },
+    ],
+  },
+]
+
+/** 根据预设生成带全新 UUIDv7 身份的矩阵列数组。 */
+export function buildMatrixColumns(preset: MatrixScalePreset): MatrixColumn[] {
+  return preset.columns.map((column) => ({
+    id: newId(),
+    label: column.label,
+    score: column.score,
+  }))
+}
 /** 按题型取 Question 的具体分支。Question 是基础字段与联合的相交类型，
  * 直接 Extract 不会对联合分发，故先经 infer 分发再按 type 收窄。 */
 type QuestionOf<T extends Question['type']> = Question extends infer Q
@@ -49,13 +114,11 @@ export function newQuestion<T extends Question['type']>(type: T): QuestionOf<T> 
         ...base,
         type,
         rows: [
-          { id: newId(), label: '子项 1' },
-          { id: newId(), label: '子项 2' },
+          { id: newId(), label: '维度 1' },
+          { id: newId(), label: '维度 2' },
+          { id: newId(), label: '维度 3' },
         ],
-        columns: [
-          { id: newId(), label: '很不满意', score: 1 },
-          { id: newId(), label: '非常满意', score: 5 },
-        ],
+        columns: buildMatrixColumns(MATRIX_SCALE_PRESETS[0]!),
       }
       break
     default:
@@ -75,7 +138,7 @@ export function editWithPiping(document: SurveyDocument, edit: () => void): void
   edit()
   const after = resolvePipingAliases(document.questions, document.logic)
   const changes = new Map<string, string>()
-  for (const kind of ['questionAliases', 'variableAliases'] as const) {
+  for (const kind of ['questionAliases', 'rowAliases', 'variableAliases'] as const) {
     for (const [id, alias] of before[kind]) {
       const next = after[kind].get(id) ?? `_deleted_${id.replaceAll('-', '')}`
       if (next !== alias) changes.set(alias, next)
@@ -103,6 +166,14 @@ export function duplicateQuestion(question: Question, document: SurveyDocument) 
     duplicated.options.forEach((option) => {
       option.id = newId()
     })
+  else if (duplicated.type === 'matrix_single') {
+    duplicated.rows.forEach((row) => {
+      row.id = newId()
+    })
+    duplicated.columns.forEach((column) => {
+      column.id = newId()
+    })
+  }
   const index = document.questions.findIndex((item) => item.id === question.id)
   if (index < 0) throw new Error('找不到待复制的题目')
   editWithPiping(document, () => {
@@ -200,13 +271,24 @@ function duplicateQuestionRule(document: SurveyDocument, source: Question, dupli
     const questions = new Map<string, string>()
     questions.set(source.id, duplicated.id)
     const options = new Map<string, string>()
+    const rows = new Map<string, string>()
     if ('options' in source && 'options' in duplicated)
       source.options.forEach((option, index) => {
         const replacement = duplicated.options[index]
         if (replacement) options.set(option.id, replacement.id)
       })
+    else if (source.type === 'matrix_single' && duplicated.type === 'matrix_single') {
+      source.rows.forEach((row, index) => {
+        const replacement = duplicated.rows[index]
+        if (replacement) rows.set(row.id, replacement.id)
+      })
+      source.columns.forEach((column, index) => {
+        const replacement = duplicated.columns[index]
+        if (replacement) options.set(column.id, replacement.id)
+      })
+    }
     for (const expression of [copied.visible_if, copied.required_if, copied.validate])
-      rewrite(expression, questions, options, new Map())
+      rewrite(expression, questions, options, rows, new Map())
     logic.rules.push(copied)
   }
   syncFlowOrder(document)
@@ -221,6 +303,7 @@ function rewrite(
   raw: unknown,
   questions: Map<string, string>,
   options: Map<string, string>,
+  rows: Map<string, string>,
   variables: Map<string, string>,
 ) {
   if (!isRecord(raw)) return
@@ -228,6 +311,7 @@ function rewrite(
   for (const [key, ids] of [
     ['question_id', questions],
     ['option_id', options],
+    ['row_id', rows],
     ['variable_id', variables],
   ] as const) {
     const value = expression[key]
@@ -240,11 +324,12 @@ function rewrite(
     )
   }
   for (const [key, value] of Object.entries(expression)) {
-    if (key === 'question_id' || key === 'option_id' || key === 'variable_id') continue
+    if (key === 'question_id' || key === 'option_id' || key === 'row_id' || key === 'variable_id')
+      continue
     if (key === 'option_ids') continue
     if (Array.isArray(value)) {
       const items: readonly unknown[] = value
-      for (const item of items) rewrite(item, questions, options, variables)
-    } else if (isRecord(value)) rewrite(value, questions, options, variables)
+      for (const item of items) rewrite(item, questions, options, rows, variables)
+    } else if (isRecord(value)) rewrite(value, questions, options, rows, variables)
   }
 }

@@ -19,7 +19,15 @@ import {
   textareaQuestion,
 } from '../helpers/documents.mjs'
 
-const questionTypes = ['single_choice', 'multiple_choice', 'text', 'textarea', 'number', 'rating']
+const questionTypes = [
+  'single_choice',
+  'multiple_choice',
+  'text',
+  'textarea',
+  'number',
+  'rating',
+  'matrix_single',
+]
 
 // newQuestion 生成各题型的独立身份与默认约束
 test('newQuestion creates distinct identities and default constraints per question type', () => {
@@ -56,6 +64,18 @@ test('newQuestion creates distinct identities and default constraints per questi
   assert.deepEqual(
     { min: rating.min, max: rating.max, min_label: rating.min_label, max_label: rating.max_label },
     { min: 1, max: 5, min_label: '很不满意', max_label: '非常满意' },
+  )
+  const matrix = newQuestion('matrix_single')
+  assert.equal(matrix.rows.length, 3)
+  assert.equal(matrix.columns.length, 5)
+  assert.deepEqual(
+    matrix.columns.map((col) => col.score),
+    [1, 2, 3, 4, 5],
+  )
+  assert.equal(
+    new Set([matrix.id, ...matrix.rows.map((r) => r.id), ...matrix.columns.map((c) => c.id)]).size,
+    1 + 3 + 5,
+    '矩阵题本身与默认行列身份均须唯一',
   )
 })
 
@@ -282,4 +302,91 @@ test('duplicateQuestionRule rewrites self references and keeps upstream dependen
   assert.deepEqual(document.logic.flow.nodes[0].question_ids, [other.id, source.id, duplicated.id])
   const compiled = compileDocumentLogic(document.logic, document.questions)
   assert.equal(compiled.variableOrder.length, 0, '该文档没有计算变量')
+})
+
+// 复制矩阵量表题时重写行列身份与自身规则引用，同时保留上游依赖
+test('duplicateQuestion rewrites matrix row and column identities and self rules', () => {
+  const upstream = singleChoiceQuestion({ id: '00000000-0000-4000-8000-0000000000a1' })
+  const matrix = newQuestion('matrix_single')
+  matrix.title = '教学维度评价'
+  const matrixRule = {
+    question_id: matrix.id,
+    visible_if: { op: 'answered', question_id: upstream.id },
+    validate: {
+      op: 'all',
+      expressions: [
+        {
+          op: 'row_selected',
+          question_id: matrix.id,
+          row_id: matrix.rows[0].id,
+          option_id: matrix.columns[4].id,
+        },
+        {
+          op: 'compare',
+          comparison: 'ge',
+          left: { op: 'matrix_score', question_id: matrix.id },
+          right: { op: 'number', value: '3' },
+        },
+      ],
+    },
+  }
+  const document = surveyDocument([upstream, matrix], {
+    logic: {
+      dsl_version: 1,
+      semantics_version: 1,
+      variables: [],
+      rules: [structuredClone(matrixRule)],
+    },
+  })
+  const copied = duplicateQuestion(matrix, document)
+  assert.notEqual(copied.id, matrix.id)
+  const originalIds = new Set([
+    matrix.id,
+    ...matrix.rows.map((r) => r.id),
+    ...matrix.columns.map((c) => c.id),
+  ])
+  for (const id of [copied.id, ...copied.rows.map((r) => r.id), ...copied.columns.map((c) => c.id)])
+    assert.ok(!originalIds.has(id), '复制矩阵题的题目与行列必须拥有全新身份')
+  const copiedRule = document.logic.rules.at(-1)
+  assert.equal(copiedRule.question_id, copied.id)
+  assert.deepEqual(copiedRule.visible_if, matrixRule.visible_if, '上游依赖不得被改写')
+  assert.deepEqual(copiedRule.validate.expressions[0], {
+    op: 'row_selected',
+    question_id: copied.id,
+    row_id: copied.rows[0].id,
+    option_id: copied.columns[4].id,
+  })
+  assert.equal(copiedRule.validate.expressions[1].left.question_id, copied.id)
+  compileDocumentLogic(document.logic, document.questions)
+})
+
+// 矩阵子行插值在移位、重排与删行后仍能保持正确归属或及时失效
+test('matrix row piping follows question move, row reorder, and invalidates deleted rows', () => {
+  const matrix = newQuestion('matrix_single')
+  matrix.title = '课程评价'
+  const intro = textQuestion({ title: '课程名称' })
+  const follow = textQuestion({
+    id: '00000000-0000-4000-8000-000000000099',
+    title: '你对维度 1 的评价是 {{q1_r1}}，维度 2 是 {{q1_r2}}',
+  })
+  const document = surveyDocument([matrix, intro, follow], {
+    thank_you: '记录：{{q1_r1}}',
+  })
+  moveQuestion(document, 0, 1)
+  assert.equal(follow.title, '你对维度 1 的评价是 {{q2_r1}}，维度 2 是 {{q2_r2}}')
+  assert.equal(document.thank_you, '记录：{{q2_r1}}')
+
+  // 交换前两行，插值别名必须跟着原子行迁移
+  editWithPiping(document, () => {
+    const [first] = matrix.rows.splice(0, 1)
+    matrix.rows.splice(1, 0, first)
+  })
+  assert.equal(follow.title, '你对维度 1 的评价是 {{q2_r2}}，维度 2 是 {{q2_r1}}')
+  assert.equal(document.thank_you, '记录：{{q2_r2}}')
+
+  // 删除原第一行后，编译必须报错而非悄悄读取新移上来的行
+  editWithPiping(document, () => {
+    matrix.rows.splice(1, 1)
+  })
+  assert.throws(() => compileDocument(document), { code: 'invalid_reference' })
 })

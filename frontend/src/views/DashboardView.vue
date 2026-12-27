@@ -7,7 +7,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, message, query } from '../api'
 import { useResource } from '../resource'
-import { dateTime, shareLink, statusNames } from '../format'
+import { categoryNames, dateTime, shareLink, statusNames } from '../format'
 import { useNotice } from '../stores'
 import type { Page, Status, SurveyCounts, SurveyDetail, SurveySummary } from '../types'
 import Icon from '../components/Icon.vue'
@@ -362,6 +362,16 @@ async function copySurveyLink(survey: SurveySummary) {
             <template v-else-if="survey.current_version_id">
               <span class="meta-dot">·</span>
               <span class="mono">有效 {{ survey.complete_count }} 份</span>
+            </template>
+            <template v-if="survey.is_public">
+              <span class="meta-dot">·</span>
+              <span class="card-plaza-tag">广场公开</span>
+            </template>
+            <template v-if="survey.category">
+              <span class="meta-dot">·</span>
+              <span class="card-category-tag" :class="`cat-${survey.category}`">
+                {{ categoryNames[survey.category] }}
+              </span>
             </template>
             <template v-if="survey.has_access_code">
               <span class="meta-dot">·</span>

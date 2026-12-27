@@ -7,8 +7,9 @@ import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { FlowInputs, replayEvents } from '../flow-inputs'
 import { LogicError } from '../logic'
 import type { Answer, FlowEvent, FlowSnapshot, Question, SurveyDocument } from '../types'
-import { isAnswered } from '../answers'
+import { cloneAnswerValue, isAnswered } from '../answers'
 import type { Inputs, InputValue } from '../answers'
+import { answerText } from '../format'
 import { message } from '../api'
 import SurveyFields from './SurveyFields.vue'
 const props = withDefaults(
@@ -96,7 +97,7 @@ function events(): FlowEvent[] {
       latest.push({
         type: 'change',
         question_id: question.id,
-        value: Array.isArray(value) ? [...value] : value,
+        value: cloneAnswerValue(value),
       })
     }
     return latest
@@ -106,7 +107,7 @@ function events(): FlowEvent[] {
       ? {
           type: 'change',
           question_id: event.question_id,
-          value: Array.isArray(event.value) ? [...event.value] : event.value,
+          value: cloneAnswerValue(event.value),
         }
       : { ...event },
   )
@@ -180,7 +181,7 @@ function change(id: string, value: InputValue) {
       recorded.push({
         type: 'change',
         question_id: id,
-        value: Array.isArray(value) ? [...value] : value,
+        value: cloneAnswerValue(value),
       })
     touched.value.add(id)
     error.value = ''
@@ -192,14 +193,12 @@ function change(id: string, value: InputValue) {
 }
 function answerLabel(question: Question) {
   const value = snapshot.value?.answers[question.id]
-  if ('options' in question)
-    return (
-      question.options
-        .filter((o) => (Array.isArray(value) ? value.includes(o.id) : value === o.id))
-        .map((o) => o.label)
-        .join('、') || '未回答'
-    )
-  return value ?? '未回答'
+  if (value == null) return '未回答'
+  if (question.type === 'matrix_single' || 'options' in question) {
+    const formatted = answerText(question, value)
+    return formatted === '未作答' ? '未回答' : formatted
+  }
+  return value
 }
 function navigate(direction: 'next' | 'previous') {
   if (!inputs || props.disabled) return

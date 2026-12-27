@@ -4,7 +4,9 @@
 <!-- 同一题型组件用于预览和填写，文本始终通过 Vue 转义展示。 -->
 <script setup lang="ts">
 import type { Question, SurveyDocument } from '../types'
-import type { Inputs, InputValue } from '../answers'
+import { isAnswered, isMatrixAnswer } from '../answers'
+import type { Inputs, InputValue, MatrixAnswer } from '../answers'
+import '../matrix.css'
 const values = defineModel<Inputs>({ required: true })
 const emit = defineEmits<{ change: [id: string, value: InputValue]; commit: [id: string] }>()
 const props = withDefaults(
@@ -62,6 +64,22 @@ function scores(question: Question) {
     question.max - question.min <= 10
     ? Array.from({ length: question.max - question.min + 1 }, (_, index) => question.min + index)
     : []
+}
+function matrixMap(question: Question): MatrixAnswer {
+  const current = values.value[question.id]
+  return isMatrixAnswer(current) ? current : {}
+}
+function matrixAnsweredCount(question: Extract<Question, { type: 'matrix_single' }>): number {
+  const current = matrixMap(question)
+  return question.rows.filter((row) => Boolean(current[row.id])).length
+}
+function selectMatrixRow(question: Question, rowId: string, colId: string) {
+  change(question, { ...matrixMap(question), [rowId]: colId })
+}
+function clearMatrixRow(question: Question, rowId: string) {
+  const next = { ...matrixMap(question) }
+  delete next[rowId]
+  change(question, Object.keys(next).length ? next : null)
 }
 </script>
 <template>
@@ -185,8 +203,107 @@ function scores(question: Question) {
           <span>{{ question.max_label || `${question.max} 分` }}</span>
         </div>
       </template>
+      <template v-else-if="question.type === 'matrix_single'">
+        <div class="matrix-field">
+          <div class="matrix-meta">
+            <span class="hint mono">
+              已答 {{ matrixAnsweredCount(question) }} / {{ question.rows.length }} 行
+            </span>
+            <span class="hint">
+              {{ question.required ? '每行均为必选' : '选填，可仅作答部分子行' }}
+            </span>
+          </div>
+          <div class="matrix-desktop">
+            <table class="matrix-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="matrix-corner">评价维度</th>
+                  <th v-for="column in question.columns" :key="column.id" scope="col">
+                    <span class="matrix-col-title">{{ column.label || '未命名等级' }}</span>
+                    <span class="matrix-col-score">{{ column.score }} 分</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in question.rows" :key="row.id">
+                  <th scope="row" class="matrix-row-head">
+                    <div class="matrix-row-head-inner">
+                      <span>{{ row.label || '未命名子行' }}</span>
+                      <button
+                        v-if="!question.required && matrixMap(question)[row.id]"
+                        type="button"
+                        class="matrix-row-clear"
+                        @click="clearMatrixRow(question, row.id)"
+                      >
+                        清除
+                      </button>
+                    </div>
+                  </th>
+                  <td v-for="column in question.columns" :key="column.id" class="matrix-cell">
+                    <label
+                      class="matrix-cell-label"
+                      :class="{ 'is-selected': matrixMap(question)[row.id] === column.id }"
+                    >
+                      <input
+                        type="radio"
+                        :name="`${question.id}-${row.id}-table`"
+                        :value="column.id"
+                        :checked="matrixMap(question)[row.id] === column.id"
+                        :aria-label="`${row.label || '子行'}：${column.label || '选项'}（${column.score} 分）`"
+                        @change="selectMatrixRow(question, row.id, column.id)"
+                      />
+                    </label>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="matrix-mobile-cards">
+            <fieldset
+              v-for="(row, rowIndex) in question.rows"
+              :key="row.id"
+              class="matrix-mobile-card"
+            >
+              <legend class="matrix-mobile-head">
+                <span class="matrix-mobile-title">
+                  <span class="matrix-mobile-index">
+                    {{ String(rowIndex + 1).padStart(2, '0') }}
+                  </span>
+                  <span>{{ row.label || '未命名子行' }}</span>
+                </span>
+                <button
+                  v-if="!question.required && matrixMap(question)[row.id]"
+                  type="button"
+                  class="matrix-row-clear"
+                  @click="clearMatrixRow(question, row.id)"
+                >
+                  清除
+                </button>
+              </legend>
+              <div class="matrix-mobile-options">
+                <label
+                  v-for="column in question.columns"
+                  :key="column.id"
+                  class="matrix-mobile-option"
+                  :class="{ 'is-selected': matrixMap(question)[row.id] === column.id }"
+                >
+                  <input
+                    type="radio"
+                    :name="`${question.id}-${row.id}-card`"
+                    :value="column.id"
+                    :checked="matrixMap(question)[row.id] === column.id"
+                    @change="selectMatrixRow(question, row.id, column.id)"
+                  />
+                  <span class="matrix-mobile-option-label">{{ column.label || '未命名等级' }}</span>
+                  <span class="matrix-mobile-option-score">{{ column.score }} 分</span>
+                </label>
+              </div>
+            </fieldset>
+          </div>
+        </div>
+      </template>
       <button
-        v-if="!question.required && values[question.id] != null"
+        v-if="!question.required && isAnswered(values[question.id])"
         type="button"
         class="text-button danger-text mt"
         @click="change(question, null)"

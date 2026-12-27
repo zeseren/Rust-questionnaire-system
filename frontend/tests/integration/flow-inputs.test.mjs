@@ -1,6 +1,7 @@
 //! 流程输入适配器：界面原文与引擎原生值之间的边界协作。
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { newQuestion } from '../../src/documents.ts'
 import { FlowInputs, replayEvents } from '../../src/flow-inputs.ts'
 import { LogicError } from '../../src/logic.ts'
 import {
@@ -447,4 +448,59 @@ test('fill duration clamping, draft parsing and frozen pending validation enforc
       `非法耗时 ${String(invalidDuration)} 必须拒绝恢复`,
     )
   }
+})
+
+// 矩阵量表题必填全行校验、选填部分行、克隆隔离与本地进度回放
+test('matrix_single enforces full rows when required, allows partial when optional, and replays safely', () => {
+  const requiredMatrix = newQuestion('matrix_single')
+  requiredMatrix.title = '必填课程评教'
+  const optionalMatrix = newQuestion('matrix_single')
+  optionalMatrix.title = '选填补充评价'
+  optionalMatrix.required = false
+
+  const form = new FlowInputs(surveyDocument([requiredMatrix, optionalMatrix]))
+  // 必填矩阵漏选行应拦截前进并报告 required_answer
+  const partial = { [requiredMatrix.rows[0].id]: requiredMatrix.columns[4].id }
+  form.change(requiredMatrix.id, partial)
+  assert.equal(form.snapshot().errors[requiredMatrix.id], 'required_answer')
+  assert.throws(() => form.next(), logicFailure('required_answer', requiredMatrix.id))
+
+  // 补齐必填矩阵所有行，并为选填矩阵仅选 1 行
+  const full = Object.fromEntries(
+    requiredMatrix.rows.map((row, idx) => [row.id, requiredMatrix.columns[idx].id]),
+  )
+  const optionalPartial = { [optionalMatrix.rows[1].id]: optionalMatrix.columns[3].id }
+  form.change(requiredMatrix.id, full)
+  form.change(optionalMatrix.id, optionalPartial)
+  assert.equal(form.snapshot().errors[requiredMatrix.id], undefined)
+  assert.equal(form.snapshot().errors[optionalMatrix.id], undefined)
+
+  form.next()
+  assert.equal(form.snapshot().outcome, 'complete')
+  const exported = form.submissionAnswers()
+  const exportedRequired = exported.find((item) => item.question_id === requiredMatrix.id)
+  assert.deepEqual(exportedRequired.value, full)
+  // 导出对象与内部快照隔离
+  exportedRequired.value[requiredMatrix.rows[0].id] = 'mutated'
+  assert.deepEqual(
+    form.submissionAnswers().find((item) => item.question_id === requiredMatrix.id).value,
+    full,
+  )
+
+  // 回放合法矩阵进度与拦截含非字符串值的损坏矩阵事件
+  const replayedForm = new FlowInputs(surveyDocument([requiredMatrix, optionalMatrix]))
+  const ok = replayEvents(
+    replayedForm,
+    [
+      { type: 'change', question_id: requiredMatrix.id, value: full },
+      {
+        type: 'change',
+        question_id: optionalMatrix.id,
+        value: { [optionalMatrix.rows[0].id]: 123 },
+      },
+    ],
+    true,
+  )
+  assert.equal(ok.applied, 1)
+  assert.deepEqual(replayedForm.values()[requiredMatrix.id], full)
 })

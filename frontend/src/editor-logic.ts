@@ -23,12 +23,12 @@ export interface LogicDiagnostic {
 
 export interface PipingCandidate {
   readonly id: string
-  readonly category: 'question' | 'variable'
+  readonly category: 'question' | 'row' | 'variable'
   readonly alias: string
   readonly label: string
   /** 处于非必经分支（未支配目标位置）时为 true，自动插入带兜底模板。 */
   readonly needsFallback: boolean
-  /** 建议插入的完整插值片段，如 `{{q1}}` 或 `{{q2 | "未填写"}}`。 */
+  /** 建议插入的完整插值片段，如 `{{q1}}`、`{{q1_r1}}` 或 `{{q2 | "未填写"}}`。 */
   readonly snippet: string
 }
 
@@ -120,7 +120,7 @@ function formatPipingMessage(reason: LogicError): string | null {
     case 'invalid_syntax':
       return `${location}中的动态插值语法无效，请检查 {{ 别名 }} 或 {{ 别名 | "默认文案" }} 格式。`
     case 'invalid_reference':
-      return `${location}引用了未知或不可插值的别名（仅支持前置题目与计算变量别名）。`
+      return `${location}引用了未知或不可插值的别名（仅支持前置题目、矩阵子行与计算变量别名）。`
     case 'forward_reference':
       return `${location}不能引用当前题目或后续题目，仅允许引用严格在前的题目或变量。`
     case 'unavailable_dependency':
@@ -292,12 +292,13 @@ function uniqueAlias(base: string, reserved: ReadonlySet<string>): string {
   return `${base}_${suffix}`
 }
 
-/** 计算与后端 `resolve_document_aliases` 一致的题目与计算变量别名表。 */
+/** 计算与后端 `resolve_document_aliases` 一致的题目、矩阵子行与计算变量别名表。 */
 export function resolvePipingAliases(
   questions: readonly Question[],
   logic?: DocumentLogic | null,
 ): {
   questionAliases: Map<string, string>
+  rowAliases: Map<string, string>
   variableAliases: Map<string, string>
 } {
   const customMap = logic?.aliases ?? {}
@@ -306,6 +307,9 @@ export function resolvePipingAliases(
     activeIds.add(question.id)
     if ('options' in question) {
       for (const option of question.options) activeIds.add(option.id)
+    } else if (question.type === 'matrix_single') {
+      for (const row of question.rows) activeIds.add(row.id)
+      for (const column of question.columns) activeIds.add(column.id)
     }
   }
   for (const variable of logic?.variables ?? []) activeIds.add(variable.id)
@@ -317,10 +321,18 @@ export function resolvePipingAliases(
   }
 
   const questionAliases = new Map<string, string>()
+  const rowAliases = new Map<string, string>()
   questions.forEach((question, index) => {
     const custom = customMap[question.id]
     const alias = custom || uniqueAlias(`q${index + 1}`, reserved)
     questionAliases.set(question.id, alias)
+    if (question.type === 'matrix_single') {
+      question.rows.forEach((row, rowIndex) => {
+        const customRow = customMap[row.id]
+        const rowAlias = customRow || uniqueAlias(`q${index + 1}_r${rowIndex + 1}`, reserved)
+        rowAliases.set(row.id, rowAlias)
+      })
+    }
   })
 
   const variableAliases = new Map<string, string>()
@@ -330,7 +342,7 @@ export function resolvePipingAliases(
     variableAliases.set(variable.id, alias)
   })
 
-  return { questionAliases, variableAliases }
+  return { questionAliases, rowAliases, variableAliases }
 }
 
 /** 遍历表达式 JSON，提取直接引用的题目 ID 与变量 ID。 */
@@ -436,7 +448,7 @@ export function pipingCandidates(
   context: PipingContext,
 ): PipingCandidate[] {
   const { questions, logic } = document
-  const { questionAliases, variableAliases } = resolvePipingAliases(questions, logic)
+  const { questionAliases, rowAliases, variableAliases } = resolvePipingAliases(questions, logic)
   const questionPositions = new Map<string, number>()
   questions.forEach((question, index) => questionPositions.set(question.id, index))
 
@@ -493,12 +505,28 @@ export function pipingCandidates(
 
   const candidates: PipingCandidate[] = []
 
-  // 1. 前置题目候选
+  // 1. 前置题目候选（矩阵量表题按子行暴露 `q{n}_r{m}`，引擎禁止直接插值矩阵整题）
   questions.forEach((question, index) => {
     if (maxPosition !== null && index >= maxPosition) return
+    const needsFallback = !isQuestionAvailable(question.id)
+    if (question.type === 'matrix_single') {
+      question.rows.forEach((row, rowIndex) => {
+        const alias = rowAliases.get(row.id)
+        if (!alias) return
+        const rowTitle = row.label.trim() || `子项 ${rowIndex + 1}`
+        candidates.push({
+          id: row.id,
+          category: 'row',
+          alias,
+          label: `第 ${index + 1} 题 · ${questionLabel(question)} / ${rowTitle}`,
+          needsFallback,
+          snippet: needsFallback ? `{{${alias} | "未填写"}}` : `{{${alias}}}`,
+        })
+      })
+      return
+    }
     const alias = questionAliases.get(question.id)
     if (!alias) return
-    const needsFallback = !isQuestionAvailable(question.id)
     candidates.push({
       id: question.id,
       category: 'question',

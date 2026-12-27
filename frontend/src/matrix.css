@@ -1,0 +1,252 @@
+/* 矩阵单选 / 李克特量表题样式（独立隔离，公开填报页与编辑器预览共用）。 */
+.matrix-field {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.matrix-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* 桌面视口（> 680px 且非手机预览）：Editorial Craft 纸本双线学术量表 */
+.matrix-desktop {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border-top: 2px solid var(--text-primary);
+  border-bottom: 2px solid var(--text-primary);
+  background: var(--bg-surface);
+}
+.matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+}
+.matrix-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px 8px;
+  background: var(--bg-subtle);
+  border-bottom: 1.5px solid var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: center;
+  vertical-align: bottom;
+}
+.matrix-table thead th.matrix-corner {
+  text-align: left;
+  padding-left: 12px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.matrix-col-title {
+  display: block;
+  line-height: 1.35;
+}
+.matrix-col-score {
+  display: block;
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.matrix-table tbody tr {
+  border-bottom: 1px solid var(--border-hairline);
+  transition: background-color 140ms ease;
+}
+.matrix-table tbody tr:last-child {
+  border-bottom: none;
+}
+.matrix-table tbody tr:hover {
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+}
+.matrix-row-head {
+  padding: 10px 12px;
+  min-width: 148px;
+  max-width: 260px;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+.matrix-row-head-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.matrix-row-clear {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.matrix-row-clear:hover:not(:disabled),
+.matrix-row-clear:focus-visible:not(:disabled) {
+  color: var(--rose);
+  background: var(--rose-soft);
+}
+.matrix-cell {
+  padding: 0;
+  min-width: 64px;
+  text-align: center;
+  vertical-align: middle;
+}
+.matrix-cell-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 6px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.matrix-cell-label:hover {
+  background: var(--bg-subtle);
+}
+.matrix-cell-label.is-selected {
+  background: var(--accent-soft);
+}
+.matrix-cell-label:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.matrix-cell-label input[type='radio'] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* 窄屏视口（<= 680px 或编辑器手机预览 .preview-mobile）：逐行折叠子题卡片组，保证 375px 零横向溢出 */
+.matrix-mobile-cards {
+  display: none;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+.matrix-mobile-card {
+  margin: 0;
+  padding: 12px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  display: grid;
+  gap: 10px;
+}
+.matrix-mobile-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+.matrix-mobile-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.matrix-mobile-index {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.matrix-mobile-options {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.matrix-mobile-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+.matrix-mobile-option:hover {
+  border-color: var(--border-strong);
+}
+.matrix-mobile-option.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.matrix-mobile-option input[type='radio'] {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.matrix-mobile-option-label {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+.matrix-mobile-option-score {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.matrix-mobile-option.is-selected .matrix-mobile-option-score {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.preview-mobile .matrix-desktop {
+  display: none;
+}
+.preview-mobile .matrix-mobile-cards {
+  display: grid;
+  gap: 10px;
+}
+@media (max-width: 680px) {
+  .matrix-desktop {
+    display: none;
+  }
+  .matrix-mobile-cards {
+    display: grid;
+    gap: 10px;
+  }
+}

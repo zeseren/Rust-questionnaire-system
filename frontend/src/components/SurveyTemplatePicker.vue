@@ -3,6 +3,7 @@
 <!-- [主提交通道在哪] 向导固定底栏右侧的唯一“下一步”主按钮 -->
 <!-- 模板选择只改变选择状态，创建或应用由父级显式执行。 -->
 <script setup lang="ts">
+import { categoryNames } from '../format'
 import { surveyTemplates } from '../survey-templates'
 import type { SurveyTemplateId } from '../survey-templates'
 import Icon from './Icon.vue'
@@ -19,7 +20,10 @@ withDefaults(defineProps<{ disabled?: boolean; allowBlank?: boolean }>(), { allo
       :disabled="disabled"
       @click="selected = null"
     >
-      <span class="template-icon"><Icon name="plus" /></span>
+      <div class="template-card-head">
+        <span class="template-icon"><Icon name="plus" /></span>
+        <span class="template-category-tag">自由画布</span>
+      </div>
       <strong>从空白开始</strong>
       <span class="hint">自由组织题目，按需添加规则与跳题。</span>
       <span class="template-detail">空白画布 · 自由设计</span>
@@ -33,7 +37,12 @@ withDefaults(defineProps<{ disabled?: boolean; allowBlank?: boolean }>(), { allo
       :disabled="disabled"
       @click="selected = template.id"
     >
-      <span class="template-icon" :class="template.color"><Icon :name="template.icon" /></span>
+      <div class="template-card-head">
+        <span class="template-icon" :class="template.color"><Icon :name="template.icon" /></span>
+        <span class="template-category-tag" :class="`cat-${template.category}`">
+          {{ categoryNames[template.category] }}
+        </span>
+      </div>
       <strong>{{ template.title }}</strong>
       <span class="hint">{{ template.description }}</span>
       <span class="template-detail">{{ template.detail }}</span>

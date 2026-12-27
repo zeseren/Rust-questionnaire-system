@@ -10,6 +10,8 @@ import {
   conditionOperators,
   groupExpression,
   inputValue,
+  isMatrixRowOperator,
+  isMatrixScoreOperator,
   readConditionGroup,
   selectValue,
 } from '../condition-builder'
@@ -39,9 +41,44 @@ const questionOf = (condition: SimpleCondition) =>
   props.questions.find((question) => question.id === condition.questionId)
 function optionChoices(condition: SimpleCondition) {
   const question = questionOf(condition)
+  if (question?.type === 'matrix_single') {
+    return question.columns.map((column) => ({
+      value: column.id,
+      label: `${column.label || '未命名等级'}（${column.score} 分）`,
+    }))
+  }
   return question && 'options' in question
     ? question.options.map((option) => ({ value: option.id, label: option.label || '未命名选项' }))
     : []
+}
+function rowChoices(condition: SimpleCondition) {
+  const question = questionOf(condition)
+  return question?.type === 'matrix_single'
+    ? question.rows.map((row, index) => ({
+        value: row.id,
+        label: row.label || `子问题 ${index + 1}`,
+      }))
+    : []
+}
+function needsOptionChoice(condition: SimpleCondition) {
+  return (
+    condition.operator === 'selected' ||
+    condition.operator === 'not_selected' ||
+    condition.operator === 'row_selected' ||
+    condition.operator === 'row_not_selected'
+  )
+}
+function needsTextOrNumberInput(condition: SimpleCondition) {
+  return (
+    condition.operator !== 'answered' &&
+    condition.operator !== 'not_answered' &&
+    condition.operator !== 'row_answered' &&
+    condition.operator !== 'row_not_answered' &&
+    !needsOptionChoice(condition)
+  )
+}
+function selectQuestion(index: number, questionId: string) {
+  edit(index, { questionId, operator: 'answered', value: '', rowId: undefined })
 }
 function defaultCondition(): SimpleCondition {
   return { questionId: props.questions[0]?.id ?? '', operator: 'answered', value: '' }
@@ -123,16 +160,26 @@ function remove(index: number) {
           <span class="condition-join">
             {{ index === 0 ? '当' : group.mode === 'all' ? '且' : '或' }}
           </span>
-          <div class="condition-inputs">
+          <div
+            class="condition-inputs"
+            :class="{ 'has-matrix-row': isMatrixRowOperator(condition.operator) }"
+          >
             <SearchSelect
               :model-value="condition.questionId"
               :options="questionOptions"
               :label="`条件 ${index + 1} 的题目`"
               placeholder="搜索题目"
               :disabled="locked"
-              @update:model-value="
-                edit(index, { questionId: $event, operator: 'answered', value: '' })
-              "
+              @update:model-value="selectQuestion(index, $event)"
+            />
+            <SearchSelect
+              v-if="isMatrixRowOperator(condition.operator)"
+              :model-value="condition.rowId ?? ''"
+              :options="rowChoices(condition)"
+              :label="`条件 ${index + 1} 的矩阵子行`"
+              placeholder="选择子行"
+              :disabled="locked"
+              @update:model-value="edit(index, { rowId: $event })"
             />
             <label class="sr-only" :for="`operator-${id}-${index}`">
               条件 {{ index + 1 }} 的比较方式
@@ -163,20 +210,36 @@ function remove(index: number) {
               </option>
             </select>
             <SearchSelect
-              v-if="condition.operator === 'selected' || condition.operator === 'not_selected'"
+              v-if="needsOptionChoice(condition)"
               :model-value="condition.value"
               :options="optionChoices(condition)"
-              :label="`条件 ${index + 1} 的选项`"
-              placeholder="选择选项"
+              :label="
+                condition.operator === 'row_selected' || condition.operator === 'row_not_selected'
+                  ? `条件 ${index + 1} 的量表列`
+                  : `条件 ${index + 1} 的选项`
+              "
+              :placeholder="
+                condition.operator === 'row_selected' || condition.operator === 'row_not_selected'
+                  ? '选择量表列'
+                  : '选择选项'
+              "
               :disabled="locked"
               @update:model-value="edit(index, { value: $event })"
             />
             <input
-              v-else-if="condition.operator !== 'answered' && condition.operator !== 'not_answered'"
+              v-else-if="needsTextOrNumberInput(condition)"
               :value="condition.value"
               :aria-label="`条件 ${index + 1} 的比较值`"
-              :inputmode="condition.valueType === 'number' ? 'decimal' : 'text'"
-              :placeholder="condition.valueType === 'number' ? '输入数字' : '输入文本'"
+              :inputmode="
+                condition.valueType === 'number' || isMatrixScoreOperator(condition.operator)
+                  ? 'decimal'
+                  : 'text'
+              "
+              :placeholder="
+                condition.valueType === 'number' || isMatrixScoreOperator(condition.operator)
+                  ? '输入数字'
+                  : '输入文本'
+              "
               :disabled="locked"
               @input="edit(index, { value: inputValue($event) })"
             />

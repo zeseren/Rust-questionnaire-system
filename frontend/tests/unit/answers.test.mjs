@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isAnswered, isSubmission } from '../../src/answers.ts'
 
-// isAnswered 按空白、数组长度与原生类型判断
-test('isAnswered respects whitespace, array length, and primitive types', () => {
-  for (const value of [null, undefined, '', '  ', []])
+// isAnswered 按空白、数组长度、矩阵对象键值与原生类型判断
+test('isAnswered respects whitespace, array length, matrix objects, and primitive types', () => {
+  for (const value of [null, undefined, '', '  ', [], {}, { r1: '', r2: '   ' }])
     assert.equal(isAnswered(value), false, JSON.stringify(value))
-  for (const value of [0, -0, ['a']]) assert.equal(isAnswered(value), true, JSON.stringify(value))
+  for (const value of [0, -0, ['a'], { r1: 'c1' }])
+    assert.equal(isAnswered(value), true, JSON.stringify(value))
 })
 
 // isSubmission 只接受字段完整且答案值类型合法的提交载荷
@@ -20,6 +21,8 @@ test('isSubmission accepts only complete submissions with valid answer value typ
       { question_id: 'b', value: 3 },
       { question_id: 'c', value: ['x', 'y'] },
       { question_id: 'd', value: null },
+      { question_id: 'e', value: { r1: 'c1', r2: 'c2' } },
+      { question_id: 'f', value: {} },
     ],
   }
   assert.equal(isSubmission(submission), true)
@@ -38,6 +41,8 @@ test('isSubmission accepts only complete submissions with valid answer value typ
     { ...submission, answers: [{ question_id: 'a', value: true }] },
     { ...submission, answers: [{ question_id: 'a', value: [1] }] },
     { ...submission, answers: [{ question_id: 'a', value: { nested: 1 } }] },
+    { ...submission, answers: [{ question_id: 'a', value: { r1: null } }] },
+    { ...submission, answers: [{ question_id: 'a', value: new Date() }] },
   ]
   for (const value of rejected) assert.equal(isSubmission(value), false, JSON.stringify(value))
 })

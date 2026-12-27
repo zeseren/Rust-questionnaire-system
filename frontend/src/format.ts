@@ -1,5 +1,5 @@
 //! 时间以 Asia/Shanghai 展示，空统计值不显示为零。
-import type { AnswerValue, Question, Status } from './types'
+import type { AnswerValue, CampusCategory, Question, Status } from './types'
 
 export const statusNames: Record<Status, string> = {
   unpublished: '草稿',
@@ -14,7 +14,14 @@ export const questionNames: Record<Question['type'], string> = {
   textarea: '多行文本',
   number: '数字题',
   rating: '评分题',
-  matrix_single: '矩阵量表题',
+  matrix_single: '矩阵量表',
+}
+export const categoryNames: Record<CampusCategory, string> = {
+  course_feedback: '课程反馈',
+  event_signup: '活动报名',
+  academic_research: '学术调研',
+  campus_life: '校园生活',
+  self_assessment: '轻量测评',
 }
 const shanghaiDateTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -31,6 +38,24 @@ export function exact(value: unknown): string {
 }
 export function answerText(question: Question, answer: AnswerValue | undefined) {
   if (answer == null) return '未作答'
+  if (question.type === 'matrix_single') {
+    if (typeof answer !== 'object' || Array.isArray(answer)) return exact(answer)
+    const entries: string[] = []
+    const seen = new Set<string>()
+    for (const row of question.rows) {
+      const colId = answer[row.id]
+      if (!colId) continue
+      seen.add(row.id)
+      const colLabel = question.columns.find((col) => col.id === colId)?.label ?? colId
+      entries.push(`${row.label || '未命名子行'}：${colLabel}`)
+    }
+    for (const [rowId, colId] of Object.entries(answer)) {
+      if (seen.has(rowId) || !colId) continue
+      const colLabel = question.columns.find((col) => col.id === colId)?.label ?? colId
+      entries.push(`${rowId}：${colLabel}`)
+    }
+    return entries.length ? entries.join('；') : '未作答'
+  }
   if ('options' in question) {
     const values = Array.isArray(answer) ? answer : [answer]
     return values

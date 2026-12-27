@@ -6,6 +6,8 @@ import {
   conditionExpression,
   conditionOperators,
   groupExpression,
+  isMatrixRowOperator,
+  isMatrixScoreOperator,
   readConditionGroup,
 } from '../../src/condition-builder.ts'
 import {
@@ -281,4 +283,114 @@ test('readConditionGroup rejects nodes that cannot be expressed losslessly', () 
     },
   ]
   for (const raw of rejected) assert.equal(readConditionGroup(raw), null, JSON.stringify(raw))
+})
+
+// 矩阵量表题简洁条件支持子行已答、选中列、子行分值与总分比较的双向映射
+test('matrix simple conditions round-trip row presence, row selection, row score, and matrix score', () => {
+  const matrix = {
+    id: '00000000-0000-4000-8000-000000000007',
+    title: '课堂评价',
+    required: true,
+    type: 'matrix_single',
+    rows: [
+      { id: 'r1', label: '教学准备' },
+      { id: 'r2', label: '作业反馈' },
+    ],
+    columns: [
+      { id: 'c1', label: '很不满意', score: 1 },
+      { id: 'c5', label: '非常满意', score: 5 },
+    ],
+  }
+  const ops = describe(conditionOperators(matrix))
+  assert.ok(ops.includes('row_answered'))
+  assert.ok(ops.includes('row_not_answered'))
+  assert.ok(ops.includes('row_selected'))
+  assert.ok(ops.includes('row_not_selected'))
+  assert.ok(ops.includes('row_score_le'))
+  assert.ok(ops.includes('matrix_score_ge'))
+  assert.equal(isMatrixRowOperator('row_selected'), true)
+  assert.equal(isMatrixRowOperator('row_score_eq'), true)
+  assert.equal(isMatrixRowOperator('matrix_score_ge'), false)
+  assert.equal(isMatrixScoreOperator('row_score_le'), true)
+  assert.equal(isMatrixScoreOperator('matrix_score_gt'), true)
+  assert.equal(isMatrixScoreOperator('row_selected'), false)
+
+  // 切换矩阵运算符时自动填充默认子行和默认列或数值
+  const picked = changeConditionOperator(
+    { questionId: matrix.id, operator: 'answered', value: '' },
+    'row_selected',
+    matrix,
+  )
+  assert.deepEqual(picked, {
+    questionId: matrix.id,
+    rowId: 'r1',
+    operator: 'row_selected',
+    value: 'c1',
+  })
+  const scored = changeConditionOperator(picked, 'row_score_le', matrix)
+  assert.deepEqual(scored, {
+    questionId: matrix.id,
+    rowId: 'r1',
+    operator: 'row_score_le',
+    valueType: 'number',
+    value: '0',
+  })
+  const totalScored = changeConditionOperator({ ...scored, value: '12' }, 'matrix_score_ge', matrix)
+  assert.deepEqual(totalScored, {
+    questionId: matrix.id,
+    operator: 'matrix_score_ge',
+    valueType: 'number',
+    value: '12',
+  })
+
+  // 6 种矩阵简洁条件双向往返
+  const pairs = [
+    [
+      { questionId: matrix.id, rowId: 'r1', operator: 'row_answered', value: '' },
+      { op: 'row_answered', question_id: matrix.id, row_id: 'r1' },
+    ],
+    [
+      { questionId: matrix.id, rowId: 'r1', operator: 'row_not_answered', value: '' },
+      { op: 'not', expression: { op: 'row_answered', question_id: matrix.id, row_id: 'r1' } },
+    ],
+    [
+      { questionId: matrix.id, rowId: 'r2', operator: 'row_selected', value: 'c5' },
+      { op: 'row_selected', question_id: matrix.id, row_id: 'r2', option_id: 'c5' },
+    ],
+    [
+      { questionId: matrix.id, rowId: 'r2', operator: 'row_not_selected', value: 'c1' },
+      {
+        op: 'not',
+        expression: { op: 'row_selected', question_id: matrix.id, row_id: 'r2', option_id: 'c1' },
+      },
+    ],
+    [
+      {
+        questionId: matrix.id,
+        rowId: 'r1',
+        operator: 'row_score_lt',
+        value: '3',
+        valueType: 'number',
+      },
+      {
+        op: 'compare',
+        comparison: 'lt',
+        left: { op: 'row_score', question_id: matrix.id, row_id: 'r1' },
+        right: { op: 'number', value: '3' },
+      },
+    ],
+    [
+      { questionId: matrix.id, operator: 'matrix_score_ge', value: '10', valueType: 'number' },
+      {
+        op: 'compare',
+        comparison: 'ge',
+        left: { op: 'matrix_score', question_id: matrix.id },
+        right: { op: 'number', value: '10' },
+      },
+    ],
+  ]
+  for (const [condition, ast] of pairs) {
+    assert.deepEqual(conditionExpression(condition), ast)
+    assert.deepEqual(readConditionGroup(ast), { mode: 'all', conditions: [condition] })
+  }
 })

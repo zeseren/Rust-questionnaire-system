@@ -3,6 +3,7 @@ import { FlowSession } from './wasm/index.ts'
 import { LogicError } from './logic.ts'
 import { isNumberLiteral, isNumberPrefix } from './numbers.ts'
 import { trimWhitespace } from './value-contract.ts'
+import { cloneAnswerValue, isMatrixAnswer } from './answers.ts'
 import type { Inputs, InputValue } from './answers.ts'
 import type { Answer, FlowEvent, FlowSnapshot, SurveyDocument } from './types.ts'
 
@@ -24,8 +25,10 @@ export class FlowInputs {
     return this.#snapshot
   }
   values(): Inputs {
-    // 数组值写入时已克隆，基础类型不可变，消费方只读，浅拷贝即可。
-    return { ...this.#values }
+    // 克隆数组与矩阵对象，确保消费方不会意外修改内部镜像。
+    const result: Inputs = {}
+    for (const [id, value] of Object.entries(this.#values)) result[id] = cloneAnswerValue(value)
+    return result
   }
   /** 输入仍停留在未结算数字前缀的题目；返回副本，调用方可安全持有。 */
   unsettled(): ReadonlySet<string> {
@@ -52,12 +55,12 @@ export class FlowInputs {
     const snapshot = this.snapshot()
     // 到达 complete 或 screen_out 都可以提交；两者都会生成回执。
     if (!snapshot.outcome) throw new LogicError('invalid_event', '$.event')
-    // 答案统一为原生 JSON 值；数组按值克隆，避免暴露会话快照内部结构。
+    // 答案统一为原生 JSON 值；数组与矩阵对象按值克隆，避免暴露会话快照内部结构。
     return Object.entries(snapshot.answers)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([question_id, value]) => ({
         question_id,
-        value: Array.isArray(value) ? [...value] : value,
+        value: cloneAnswerValue(value),
       }))
   }
 
@@ -97,7 +100,7 @@ export class FlowInputs {
   #dispatch(questionId: string, typed: unknown, value: InputValue) {
     this.#session.dispatch({ type: 'change', question_id: questionId, value: typed })
     this.#snapshot = this.#session.snapshot()
-    this.#values[questionId] = Array.isArray(value) ? [...value] : value
+    this.#values[questionId] = cloneAnswerValue(value)
     this.#unsettled.delete(questionId)
     for (const id of this.#snapshot.cleared) {
       delete this.#values[id]
@@ -133,6 +136,7 @@ function replayValue(value: unknown): InputValue | undefined {
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
   if (Array.isArray(value) && value.every((item: unknown) => typeof item === 'string'))
     return [...value]
+  if (isMatrixAnswer(value)) return { ...value }
   return undefined
 }
 

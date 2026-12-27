@@ -4,11 +4,21 @@
 <!-- 题型配置按契约编辑，服务器负责草稿容量和发布规则的最终校验。 -->
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
-import { editWithPiping, newQuestion, TEXT_ANSWER_LIMITS } from '../documents'
+import {
+  MATRIX_SCALE_PRESETS,
+  MAX_MATRIX_COLUMNS,
+  MAX_MATRIX_ROWS,
+  MAX_MATRIX_SCORE,
+  TEXT_ANSWER_LIMITS,
+  buildMatrixColumns,
+  editWithPiping,
+  newQuestion,
+  type MatrixScalePreset,
+} from '../documents'
 import { editorDraftKey, type PipingCandidate } from '../editor-logic'
 import { questionNames } from '../format'
 import { newId } from '../uuid'
-import type { Choice, Question, SurveyDocument } from '../types'
+import type { Choice, MatrixColumn, MatrixRow, Question, SurveyDocument } from '../types'
 import Icon from './Icon.vue'
 const question = defineModel<Question>({ required: true })
 const draft = inject<Ref<SurveyDocument | null>>(editorDraftKey)
@@ -25,6 +35,10 @@ defineEmits<{ move: [direction: number]; duplicate: []; remove: []; rule: [] }>(
 const drafts = ref<Record<string, string>>({})
 /** 最近一次单选/多选选项，切到文本或数字题后仍可在切回时恢复。 */
 const lastOptions = ref<Choice[]>([])
+/** 最近一次矩阵行列配置，临时切换题型后切回可恢复。 */
+const lastMatrix = ref<{ rows: MatrixRow[]; columns: MatrixColumn[] } | null>(null)
+/** 矩阵列分值输入草稿，允许输入负号或临时清空而不立即跳回。 */
+const columnScoreDrafts = ref<Record<string, string>>({})
 const descriptionOpen = ref(Boolean(question.value.description))
 const openPipingMenu = ref<'title' | 'description' | null>(null)
 const candidates = computed(() =>
@@ -120,16 +134,28 @@ function changeType(event: Event) {
   next.title = before.title
   if (before.description) next.description = before.description
   next.required = before.required
-  // 只有当前题型确实带选项时才覆盖缓存，避免空列表冲掉已有选项。
+  // 只有当前题型确实带选项或矩阵结构时才覆盖缓存，避免空列表冲掉已有配置。
   if ('options' in before && before.options.length)
     lastOptions.value = before.options.map((option) => ({ ...option }))
+  if (before.type === 'matrix_single' && before.rows.length && before.columns.length) {
+    lastMatrix.value = {
+      rows: before.rows.map((row) => ({ ...row })),
+      columns: before.columns.map((column) => ({ ...column })),
+    }
+  }
   if ('options' in next && lastOptions.value.length)
     next.options = lastOptions.value.map((option) => ({ ...option }))
+  if (next.type === 'matrix_single' && lastMatrix.value) {
+    next.rows = lastMatrix.value.rows.map((row) => ({ ...row }))
+    next.columns = lastMatrix.value.columns.map((column) => ({ ...column }))
+  }
   drafts.value = {}
+  columnScoreDrafts.value = {}
   if (draft?.value)
     editWithPiping(draft.value, () => {
       question.value = next
     })
+  else question.value = next
 }
 function removeOption(index: number) {
   const item = question.value
@@ -138,6 +164,94 @@ function removeOption(index: number) {
 }
 function addOption() {
   if ('options' in question.value) question.value.options.push({ id: newId(), label: '' })
+}
+function addMatrixRow() {
+  const item = question.value
+  if (item.type !== 'matrix_single' || item.rows.length >= MAX_MATRIX_ROWS) return
+  item.rows.push({ id: newId(), label: `维度 ${item.rows.length + 1}` })
+}
+function moveMatrixRow(index: number, direction: number) {
+  const item = question.value
+  if (item.type !== 'matrix_single') return
+  const next = index + direction
+  if (index < 0 || index >= item.rows.length || next < 0 || next >= item.rows.length) return
+  const swap = () => {
+    const [moved] = item.rows.splice(index, 1)
+    if (moved) item.rows.splice(next, 0, moved)
+  }
+  if (draft?.value) editWithPiping(draft.value, swap)
+  else swap()
+}
+function removeMatrixRow(index: number) {
+  const item = question.value
+  if (item.type !== 'matrix_single' || item.rows.length <= 1) return
+  const drop = () => {
+    item.rows.splice(index, 1)
+  }
+  if (draft?.value) editWithPiping(draft.value, drop)
+  else drop()
+}
+function addMatrixColumn() {
+  const item = question.value
+  if (item.type !== 'matrix_single' || item.columns.length >= MAX_MATRIX_COLUMNS) return
+  const lastScore = item.columns[item.columns.length - 1]?.score ?? 0
+  const nextScore = Math.min(MAX_MATRIX_SCORE, lastScore + 1)
+  item.columns.push({ id: newId(), label: `等级 ${item.columns.length + 1}`, score: nextScore })
+}
+function moveMatrixColumn(index: number, direction: number) {
+  const item = question.value
+  if (item.type !== 'matrix_single') return
+  const next = index + direction
+  if (index < 0 || index >= item.columns.length || next < 0 || next >= item.columns.length) return
+  const [moved] = item.columns.splice(index, 1)
+  if (moved) item.columns.splice(next, 0, moved)
+}
+function removeMatrixColumn(index: number) {
+  const item = question.value
+  if (item.type !== 'matrix_single' || item.columns.length <= 2) return
+  const removed = item.columns[index]
+  if (removed) delete columnScoreDrafts.value[removed.id]
+  item.columns.splice(index, 1)
+}
+function applyMatrixPreset(preset: MatrixScalePreset) {
+  const item = question.value
+  if (item.type !== 'matrix_single') return
+  columnScoreDrafts.value = {}
+  item.columns = buildMatrixColumns(preset)
+}
+function columnScoreText(column: MatrixColumn): string {
+  return columnScoreDrafts.value[column.id] ?? String(column.score)
+}
+function inputColumnScore(column: MatrixColumn, event: Event) {
+  if (!(event.currentTarget instanceof HTMLInputElement)) return
+  const raw = event.currentTarget.value
+  columnScoreDrafts.value[column.id] = raw
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed === '-' || trimmed === '+') return
+  const parsed = Number(trimmed)
+  if (Number.isInteger(parsed) && parsed >= -MAX_MATRIX_SCORE && parsed <= MAX_MATRIX_SCORE) {
+    column.score = parsed
+  }
+}
+function commitColumnScore(column: MatrixColumn, event: Event) {
+  if (!(event.currentTarget instanceof HTMLInputElement)) return
+  const input = event.currentTarget
+  const raw = (columnScoreDrafts.value[column.id] ?? input.value).trim()
+  delete columnScoreDrafts.value[column.id]
+  const parsed = Number(raw)
+  const valid =
+    raw !== '' &&
+    raw !== '-' &&
+    raw !== '+' &&
+    Number.isInteger(parsed) &&
+    parsed >= -MAX_MATRIX_SCORE &&
+    parsed <= MAX_MATRIX_SCORE
+  if (valid) {
+    column.score = parsed
+    input.value = String(parsed)
+    return
+  }
+  input.value = String(column.score)
 }
 
 type IntegerField = 'min_choices' | 'max_choices' | 'max_length' | 'rating_min' | 'rating_max'
@@ -534,6 +648,159 @@ function commitNumeric(field: NumericField, event: Event) {
             最高分说明
             <input v-model="question.max_label" placeholder="可选" />
           </label>
+        </div>
+      </template>
+      <template v-if="question.type === 'matrix_single'">
+        <div class="matrix-editor">
+          <div class="matrix-presets">
+            <span class="hint">一键量表预设：</span>
+            <button
+              v-for="preset in MATRIX_SCALE_PRESETS"
+              :key="preset.id"
+              type="button"
+              class="matrix-preset-btn"
+              @click="applyMatrixPreset(preset)"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+          <div class="matrix-section">
+            <div class="matrix-section-head">
+              <strong>子问题行（维度）</strong>
+              <span class="hint mono">{{ question.rows.length }} / {{ MAX_MATRIX_ROWS }}</span>
+            </div>
+            <div v-for="(row, rowIndex) in question.rows" :key="row.id" class="matrix-row-item">
+              <span class="matrix-row-code mono">R{{ rowIndex + 1 }}</span>
+              <label class="sr-only" :for="`matrix-row-${row.id}`">
+                子问题行 {{ rowIndex + 1 }}
+              </label>
+              <input
+                :id="`matrix-row-${row.id}`"
+                v-model="row.label"
+                maxlength="500"
+                :placeholder="`输入子问题 ${rowIndex + 1}`"
+              />
+              <button
+                type="button"
+                class="icon-button"
+                :disabled="rowIndex === 0"
+                :aria-label="`上移子问题 ${rowIndex + 1}`"
+                @click="moveMatrixRow(rowIndex, -1)"
+              >
+                <Icon name="up" />
+              </button>
+              <button
+                type="button"
+                class="icon-button"
+                :disabled="rowIndex === question.rows.length - 1"
+                :aria-label="`下移子问题 ${rowIndex + 1}`"
+                @click="moveMatrixRow(rowIndex, 1)"
+              >
+                <Icon name="down" />
+              </button>
+              <button
+                type="button"
+                class="icon-button danger-text"
+                :disabled="question.rows.length <= 1"
+                :aria-label="`删除子问题 ${rowIndex + 1}`"
+                @click="removeMatrixRow(rowIndex)"
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+            <button
+              type="button"
+              class="text-button accent"
+              :disabled="question.rows.length >= MAX_MATRIX_ROWS"
+              @click="addMatrixRow"
+            >
+              <Icon name="plus" />
+              添加子问题行
+            </button>
+          </div>
+          <div class="matrix-section">
+            <div class="matrix-section-head">
+              <strong>量表等级列与整数分值</strong>
+              <span class="hint mono">
+                {{ question.columns.length }} / {{ MAX_MATRIX_COLUMNS }}
+              </span>
+            </div>
+            <div
+              v-for="(column, colIndex) in question.columns"
+              :key="column.id"
+              class="matrix-col-item"
+            >
+              <span class="matrix-row-code mono">C{{ colIndex + 1 }}</span>
+              <label class="sr-only" :for="`matrix-col-${column.id}`">
+                量表列 {{ colIndex + 1 }} 标签
+              </label>
+              <input
+                :id="`matrix-col-${column.id}`"
+                v-model="column.label"
+                maxlength="200"
+                :placeholder="`等级 ${colIndex + 1}`"
+              />
+              <label class="matrix-score-wrap" :for="`matrix-score-${column.id}`">
+                <span class="hint">分值</span>
+                <input
+                  :id="`matrix-score-${column.id}`"
+                  class="matrix-score-input mono"
+                  type="number"
+                  step="1"
+                  :min="-MAX_MATRIX_SCORE"
+                  :max="MAX_MATRIX_SCORE"
+                  :value="columnScoreText(column)"
+                  required
+                  @input="inputColumnScore(column, $event)"
+                  @blur="commitColumnScore(column, $event)"
+                />
+              </label>
+              <button
+                type="button"
+                class="icon-button"
+                :disabled="colIndex === 0"
+                :aria-label="`前移量表列 ${colIndex + 1}`"
+                @click="moveMatrixColumn(colIndex, -1)"
+              >
+                <Icon name="up" />
+              </button>
+              <button
+                type="button"
+                class="icon-button"
+                :disabled="colIndex === question.columns.length - 1"
+                :aria-label="`后移量表列 ${colIndex + 1}`"
+                @click="moveMatrixColumn(colIndex, 1)"
+              >
+                <Icon name="down" />
+              </button>
+              <button
+                type="button"
+                class="icon-button danger-text"
+                :disabled="question.columns.length <= 2"
+                :aria-label="`删除量表列 ${colIndex + 1}`"
+                @click="removeMatrixColumn(colIndex)"
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+            <button
+              type="button"
+              class="text-button accent"
+              :disabled="question.columns.length >= MAX_MATRIX_COLUMNS"
+              @click="addMatrixColumn"
+            >
+              <Icon name="plus" />
+              添加量表列
+            </button>
+            <p class="hint">
+              支持整数分值（含 0 与负数，范围 -{{ MAX_MATRIX_SCORE }} 至
+              {{ MAX_MATRIX_SCORE }}），可在规则中通过
+              <code>row_score</code>
+              /
+              <code>matrix_score</code>
+              算分。
+            </p>
+          </div>
         </div>
       </template>
       <div class="question-logic-footer">

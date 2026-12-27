@@ -296,3 +296,59 @@ test('pipingCandidates lists only strictly preceding items and adds fallback acr
   assert.equal(tyMap.get(q2.id).needsFallback, true)
   assert.equal(tyMap.get(q4.id).needsFallback, false)
 })
+
+// pipingCandidates 为前置矩阵题暴露子行别名 q{n}_r{m} 且不直接暴露矩阵整题
+test('pipingCandidates exposes matrix sub-row aliases and respects custom aliases', () => {
+  const matrix = {
+    id: '00000000-0000-4000-8000-000000000051',
+    title: '课堂体验',
+    required: true,
+    type: 'matrix_single',
+    rows: [
+      { id: '00000000-0000-4000-8000-000000000501', label: '教学准备' },
+      { id: '00000000-0000-4000-8000-000000000502', label: '作业反馈' },
+    ],
+    columns: [
+      { id: '00000000-0000-4000-8000-000000000601', label: '一般', score: 3 },
+      { id: '00000000-0000-4000-8000-000000000602', label: '满意', score: 5 },
+    ],
+  }
+  const follow = textQuestion({ id: '00000000-0000-4000-8000-000000000052', title: '补充说明' })
+  const doc = surveyDocument([matrix, follow], {
+    logic: {
+      dsl_version: 1,
+      semantics_version: 1,
+      variables: [],
+      rules: [],
+      aliases: { [matrix.rows[1].id]: 'homework_eval' },
+    },
+  })
+  const candidates = pipingCandidates(doc, { kind: 'question', questionId: follow.id })
+  assert.equal(
+    candidates.some((item) => item.id === matrix.id),
+    false,
+    '不得直接暴露矩阵整题作为插值目标',
+  )
+  assert.deepEqual(
+    candidates.map((item) => ({
+      id: item.id,
+      category: item.category,
+      alias: item.alias,
+      snippet: item.snippet,
+    })),
+    [
+      {
+        id: matrix.rows[0].id,
+        category: 'row',
+        alias: 'q1_r1',
+        snippet: '{{q1_r1}}',
+      },
+      {
+        id: matrix.rows[1].id,
+        category: 'row',
+        alias: 'homework_eval',
+        snippet: '{{homework_eval}}',
+      },
+    ],
+  )
+})
