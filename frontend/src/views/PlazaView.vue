@@ -6,7 +6,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, query } from '../api'
-import { dateTime, formatCountdown } from '../format'
+import { categoryNames, dateTime, formatCountdown } from '../format'
 import { useResource } from '../resource'
 import { useAuth } from '../stores'
 import type { CampusCategory, PlazaItem, PlazaPage, PlazaSort } from '../types'
@@ -20,20 +20,11 @@ const auth = useAuth()
 
 const categoryOptions: { value: '' | CampusCategory; label: string }[] = [
   { value: '', label: '全部问卷' },
-  { value: 'course_feedback', label: '课程反馈' },
-  { value: 'event_signup', label: '活动报名' },
-  { value: 'academic_research', label: '学术调研' },
-  { value: 'campus_life', label: '校园生活' },
-  { value: 'self_assessment', label: '轻量测评' },
+  ...(Object.entries(categoryNames) as [CampusCategory, string][]).map(([value, label]) => ({
+    value,
+    label,
+  })),
 ]
-
-const categoryNames: Record<CampusCategory, string> = {
-  course_feedback: '课程反馈',
-  event_signup: '活动报名',
-  academic_research: '学术调研',
-  campus_life: '校园生活',
-  self_assessment: '轻量测评',
-}
 
 const sortOptions: { value: PlazaSort; label: string }[] = [
   { value: 'latest', label: '最新发布' },
@@ -168,7 +159,8 @@ function quotaInfo(item: PlazaItem): {
   tight: boolean
 } | null {
   if (item.max_responses == null || item.max_responses <= 0) return null
-  const remaining = Math.max(0, item.max_responses - item.complete_count)
+  const remaining =
+    item.remaining_responses ?? Math.max(0, item.max_responses - item.complete_count)
   const usedPercent = Math.min(100, Math.max(0, (item.complete_count / item.max_responses) * 100))
   const tight = remaining <= 10 || remaining / item.max_responses <= 0.2
   return { remaining, max: item.max_responses, usedPercent, tight }

@@ -48,9 +48,12 @@ logic-core/src/
 | `boolean` / `number` / `text` | `value` | 布尔字面量、保留原文的有限数字字符串、文本常量 |
 | `answer` / `answered` | `question_id` | 读取题目答案（返回对应题型或 `missing`）/ 判断题目是否已有效作答（返回 `boolean`） |
 | `variable` | `variable_id` | 读取同一文档内声明的计算变量 |
-| `option` | `option_id` | 选项常量（`choice`）；`option_id` 必须属于某道单选或多选题，并记录选项所属题目 |
+| `option` | `option_id` | 选项常量（`choice`）；`option_id` 必须属于某道单选、多选或矩阵量表题列，并记录所属题目 |
 | `selected` | `question_id`, `option_id` | 判断单选或多选题是否选中指定合法选项 |
 | `contains_any` / `contains_all` | `question_id`, `option_ids` | 判断多选题是否包含非空无重复选项集合中的任一 / 全部选项 |
+| `row_answered` / `row_answer` | `question_id`, `row_id` | 判断矩阵量表题指定子行是否已作答（`boolean`）/ 读取该子行选中的列身份（`choice` 或 `missing`） |
+| `row_selected` | `question_id`, `row_id`, `option_id` | 判断矩阵量表题指定子行是否选中指定量表列（`boolean`；未答时返回 `missing`） |
+| `row_score` / `matrix_score` | `question_id`[, `row_id`] | 读取矩阵指定子行选中列的整数分值（`number`，未答返回 `missing`）/ 汇总矩阵题所有已答子行的分值总和（`number`，全未答返回 `missing`） |
 | `not` | `expression` | 布尔取反（`!unknown -> unknown`） |
 | `all` / `any` | `expressions` | 非空布尔列表，从左向右短路求值 |
 | `compare` | `comparison`, `left`, `right` | `eq` / `ne` 支持同类型 `boolean`、`number`、`text`；`lt` / `le` / `gt` / `ge` 仅支持 `number`；两侧 `choice` 的 `eq` / `ne` 需属于同一道题 |
@@ -70,7 +73,7 @@ logic-core/src/
 | `true \|\| unknown` | `true` |
 | `false \|\| unknown` | `unknown` |
 
-- **缺失传播与消除**：算术、比较、`length`、`selected`、`contains_*`、`matches`、`round` / `floor` / `ceil` 遇到 `missing` 操作数时返回 `missing`；仅 `answered(q)` 与 `coalesce(val, fallback)` 可显式消除 `missing`。
+- **缺失传播与消除**：算术、比较、`length`、`selected`、`contains_*`、`row_selected`、`row_score`、`matrix_score`、`matches`、`round` / `floor` / `ceil` 遇到 `missing` 操作数（或未答子行/全未答矩阵）时返回 `missing`；仅 `answered(q)`、`row_answered(q, r)` 与 `coalesce(val, fallback)` 可显式消除 `missing`。
 - **选项比较域**：`choice` 类型节点携带所属题目（`answer(q)` 取其题目，`option` 字面量取其选项所属题目，`if` / `coalesce` 两支同题时继承、否则未知，`variable` 引用未知）。`compare` 的 `eq` / `ne` 两侧都是 `choice` 且所属题目均已知但不同时报 `type_mismatch`。
 - **整串正则**：`matches(text, pattern)` 的 `pattern` 先按原文单独编译校验，再加锚 `^(?:pattern)$` 编译用于求值，防止 `a)|(b` 这类不平衡模式被包裹后“合法化”；最长 256 个字符、`RegexBuilder` 设 `size_limit`（1 MiB）；超长报 `limit_exceeded`，非法正则报 `invalid_syntax`。`(?x)` 模式下以 `#` 注释结尾会吞掉锚点，应避免。`text` 缺失时结果为 `missing`。
 - **数字取整**：`round` 远离零、`floor` 向下、`ceil` 向上；按 `10^digits` 缩放后取整再除回，`digits` 必填且为 `0..=6` 的 JSON 整数，越界或非整数报 `invalid_syntax`。已落在目标精度上的值（如 `floor(0.29, 2)`）原样返回，不受缩放误差影响；`round` 按二进制值判断进位（`round(1.005, 2) = 1`）。缩放溢出报 `arithmetic_error`，结果统一做 `canonical_zero`。
@@ -83,9 +86,9 @@ logic-core/src/
 
 `Document.logic` 结构包含 `dsl_version`、`semantics_version`、`variables`（最多 100 个）、`rules`（最多 100 组）、可选的 `flow` 以及可选的 `aliases`：
 
-- `aliases` 是文本 DSL 的展示别名映射（`{ "<uuid>": "alias" }`），键为题目、选项、变量或流程节点 ID；空映射不参与序列化。
+- `aliases` 是文本 DSL 的展示别名映射（`{ "<uuid>": "alias" }`），键为题目、选项（含矩阵量表列）、矩阵子行、变量或流程节点 ID；空映射不参与序列化。
 - 编译器只校验别名本身：合法标识符（ASCII 字母或 `_` 开头，后续为字母、数字或 `_`）、不是保留字、各值互不重复，违例报 `invalid_reference`（路径 `$.logic.aliases`）。已删除实体的别名不校验，由格式化器忽略。
-- 复制问卷时 `renew_ids` 同步改写题目、选项、变量与流程节点身份，并据旧到新映射重写 `aliases` 的键；映射不到的条目丢弃。
+- 复制问卷时 `renew_ids` 同步改写题目、选项、矩阵子行、变量与流程节点身份，并据旧到新映射重写 `aliases` 的键；映射不到的条目丢弃。
 
 1. **计算变量与确定性拓扑排序**：
    - 每个变量声明 `id`、`value_type` 与 `expression`。
@@ -152,8 +155,8 @@ page n1 [q1, q2] -> finish;
 end finish = complete "感谢完成本次调研！";
 ```
 
-- **绑定与声明顺序**：所有 `bind <question|option|variable|node> <alias> = "<uuid>";` 位于文件头部，随后声明 `let`、`visible`、`required`、`validate` 以及 `entry`、`page`、`branch`、`end`。其中 `end` 支持可选字符串结束语：`end <node> = <complete|screen_out> ["自定义结束语"];`。
-- **别名与保留字**：别名必须是合法标识符（ASCII 字母或 `_` 开头，后续为字母、数字或 `_`），不能与保留字重名：`dsl`、`semantics`、`bind`、`question`、`option`、`variable`、`node`、`let`、`visible`、`required`、`validate`、`entry`、`page`、`branch`、`when`、`if`、`then`、`else`、`end`、`complete`、`screen_out`、`true`、`false`、`boolean`、`number`、`text`、`choice`、`choices`、`answer`、`answered`、`selected`、`contains_any`、`contains_all`、`contains`、`starts_with`、`matches`、`coalesce`、`length`、`all`、`any`、`round`、`floor`、`ceil`。`parse` 产出的 `aliases` 只保存格式化器无法自行还原的 `bind` 别名：既不是该实体的默认名，也不是默认名让位于其它自定义别名后追加的后缀名，保证 `parse(format(parse(t))) == parse(t)`。
+- **绑定与声明顺序**：所有 `bind <question|option|row|variable|node> <alias> = "<uuid>";` 位于文件头部（其中 `bind row` 绑定矩阵量表子行，`bind option` 同时涵盖单选/多选选项与矩阵量表列），随后声明 `let`、`visible`、`required`、`validate` 以及 `entry`、`page`、`branch`、`end`。其中 `end` 支持可选字符串结束语：`end <node> = <complete|screen_out> ["自定义结束语"];`。
+- **别名与保留字**：别名必须是合法标识符（ASCII 字母或 `_` 开头，后续为字母、数字或 `_`），不能与保留字重名：`dsl`、`semantics`、`bind`、`question`、`option`、`row`、`variable`、`node`、`let`、`visible`、`required`、`validate`、`entry`、`page`、`branch`、`when`、`if`、`then`、`else`、`end`、`complete`、`screen_out`、`true`、`false`、`boolean`、`number`、`text`、`choice`、`choices`、`answer`、`answered`、`selected`、`contains_any`、`contains_all`、`row_answered`、`row_answer`、`row_selected`、`row_score`、`matrix_score`、`contains`、`starts_with`、`matches`、`coalesce`、`length`、`all`、`any`、`round`、`floor`、`ceil`。`parse` 产出的 `aliases` 只保存格式化器无法自行还原的 `bind` 别名：既不是该实体的默认名，也不是默认名让位于其它自定义别名后追加的后缀名，保证 `parse(format(parse(t))) == parse(t)`。
 - **运算符优先级（PrattParser，从低到高）**：
   1. `||`
   2. `&&`
@@ -164,7 +167,7 @@ end finish = complete "感谢完成本次调研！";
 - **同运算符链扁平化**：`a && b && c` / `a || b || c` 生成单个 `all` / `any` 节点；左操作数已是同名节点时直接追加右操作数。预算按 `depth = max(左.depth, 右.depth + 1)`、`nodes = 左.nodes + 右.nodes` 逐次检查。
 - **条件选择**：三元条件必须显式闭合：`if 条件 then 真值 else 假值 end`，缺少 `end` 报语法错误。
 - **内置函数**：`call` 只接受内置函数名。`matches(文本, "正则")` 的第二个参数必须是字符串字面量；`round(x)` / `round(x, 2)`、`floor(...)`、`ceil(...)` 的 `digits` 必须是非负整数字面量（省略即 0），JSON 始终写出 `digits`。变量与选项在表达式位置直接裸写别名。
-- **确定性格式化（`format_logic_text`）**：唯一实现在 `logic-core/src/logic_text.rs`。别名优先取 `logic.aliases` 中该 ID 的值，否则按位置生成默认名 `q{n}`、`q{n}_o{m}`、`v{n}`、`n{n}`；默认名与已占用别名冲突时追加 `_2`、`_3`… 直到不冲突（已删除实体的别名忽略）。`variable` / `option` 写裸别名；`if` 写 `if c then a else b end`；`all` / `any` 仍写函数形式；`matches` / `round` / `floor` / `ceil` 写回对应函数，`digits` 为 0 时省略第二参数；`end` 节点在 `message` 为 `None` 时输出 `end n = outcome;`，为 `Some(msg)` 时以标准 JSON 转义双引号字面量输出 `end n = outcome "...";`。保留数字常量原文，严格满足往返等价 `parse(format(parse(t))) == parse(t)`。
+- **确定性格式化（`format_logic_text`）**：唯一实现在 `logic-core/src/logic_text.rs`。别名优先取 `logic.aliases` 中该 ID 的值，否则按位置生成默认名 `q{n}`、`q{n}_o{m}`、`q{n}_r{m}`（矩阵子行）、`v{n}`、`n{n}`；默认名与已占用别名冲突时追加 `_2`、`_3`… 直到不冲突（已删除实体的别名忽略）。`variable` / `option` 写裸别名；矩阵子行原语以 `row_answered(q, r)`、`row_answer(q, r)`、`row_selected(q, r, col)`、`row_score(q, r)`、`matrix_score(q)` 写出；`if` 写 `if c then a else b end`；`all` / `any` 仍写函数形式；`matches` / `round` / `floor` / `ceil` 写回对应函数，`digits` 为 0 时省略第二参数；`end` 节点在 `message` 为 `None` 时输出 `end n = outcome;`，为 `Some(msg)` 时以标准 JSON 转义双引号字面量输出 `end n = outcome "...";`。保留数字常量原文，严格满足往返等价 `parse(format(parse(t))) == parse(t)`。
 
 ---
 
@@ -186,7 +189,7 @@ end finish = complete "感谢完成本次调研！";
   - `{{ alias }}`：引用前置题目答案或计算变量，缺失时输出空串 `""`。
   - `{{ alias | "默认文案" }}`：缺失值时回退到双引号 JSON 字符串字面量（禁止 `\0`），并在跨分支合流处视为显式兜底而放行。
   - 未闭合 `{{`、空占位符 `{{ }}`、非法标识符或非法兜底字符串字面量在编译期报 `InvalidSyntax`（附上述精确字段路径）。
-- **别名解析复用**：通过 `logic_text::resolve_document_aliases(logic, questions)` 统一解析别名表（同时兼容 `logic.aliases` 自定义别名与默认位置名 `q1..qN`、`v1..vN`；未配置 `logic` 的普通问卷同样支持 `q1..qN`）。占位符仅允许引用**题目**或**计算变量**；引用选项、流程节点或未知名称一律报 `InvalidReference`。
+- **别名解析复用**：通过 `logic_text::resolve_document_aliases(logic, questions)` 统一解析别名表（同时兼容 `logic.aliases` 自定义别名与默认位置名 `q1..qN`、矩阵子行 `q1_r1..`、`v1..vN`；未配置 `logic` 的普通问卷同样支持 `q1..qN` 与 `q1_r1`）。占位符允许引用**题目**、**矩阵量表子行**（如 `{{ q1_r1 }}` 输出该子行选中的量表列 `label`）或**计算变量**；直接引用整道矩阵题、普通选项、流程节点或未知名称一律报 `InvalidReference`。
 - **复制问卷稳定性**：`Document::renew_ids` 重写全部配置 UUID 并同步更新 `logic.aliases` 的键；默认位置名与自定义别名文本本身不变，因此插值模板无需任何正则改写即可在复制后精确指向新实体。
 
 ### 6.3 静态前向引用与合流支配安全校验
@@ -203,7 +206,7 @@ end finish = complete "感谢完成本次调研！";
 ### 6.4 运行时纯文本格式化与稀疏快照契约
 
 - **纯文本格式化语义**（仅输出普通文本，前端一律经 Vue `{{ }}` 转义渲染，**严禁 `v-html`**）：
-  - `SingleChoice` / `LogicValue::Choice(opt_id)`：输出对应选项的显示文字 `Choice.label`（绝不输出原始 UUID）。
+  - `SingleChoice` / `MatrixSingle` 子行 / `LogicValue::Choice(opt_id)`：输出对应选项或量表列的显示文字 `label`（绝不输出原始 UUID）。
   - `MultipleChoice` / `LogicValue::Choices(opt_ids)`：按问卷选项显示顺序以中文顿号 `"、"` 拼接各选中项 `label`。
   - `Number` / `Rating` / `LogicValue::Number(n)`：先执行 `canonical_zero(n)`，整数不带 `.0`，小数保持标准十进制表示。
   - `Text` / `Textarea` / `LogicValue::Text(s)`：原样输出纯文本 `s`。

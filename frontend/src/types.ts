@@ -101,6 +101,7 @@ export interface PlazaItem {
   deadline: string | null
   max_responses: number | null
   complete_count: number
+  remaining_responses: number | null
   requires_access_code: boolean
   published_at: string
 }

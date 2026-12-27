@@ -18,9 +18,10 @@
 | `backend/src/security.rs`、`auth.rs` | 安全与鉴权 | 同源 `Origin` + `X-CSRF-Protection: 1` 写请求守卫、认证/提交/口令三分桶盲化 IP 固定窗口限流（口令 20 次/分钟）、`ClientIp` 提取器、按问卷加域 SHA-256 口令摘要与常量时间校验、`no-store`/`nosniff` 响应头；Argon2id 密码哈希与 Cookie Session |
 | `backend/src/entities.rs`、`repository.rs` | 持久化与锁序 | 6 张表的 SeaORM Entity 定义；归属查询、`SurveyMetaRow` 元数据投影、剩余名额与回收资格校验、行锁助手 |
 | `backend/src/migration.rs`、`schema.sql` | 迁移与 DDL | 唯一权威 PostgreSQL 建表 DDL（服务启动时自动执行 `Migrator::up` 与结构指纹校验） |
-| `backend/src/surveys.rs` | 发布者生命周期 | 创建问卷、乐观锁草稿保存、预览、整卷复制、幂等发布、回收设置（`mode`/`open_at`/`deadline`/`max_responses`/`access_code` 三态更新）、关闭/恢复（含满额拦截）/归档与删除 |
+| `backend/src/surveys.rs` | 发布者生命周期 | 创建问卷、乐观锁草稿保存、预览、整卷复制、幂等发布、回收设置（`mode`/`is_public`/`category`/`open_at`/`deadline`/`max_responses`/`access_code` 三态更新，开启公开收录必选校园分类）、关闭/恢复（含满额拦截）/归档与删除 |
+| `backend/src/plaza.rs` | 校园问卷广场 | 免登录、无行锁的 `RepeatableRead + ReadOnly` 公开目录投影（`GET /api/public/plaza`），支持 `category`、`keyword`、`sort`（`latest`/`closing_soon`/`quota_tight`）与分页，仅投影已发布版本标题/简介摘录/题数与剩余名额，绝不泄露草稿或发布者身份 |
 | `backend/src/submissions.rs` | 公开填写与提交 | 免口令元信息（`GET /api/public/surveys/{id}/meta`，附 `server_now` 与剩余名额）、公开题面读取（`open_at` 与 `X-Survey-Access-Code` 核验）；`FOR UPDATE` 排他行锁防超发、路径重建、渠道与填答耗时（`duration_ms`）落库、满额自动关闭与经 Piping 插值的节点结束语回执（`POST .../responses`） |
-| `backend/src/reports.rs`、`stats_math.rs` | 报表、交叉分析与导出 | 按版本、`[from, to)` 时间区间、渠道（含 `__direct__` 直达筛）、最短耗时废卷过滤（`min_duration_seconds`）与 `outcome` 筛选的答卷分页、单份详情、完成/甄别率与耗时摘要统计、零外部依赖双题交叉列联表与 Pearson χ²/Cramér's V 引擎（`cross-tab` / `cross-tab.csv`）、防公式注入 CSV 导出（含 `channel` 与 `duration_ms` 列） |
+| `backend/src/reports.rs`、`stats_math.rs` | 报表、交叉分析与导出 | 按版本、`[from, to)` 时间区间、渠道（含 `__direct__` 直达筛）、最短耗时废卷过滤（`min_duration_seconds`）与 `outcome` 筛选的答卷分页、单份详情、完成/甄别率、耗时摘要与七类题型统计（含矩阵量表 `matrix_single` 各子行频次/占比/均分与整题 `overall_mean`）、零外部依赖双题及矩阵子行（`row_sub_id`/`col_sub_id`）交叉列联表与 Pearson χ²/Cramér's V 引擎（`cross-tab` / `cross-tab.csv`）、防公式注入 CSV 导出（含矩阵子行展开列、`channel` 与 `duration_ms` 列） |
 | `backend/src/admin.rs` | 平台治理 | 管理员分页查看用户/问卷/审计日志，同事务执行账号禁用/启用与问卷下架/恢复并记录原因 |
 | `logic-core/src/*` | `questionnaire-logic` | 纯领域核心（`domain.rs`、`identity.rs`、`logic.rs`、`logic_document.rs`、`flow.rs`、`piping.rs`、`logic_text.rs`）；由 `backend/src/lib.rs` 通过 `pub use questionnaire_logic::domain;` 聚合再导出 |
 | `logic-core/tests/`、`logic-wasm/tests/`、`backend/src/tests/` | 测试分层 | 领域契约集成测试、WASM JSON 信封边界测试与后端模块化单元/HTTP 边界测试；全部纯内存运行 |
@@ -117,7 +118,7 @@ $Stats | Select-Object version_number, total_count, timezone
 | --- | --- |
 | `users` | `id` (UUID PK)、唯一小写 `username`、Argon2id `password_hash`、`role` (`user`/`admin`)、`disabled`、`created_at` |
 | `sessions` | `id_hash` (SHA-256 PK)、`user_id` (FK → `users`，级联删除)、`expires_at` |
-| `surveys` | `id` (UUID PK)、`owner_id` (FK → `users`)、`status` (`unpublished`/`collecting`/`closed`/`archived`)、`mode` (`anonymous`/`login_once`)、`open_at`（定时开放，约束 `open_at < deadline`）、`deadline`、`max_responses`（`1..=1000000`）、`complete_count`（已收 `complete` 样本物化计数）、`access_code_hash`（64 位 SHA-256 摘要）、`taken_down`、`draft` (JSONB)、`revision` (乐观锁版本号)、`current_version_id` |
+| `surveys` | `id` (UUID PK)、`owner_id` (FK → `users`)、`status` (`unpublished`/`collecting`/`closed`/`archived`)、`mode` (`anonymous`/`login_once`)、`is_public`（布尔，是否公开收录至校园问卷广场）、`category`（五大校园分类枚举，与 `is_public` 构成数据库级约束：公开时非空）、`open_at`（定时开放，约束 `open_at < deadline`）、`deadline`、`max_responses`（`1..=1000000`）、`complete_count`（已收 `complete` 样本物化计数）、`access_code_hash`（64 位 SHA-256 摘要）、`taken_down`、`draft` (JSONB)、`revision` (乐观锁版本号)、`current_version_id` |
 | `versions` | `id` (UUID PK)、`survey_id` (FK → `surveys`)、`number` (递增版本号，`(survey_id, number)` 唯一)、不可变快照 `document` (JSONB)、`published_at`；与 `surveys(id, current_version_id)` 构成复合外键 |
 | `responses` | `id` (回执 UUID PK)、`survey_id`、`version_id`（复合外键 → `versions(survey_id, id)`）、`respondent_id`（部分唯一索引 `responses_once_per_account(survey_id, respondent_id) WHERE respondent_id IS NOT NULL`）、`scope`、`key_hash`（`UNIQUE (survey_id, scope, key_hash)`）、`payload_hash`、`answers` (JSONB)、`outcome`（`complete`/`screen_out`）、`question_states` (JSONB 三态)、`channel`（`varchar(32)`，非空白且无控制字符，配部分索引 `responses_version_channel_time`）、`duration_ms`（`bigint`，`0..=604800000` 即最多 7 天，配索引 `responses_version_duration_time`）、`submitted_at` |
 | `audits` | `id` (UUID PK)、`actor_id`、`action` (`disable_user`/`enable_user`/`take_down`/`restore_survey`)、`target_id`、`reason` (1–500 字符)、`created_at` |
@@ -179,20 +180,20 @@ $Stats | Select-Object version_number, total_count, timezone
 - **三态恒等式**：直接读取提交时持久化的 `question_states`（不重算规则）：
   - `answered`（已答）、`unanswered`（路径内适用但未答）、`skipped`（被显示规则或分支跳过）。
   - 各题仅统计 `outcome = complete` 样本，恒满足：`applicable_count = answered_count + unanswered_count`，且 `complete_count = applicable_count + skipped_count`。
-- **分母与空值**：选择题选项 `proportion = count / answered_count`（当 `answered_count == 0` 时返回 `null`）；数字题与评分题的均值/最值仅对 `answered` 样本计算（含合法 `0` 值，无有效回答时返回 `null`）。
+- **分母与空值**：选择题选项 `proportion = count / answered_count`（当 `answered_count == 0` 时返回 `null`）；数字题与评分题的均值/最值仅对 `answered` 样本计算（含合法 `0` 值，无有效回答时返回 `null`）；矩阵量表题（`matrix_single`）返回列元信息 `columns`（含 `score`）、各子行 `rows`（含子行 `answered_count`/`unanswered_count`、各列频次占比与按列分值计算的算术均值 `mean`）以及整题 `overall_mean`。
 
-### 4.3 双题交叉列联分析与 Pearson 卡方独立性检验（`backend/src/stats_math.rs`）
+### 4.3 双题与矩阵子行交叉列联分析及 Pearson 卡方独立性检验（`backend/src/stats_math.rs`）
 
-`GET /api/surveys/{id}/cross-tab` 与 `GET /api/surveys/{id}/cross-tab.csv` 复用 `ReportFilter` 并新增必填 `row_question_id` 与 `col_question_id`，在无锁只读查询后通过 `tokio::task::spawn_blocking` 执行纯 Rust 零外部依赖统计计算：
+`GET /api/surveys/{id}/cross-tab` 与 `GET /api/surveys/{id}/cross-tab.csv` 复用 `ReportFilter` 并新增必填 `row_question_id`、`col_question_id` 及可选矩阵子行 `row_sub_id`、`col_sub_id`，在无锁只读查询后通过 `tokio::task::spawn_blocking` 执行纯 Rust 零外部依赖统计计算：
 
-- **题型边界**：两题须属于同一发布版本且互不相同；行题支持 `single_choice`、`multiple_choice` 与跨度 `max - min <= 20` 的 `rating`；列题额外支持 `number`（仅输出分组数值统计，不生成列联分类桶）；文本题或同题自身交叉返回 `422`。
+- **题型边界**：两题须属于同一发布版本；行题支持 `single_choice`、`multiple_choice`、矩阵量表子行（`matrix_single` 须配合 `row_sub_id`）与跨度 `max - min <= 20` 的 `rating`；列题额外支持 `number`（仅输出分组数值统计，不生成列联分类桶）；同一矩阵题允许不同子行（`row_sub_id != col_sub_id`）交叉，文本题或相同维度自身交叉返回 `422`。
 - **三态剔除恒等式**：仅纳入过滤后的 `outcome = complete` 样本；任一题 `question_states == skipped` 一律计入 `excluded_skipped_count` 并彻底排除，严格满足 `complete_count == excluded_skipped_count + both_applicable_count` 与 `both_applicable_count == unanswered_either_count + joint_answered_count`。
-- **列联与分组数值统计**：输出单元格 `count`、`row_proportion`、`col_proportion`、`total_proportion` 及互斥场景下的 `expected_count`；当列题为 `number` 或 `rating` 时，按行组通过 Welford 在线算法输出 `count`、`mean`、样本标准差 `std_dev`（分母 `n - 1`）、`median`、`min`、`max`。
+- **列联与分组数值统计**：输出单元格 `count`、`row_proportion`、`col_proportion`、`total_proportion` 及互斥场景下的 `expected_count`；当列题为 `number`、`rating` 或 `matrix_single`（按量表列 `score`）时，按行组通过 Welford 在线算法输出 `count`、`mean`、样本标准差 `std_dev`（分母 `n - 1`）、`median`、`min`、`max`。
 - **Pearson χ²、精确 p 值与 Cochran 提醒**：仅当两题均为互斥分类（非 `multiple_choice`、非 `number`）且剔除零边缘行列后有效规模 $\ge 2 \times 2$ 时计算卡方；通过 Lanczos `ln_gamma`（$g=7, n=9$）配合分段正则化上不完全伽马函数 $Q(df/2, \chi^2/2)$（$x < a + 1$ 走幂级数 $1 - P$，$x \ge a + 1$ 走改进 Lentz 连分式）计算精确上尾 $p$ 值及 Cramér's $V$；当最小期望频数 $< 1$ 或超过 $20\%$ 单元格期望频数 $< 5$ 时输出 Cochran 中文警告；含多选题、数字列题或有效行列不足时返回 `chi_square = null` 并附中文 `chi_square_note`。
 
 ### 4.4 CSV 导出与电子表格公式注入防护
 
-- **答卷导出（`export.csv`）**：以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`channel`、`duration_ms`、`version_id`、`version_number`、`submitted_at (Asia/Shanghai +08:00)`，随后为每道题的 `标题 [题目 UUID]`（有规则版本紧跟 `状态 [题目 UUID]` 列）。多选题答案编码为单个单元格内的 JSON 字符串数组。
+- **答卷导出（`export.csv`）**：以 UTF-8 BOM（`EF BB BF`）开头、CRLF 换行；表头依次为 `receipt_id`、`outcome`、`channel`、`duration_ms`、`version_id`、`version_number`、`submitted_at (Asia/Shanghai +08:00)`，随后为每道题的 `标题 [题目 UUID]`（矩阵量表题按子行展开为各子行选列文本及分值列；有规则版本紧跟 `状态 [题目 UUID]` 列）。多选题答案编码为单个单元格内的 JSON 字符串数组。
 - **交叉表导出（`cross-tab.csv`）**：同样以 UTF-8 BOM 开头，依次输出「样本三态与过滤说明」「列联频次与行/列/总占比与期望频数」「分组数值统计（若适用）」「Pearson 卡方检验摘要」四段。
 - **公式防护（`formula_safe`）**：答卷与交叉表 CSV 的所有单元格（含表头、选项与 `channel`）若在去除前导空白、控制字符或不可见格式符后以 `=`、`+`、`-`、`@` 开头，自动前置单引号 `'` 防护电子表格公式注入。
 
@@ -214,11 +215,12 @@ $Stats | Select-Object version_number, total_count, timezone
 | 问卷 | `PUT` / `GET` | `/api/surveys/{id}/draft`、`/api/surveys/{id}/preview` | 保存草稿（校验 `revision`）/ 预览已保存草稿与发布校验结果 |
 | 问卷 | `POST` | `/api/surveys/{id}/copy`、`/api/surveys/{id}/publish` | 复制为全新草稿 / 发布指定 `revision` 为不可变版本 |
 | 问卷 | `GET` | `/api/surveys/{id}/published-title` | 读取本人当前发布版本的海报标题，未发布时返回 404 |
-| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 只提交改动的字段。`mode` 首次发布后冻结，`open_at`、`deadline`、`max_responses` 与 `access_code` 可传 null 清空。时间截断到微秒 |
+| 问卷 | `PATCH` | `/api/surveys/{id}/collection` | 只提交改动的字段。`mode` 首次发布后冻结，`is_public` 开启时必选 `category`，`category`、`open_at`、`deadline`、`max_responses` 与 `access_code` 可传 null 清空。时间截断到微秒 |
 | 问卷 | `POST` | `/api/surveys/{id}/close`、`.../resume`、`.../archive` | 关闭回收 / 显式恢复回收（校验未到期且未满额）/ 不可撤销归档 |
 | 报表 | `GET` | `/api/surveys/{id}/versions`、`.../responses`、`.../responses/{receipt_id}` | 版本列表、支持 `channel`/`min_duration_seconds`/`outcome` 筛选的答卷分页、含原版本题面/渠道/耗时的答卷详情 |
-| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/耗时摘要/趋势/渠道/逐题统计、支持废卷过滤的文本题分页回答、含 `channel` 与 `duration_ms` 列的 UTF-8 CSV 导出 |
-| 报表 | `GET` | `/api/surveys/{id}/cross-tab`、`.../cross-tab.csv` | 双题交叉列联表、分组数值统计、Pearson χ²/Cramér's V 独立性检验（JSON）及 UTF-8 BOM 防公式注入 CSV 导出 |
+| 报表 | `GET` | `/api/surveys/{id}/statistics`、`.../questions/{qid}/responses`、`.../export.csv` | 分版本漏斗/耗时摘要/趋势/渠道/七类题型逐题统计（含矩阵量表各子行分布与总均分）、支持废卷过滤的文本题分页回答、含矩阵展开列、`channel` 与 `duration_ms` 列的 UTF-8 CSV 导出 |
+| 报表 | `GET` | `/api/surveys/{id}/cross-tab`、`.../cross-tab.csv` | 双题与矩阵子行（`row_sub_id`/`col_sub_id`）交叉列联表、分组数值统计、Pearson χ²/Cramér's V 独立性检验（JSON）及 UTF-8 BOM 防公式注入 CSV 导出 |
+| 广场 | `GET` | `/api/public/plaza` | 免登录、无行锁只读校园问卷广场目录（支持 `category`/`keyword`/`sort`/`page`/`page_size`，返回 `server_now`、已发布版本投影与 `remaining_responses`） |
 | 公开 | `GET` / `POST` | `/api/public/surveys/{id}/meta`、`/api/public/surveys/{id}`、`.../responses` | 免口令元信息与 `server_now` / 校验开放时间与 `X-Survey-Access-Code` 后读取题面 / 防超发幂等提交 |
 | 治理 | `GET` / `PATCH` | `/api/admin/users`、`/api/admin/users/{id}` | 用户分页列表 / 禁用或启用账号（必填 `reason`） |
 | 治理 | `GET` / `PATCH` | `/api/admin/surveys`、`/api/admin/surveys/{id}` | 问卷治理列表、查看已发布题面 / 下架或恢复问卷（必填 `reason`） |

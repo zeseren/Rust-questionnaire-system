@@ -8,12 +8,13 @@
 
 | 路由路径 | 视图组件 | 核心流程与职责 |
 | --- | --- | --- |
-| `/`、`/surveys`、`/archive` | `DashboardView.vue` | **工作台与案卷库**：展示核心指标账本栏（全部、回收中、草稿、已归档）、案卷列表/卡片视图切换、开放/截止时间摘要、有效限额进度与口令保护标牌、已发布卡片行「二维码」快捷入口、按状态与标题搜索、新建问卷（空白或三套内置规则模板）、复制问卷 |
+| `/plaza` | `PlazaView.vue` | **校园问卷广场**（免登录可访）：按五大校园分类、标题关键词与「最新发布 / 即将截止 / 名额紧俏」排序浏览公开征集中的已发布问卷，基于 `server_now` 实时校准开放/截止倒计时与剩余名额进度，不暴露草稿或发布者身份 |
+| `/`、`/surveys`、`/archive` | `DashboardView.vue` | **工作台与案卷库**：展示核心指标账本栏（全部、回收中、草稿、已归档）、案卷列表/卡片视图切换、校园分类与广场公开标牌、开放/截止时间摘要、有效限额进度与口令保护标牌、已发布卡片行「二维码」快捷入口、按状态与标题搜索、新建问卷（空白或五套大学校园内置规则模板）、复制问卷 |
 | `/login`、`/register` | `AuthView.vue` | **认证入口**：普通用户注册、全角色统一登录（管理员登录后侧边栏自动展示「平台管理」入口），支持安全站内跳转 `redirect` |
-| `/surveys/:id/edit` | `EditorView.vue` | **四工作区编纂台**：<br>1. **题目设计**：问卷标题、说明、收集目的、结束语及六类题型配置（含可选折叠「题目补充说明 `description`」）；题干、说明与结束语均提供「＋ 插入引用 `{{…}}`」下拉菜单（自动识别跨分支补全 `{{alias \| "未填写"}}` 兜底），实时展示文档级 Piping 诊断并一键定位；<br>2. **规则与跳题**：可视化条件/变量/页面流程（默认展示零依赖 SVG DAG 拓扑图，支持与紧凑列表切换、编译错误节点朱红高亮、点击定位节点，及 `end` 节点自定义结束语 Piping 插入）与松烟墨文本 DSL 控制台（附可开关的实时流程拓扑折叠窗，光标与图节点双向联动）；<br>3. **试填预览**：基于内存会话直接试填当前未保存草稿（支持 Piping 动态文本渲染与桌面/手机宽度切换），桌面视口右侧并排展示实时路径追踪 DAG（已走/当前/预测/跳过即时流转）；<br>4. **回收设置**：填写模式（公开匿名 / 登录限次）、定时开放（`open_at`）、截止时间（`deadline`）、有效回收份数上限（`max_responses`）与进度条、访问口令状态/设置/清除、发布、关闭/恢复、归档、删除草稿，以及顶栏/回收设置「二维码与海报」弹窗（`QrShareModal.vue`） |
-| `/s/:id` | `FillView.vue` | **受访者沉浸填写页**：支持 `?ch=` 渠道参数清洗与冻结；基于 `performance.now()` 与 `visibilitychange` 无感记录页面活跃填答耗时（跨刷新累加暂存，重置归零，首次提交冻结进 `FrozenPending.payload.duration_ms`）；先拉取免登录 `/meta`，未开放时基于 `server_now` 展示精准倒计时并自动解锁，启用口令时展示内存态口令门禁（经 `X-Survey-Access-Code` 发送），登录限次先认证，名额紧张时展示余量提醒；所有问卷统一由 WASM `FlowSession` 驱动，以纯文本 `{{ }}` 渲染 `rendered_titles` / `rendered_descriptions` 与终点 `rendered_end_message`（零 `v-html`），提交回执直接展示服务端 `receipt.message`；首次提交由 `newId()` 生成 UUIDv7 幂等键并在重试时原样冻结 |
-| `/surveys/:id/reports` | `ReportsView.vue` | **分版本报表、交叉分析与导出**：按发布版本、北京时间 `[from, to)`、分发渠道（含 `__direct__` 直达筛）、废卷过滤（`min_duration_seconds`，预设 `<5s`/`<15s`/`<30s` 或自定义秒数）与答卷状态（`outcome`，作用于明细与导出）筛选；激活废卷过滤后展示琥珀色秒填排除提示条与平均/中位/区间填答耗时；页签分为 **「统计概览」|「交叉分析」|「答卷明细」**：概览展示完成/甄别率漏斗、分日双色叠柱趋势、渠道统计与逐题三态统计；交叉分析（`CrossTabPanel.vue`）提供行列选择与互换、三态样本漏斗条、热力阶梯列联表（行/列/总占比与频次切换）、数字/评分分组均值条形图、Pearson χ²/df/p 值显著性星号与 Cramér's V 解读卡片（含 Cochran 警告）及交叉表 CSV 导出；答卷明细与详情展示单份渠道与填答耗时 |
-| `/admin` | `AdminView.vue` | **平台治理**（仅管理员）：用户分页列表与禁用/启用、问卷治理列表与下架/恢复（可查看当前已发布题面，不暴露他人答卷）、操作审计日志列表 |
+| `/surveys/:id/edit` | `EditorView.vue` | **四工作区编纂台**：<br>1. **题目设计**：问卷标题、说明、收集目的、结束语及七类题型配置（含矩阵量表题 `matrix_single` 的子行/量表列/李克特分值与预设量表一键套用，以及可选折叠「题目补充说明 `description`」）；题干、说明与结束语均提供「＋ 插入引用 `{{…}}`」下拉菜单（含矩阵子行 `{{q1_r1}}`，自动识别跨分支补全 `{{alias \| "未填写"}}` 兜底），实时展示文档级 Piping 诊断并一键定位；<br>2. **规则与跳题**：可视化条件/变量/页面流程（支持矩阵 `row_answered`/`row_selected`/`row_score`/`matrix_score` 构造，默认展示零依赖 SVG DAG 拓扑图，支持与紧凑列表切换、编译错误节点朱红高亮、点击定位节点，及 `end` 节点自定义结束语 Piping 插入）与松烟墨文本 DSL 控制台（附可开关的实时流程拓扑折叠窗，光标与图节点双向联动）；<br>3. **试填预览**：基于内存会话直接试填当前未保存草稿（支持 Piping 动态文本渲染、矩阵窄屏手风琴折叠与桌面/手机宽度切换），桌面视口右侧并排展示实时路径追踪 DAG（已走/当前/预测/跳过即时流转）；<br>4. **回收设置**：填写模式（公开匿名 / 登录限次）、校园问卷广场公开收录开关（`is_public`）与五大校园分类必选联动（`category`）、定时开放（`open_at`）、截止时间（`deadline`）、有效回收份数上限（`max_responses`）与进度条、访问口令状态/设置/清除、发布、关闭/恢复、归档、删除草稿，以及顶栏/回收设置「二维码与海报」弹窗（`QrShareModal.vue`） |
+| `/s/:id` | `FillView.vue` | **受访者沉浸填写页**：支持 `?ch=` 渠道参数清洗与冻结；基于 `performance.now()` 与 `visibilitychange` 无感记录页面活跃填答耗时（跨刷新累加暂存，重置归零，首次提交冻结进 `FrozenPending.payload.duration_ms`）；先拉取免登录 `/meta`，未开放时基于 `server_now` 展示精准倒计时并自动解锁，启用口令时展示内存态口令门禁（经 `X-Survey-Access-Code` 发送），登录限次先认证，名额紧张时展示余量提醒；所有问卷统一由 WASM `FlowSession` 驱动，矩阵量表题宽屏呈表格式、`<760px` 自动切换为带完成度提示的手风琴折叠卡片，以纯文本 `{{ }}` 渲染 `rendered_titles` / `rendered_descriptions` 与终点 `rendered_end_message`（零 `v-html`），提交回执直接展示服务端 `receipt.message` 并提供直达 `/plaza` 出口；首次提交由 `newId()` 生成 UUIDv7 幂等键并在重试时原样冻结 |
+| `/surveys/:id/reports` | `ReportsView.vue` | **分版本报表、交叉分析、课堂投屏与打印导出**：按发布版本、北京时间 `[from, to)`、分发渠道（含 `__direct__` 直达筛）、废卷过滤（`min_duration_seconds`，预设 `<5s`/`<15s`/`<30s` 或自定义秒数）与答卷状态（`outcome`，作用于明细与导出）筛选；顶栏提供「课堂投屏」（打开 `PresentationOverlay.vue` 全屏专注统计舞台：左栏实时扫码二维码与有效份数大字，右栏单题聚焦，默认防跟风遮罩，支持 5 秒静默轮询与 `Space`/`←`/`→`/`R`/`Esc` 快捷键，主观文本默认折叠且永不暴露回执号）与「打印 / 导出 PDF」（基于 `@media print` A4 专属排版，隐藏交互栏、附打印刊头、保留热力底纹与避免卡片跨页截断）；页签分为 **「统计概览」|「交叉分析」|「答卷明细」**：概览展示完成/甄别率漏斗、分日双色叠柱趋势、渠道统计与逐题三态统计（矩阵量表含各维度均分排序条形图与选项分布热力明细表）；交叉分析（`CrossTabPanel.vue`）提供行列选择、矩阵子行维度下拉与互换、三态样本漏斗条、热力阶梯列联表（行/列/总占比与频次切换）、数字/评分/矩阵分值分组均值条形图、Pearson χ²/df/p 值显著性星号与 Cramér's V 解读卡片（含 Cochran 警告）及交叉表 CSV 导出；答卷明细与详情展示单份渠道与填答耗时 |
+| `/admin` | `AdminView.vue` | **平台治理**（仅管理员）：用户分页列表与禁用/启用、问卷治理列表（含校园分类与广场公开状态标记）与下架/恢复（可查看当前已发布题面，不暴露他人答卷）、操作审计日志列表 |
 | `/settings` | `SettingsView.vue` | **账户设置**：查看账户角色、切换外观主题（浅色 / 深色 / 跟随系统）、修改密码（成功后全设备会话失效并跳转登录） |
 | `/:pathMatch(.*)*` | `NotFoundView.vue` | **404 页面**：提供返回工作台出口 |
 
@@ -55,7 +56,7 @@ frontend/
     ├── pending-submission.ts   # 填报草稿与未决提交冻结作用域（含 channel 与 duration_ms 裁剪/校验，访问口令仅驻留内存不落盘）
     ├── uuid.ts                 # 浏览器与 Node 共用的 RFC 4122 UUIDv7 生成器
     ├── documents.ts / answers.ts # 新题与复制题身份生成、文本上限常量；作答输入类型、是否已答判定与本地提交载荷校验
-    ├── survey-templates.ts     # 三套内置规则问卷模板（满意度回访、产品体验调研、活动报名）
+    ├── survey-templates.ts     # 五套大学校园内置规则模板（课程评教、活动报名、学术调研、轻量测评、校园生活）
     ├── logic.ts                # LogicError / LogicTextError 错误类型与中文文案映射
     ├── editor-context.ts / editor-logic.ts # 编辑器禁用态与草稿注入、文档级 compileDocument Piping 诊断定位、支配集与前置 Piping 候选生成
     ├── condition-builder.ts    # 可视化简洁条件与表达式 AST 双向转换（同类运算符切换保留原操作数）
@@ -63,11 +64,12 @@ frontend/
     ├── flow-tools.ts / flow-inputs.ts # 页面流程节点插入（自动回接后继出口）与填写会话输入适配器
     ├── logic-text-tools.ts     # 文本 DSL 签名比对、可读别名绑定提取、Unicode 行列偏移换算及节点行区间与光标双向定位
     ├── wasm/                   # index.ts 引擎包装层与 pkg/ 入库 WASM 五件套
-    ├── styles.css              # Editorial Craft 设计令牌、字体阶梯、侧边栏、刊头与概览卡片样式
-    ├── application.css         # 表单控件、面板、公开填写纸张舞台（倒计时、口令门禁、题目说明）、报表漏斗/双色叠柱/渠道图/秒填提示/交叉分析工作区、治理表格与认证页样式
-    ├── editor.css              # 四工作区切换栏、回收限额/口令控件、二维码纸墨海报弹窗、Piping 下拉菜单、可视化规则卡片、SVG DAG 画布与松烟墨 DSL 控制台样式
-    ├── views/                  # 8 个路由页面组件
-    └── components/             # 22 个业务与基础 UI 组件（含 QrShareModal.vue、FlowDagGraph.vue 与 CrossTabPanel.vue）
+    ├── styles.css              # Editorial Craft 设计令牌、字体阶梯、侧边栏、刊头、概览卡片与 @media print A4 报告打印排版
+    ├── application.css         # 表单控件、面板、校园问卷广场卡片网格、公开填写纸张舞台（倒计时、口令门禁、题目说明）、报表漏斗/双色叠柱/渠道图/秒填提示/矩阵热力与交叉分析/课堂投屏舞台、治理表格与认证页样式
+    ├── editor.css              # 四工作区切换栏、回收限额/广场收录/口令控件、二维码纸墨海报弹窗、Piping 下拉菜单、可视化规则卡片、SVG DAG 画布与松烟墨 DSL 控制台样式
+    ├── matrix.css              # 矩阵量表题编纂与宽屏表格 / <760px 窄屏手风琴折叠填报专属样式
+    ├── views/                  # 9 个路由页面组件（含免登录校园问卷广场 PlazaView.vue）
+    └── components/             # 23 个业务与基础 UI 组件（含 QrShareModal.vue、FlowDagGraph.vue、CrossTabPanel.vue 与 PresentationOverlay.vue）
 ```
 
 ---

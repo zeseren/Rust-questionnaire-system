@@ -1,6 +1,6 @@
 # 问序（Wenxu）— 动态问卷调查系统（Rust + Vue 3 + WASM）
 
-面向课程反馈、活动报名与研究调研的 Web 动态问卷系统：发布者使用六类题型、计算变量、条件规则与分支跳题编纂问卷，发布不可变版本并按公开匿名或账号限次模式收集答卷，查看分版本统计与导出 CSV；平台管理员治理用户与问卷并记录审计日志。
+面向课程反馈、活动报名、学术调研、校园生活与轻量测评的 Web 动态问卷系统：发布者使用七类题型（含矩阵量表题 `matrix_single`）、计算变量、条件规则、动态插值与分支跳题编纂问卷，发布不可变版本并按公开匿名或账号限次模式收集答卷，支持校园问卷广场公开征集、课堂投屏实时统计、分版本三态报表、双题/子行交叉卡方分析及 A4 打印 / CSV 导出；平台管理员治理用户与问卷并记录审计日志。
 
 后端为 **Rust + Axum + SeaORM + SQLx** 的 HTTP JSON API，领域规则与流程引擎由纯 Rust crate **`logic-core`（`questionnaire-logic`）** 唯一实现，并经 **`logic-wasm`** 编译为 WebAssembly 供 **Vue 3 + TypeScript + Vite** 前端直接调用。界面采用 **Editorial Craft（纸本与松烟墨）** 视觉体系，支持宣纸浅色、玄墨深色与跟随系统。
 
@@ -11,11 +11,11 @@
 | 领域 | 已实现能力 |
 | --- | --- |
 | 账号与权限 | 注册、登录、退出、修改密码（全设备会话失效）；HttpOnly Cookie Session；发布者归属隔离；管理员禁用/启用账号、下架/恢复问卷并写入同事务审计 |
-| 问卷编纂 | 单选、多选、单行文本、多行文本、数字、评分六类题型；内置三套带规则模板；乐观锁草稿保存（`revision`）、整卷/单题复制 |
-| 规则与跳题 | 可视化条件构建器与文本 DSL 双向无损切换；计算变量、题目显隐（`visible_if`）、动态必填（`required_if`）、答案约束（`validate`）与前向无环页面分支（`flow`） |
-| 发布与回收 | 不可变发布版本快照；同内容重复发布幂等返回当前版本；公开匿名或同账号跨版本限填一次（`login_once`）；截止时间、手动关闭/恢复、不可撤销归档 |
-| 在线填写与提交 | 桌面/手机预览与内存试填；按规则分步渲染与回退改答自动清理；UUIDv4 提交秘密幂等重放；服务端按历史版本重建有效路径 |
-| 报表与导出 | 按版本与 `[from, to)` 时间范围筛选；区分「已答 / 适用未答 / 规则跳过」三态统计；选项占比、评分稀疏分布、数值均值与自然日趋势；UTF-8 CSV 导出（含电子表格公式注入防护） |
+| 问卷编纂 | 单选、多选、单行文本、多行文本、数字、评分、矩阵量表（`matrix_single`，带李克特计分列）七类题型；内置五套大学校园规则模板；乐观锁草稿保存（`revision`）、整卷/单题复制 |
+| 规则与跳题 | 可视化条件构建器、零依赖 SVG DAG 拓扑图与文本 DSL 双向无损切换；计算变量、题目显隐（`visible_if`）、动态必填（`required_if`）、答案约束（`validate`）、矩阵行原语（`bind row`、`row_answered`/`row_answer`/`row_selected`/`row_score`/`matrix_score`）、动态文本插值（`{{ alias }}` 与矩阵子行 `{{ q1_r1 }}`）与前向无环页面分支（`flow`） |
+| 发布、广场与回收 | 不可变发布版本快照；同内容重复发布幂等返回当前版本；公开匿名或同账号跨版本限填一次（`login_once`）；校园问卷广场（`/plaza` 与免登录只读 `GET /api/public/plaza`，支持五大校园分类、标题搜索、最新/即将截止/名额紧俏排序）；定时开放、截止时间、有效份数上限、访问口令、手动关闭/恢复、不可撤销归档与纯前端二维码/海报生成 |
+| 在线填写与提交 | 桌面/手机预览与内存试填；矩阵量表宽屏表格式与 `<760px` 窄屏手风琴折叠填报；按规则分步渲染、活跃耗时统计与回退改答自动清理；UUIDv7 幂等提交与防超发排他行锁；服务端按历史版本重建有效路径 |
+| 报表、投屏与导出 | 按版本、`[from, to)` 时间、渠道与最短耗时废卷过滤；区分「已答 / 适用未答 / 规则跳过」三态统计；矩阵量表各子行均值对比与分布热力表；双题与矩阵子行交叉列联及零依赖 Pearson χ² / Cramér's V 检验；全屏课堂投屏舞台（5 秒静默轮询、防跟风遮罩与主观文本默认折叠）；`@media print` A4 PDF 统计报告与防公式注入 UTF-8 CSV 导出 |
 
 ### 目录与工作区结构
 
@@ -211,7 +211,7 @@ pnpm run build
 
 - 可选风格审查：`cargo clippy --locked --workspace --all-targets -- -W clippy::pedantic -W rust-2024-compatibility`。这些提示用于人工取舍，不替代默认 Clippy 门禁；优先保持代码可读性、业务语义与性能，不为清零告警机械拆分连贯算法、改写公开字段或引入额外分配。分页命名、PATCH 三态和统计浮点转换等合理写法可以保留，不使用批量 `allow` / `expect` 掩盖提示。
 
-- **无需数据库即可跑单测**：`cargo test --locked --workspace` 的测试按层级组织——`logic-core/src/tests/{identity,domain,logic,logic_document,flow,logic_text}.rs` 模块化单元测试、`logic-core/tests/{domain,logic,flow,logic_text}.rs` 领域契约集成测试（与 `fixtures/survey-logic/` 共读人工预期）、`logic-wasm/tests/smoke.rs` WASM JSON 信封边界测试，以及 `backend/src/tests/{config,error_and_http,security_and_router,auth_and_admin,surveys_and_submissions,reports}.rs` 模块化单元与 HTTP 边界测试；前端 `pnpm run test:regression` 递归执行 `frontend/tests/{contract,unit,integration}/`：`contract` 共读夹具语义，`unit` 覆盖 17 个模块（`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`），`integration` 覆盖 `editor-workflow`/`flow-inputs`；共享 `frontend/tests/helpers/{fixtures,documents,browser}.mjs` 的夹具缓存、固定身份构造器与浏览器环境桩，加载真实入库 WASM 并共读同一批夹具。两者均在内存中完成，不依赖外部数据库。
+- **无需数据库即可跑单测**：`cargo test --locked --workspace` 的测试按层级组织——`logic-core/src/tests/{identity,domain,logic,logic_document,flow,piping,logic_text}.rs` 模块化单元测试、`logic-core/tests/{domain,logic,flow,logic_text}.rs` 领域契约集成测试（与 `fixtures/survey-logic/` 共读人工预期）、`logic-wasm/tests/smoke.rs` WASM JSON 信封边界测试，以及 `backend/src/tests/{config,error_and_http,security_and_router,auth_and_admin,surveys_and_submissions,stats_math,reports}.rs` 模块化单元与 HTTP 边界测试；前端 `pnpm run test:regression` 递归执行 `frontend/tests/{contract,unit,integration}/`：`contract` 共读夹具语义，`unit` 覆盖 20 个模块（`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`flow-graph`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`、`uuid`、`qr`），`integration` 覆盖 `editor-workflow`/`flow-inputs`；共享 `frontend/tests/helpers/{fixtures,documents,browser}.mjs` 的夹具缓存、固定身份构造器与浏览器环境桩，加载真实入库 WASM 并共读同一批夹具。两者均在内存中完成，不依赖外部数据库。
 - **编译调优（根 `Cargo.toml` 与 `.cargo/config.toml`）**：
   - `dev` profile 对工作区自身代码使用 `opt-level = 0`，对第三方依赖使用 `opt-level = 3`，兼顾增量编译速度与依赖运行性能。
   - `release` profile 启用 `opt-level = 3`、`codegen-units = 1`、`lto = "fat"`、`strip = "symbols"` 与 `panic = "abort"`。

@@ -5,17 +5,10 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { api, message, query } from '../api'
-import { dateTime, statusNames } from '../format'
+import { categoryNames, dateTime, statusNames } from '../format'
 import { useResource } from '../resource'
 import { useAuth, useNotice } from '../stores'
-import type {
-  AdminSurvey,
-  AdminUser,
-  Audit,
-  CampusCategory,
-  Status,
-  SurveyDocument,
-} from '../types'
+import type { AdminSurvey, AdminUser, Audit, Status, SurveyDocument } from '../types'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
@@ -201,13 +194,6 @@ const actionNames: Record<string, string> = {
   enable_user: '启用账号',
   take_down: '下架问卷',
   restore_survey: '恢复问卷',
-}
-const categoryNames: Record<CampusCategory, string> = {
-  course_feedback: '课程反馈',
-  event_signup: '活动报名',
-  academic_research: '学术调研',
-  campus_life: '校园生活',
-  self_assessment: '轻量测评',
 }
 </script>
 <template>
