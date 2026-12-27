@@ -8,7 +8,7 @@ use serde_json::Value;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::domain::{Answer, Document, MAX_THANK_YOU_LENGTH, Question};
+use crate::domain::{Answer, Document, MAX_THANK_YOU_LENGTH, Question, QuestionKind};
 use crate::logic::{
     CompilationContext, CompiledExpression, LogicError, LogicErrorCode, LogicValue, LogicValueType,
     error,
@@ -136,6 +136,7 @@ impl FlowDefinition {
         &mut self,
         questions: &BTreeMap<Uuid, Uuid>,
         options: &BTreeMap<Uuid, Uuid>,
+        rows: &BTreeMap<Uuid, Uuid>,
         variables: &BTreeMap<Uuid, Uuid>,
     ) -> BTreeMap<Uuid, Uuid> {
         let nodes: BTreeMap<_, _> = self
@@ -173,7 +174,7 @@ impl FlowDefinition {
                     remap(otherwise);
                     for branch in branches {
                         remap(&mut branch.target);
-                        rewrite(&mut branch.when, questions, options, variables);
+                        rewrite(&mut branch.when, questions, options, rows, variables);
                     }
                 }
                 FlowNode::End { id, .. } => remap(id),
@@ -1010,9 +1011,21 @@ impl CompiledPlan {
                 return;
             }
         };
+        let matrix_incomplete = matches!(
+            (&question.kind, &value),
+            (QuestionKind::MatrixSingle { rows, .. }, Some(Value::Object(map)))
+                if map.len() < rows.len()
+        );
         match required {
             LogicValue::Boolean(true) if value.is_none() => {
                 result.fail(id, LogicErrorCode::RequiredAnswer);
+            }
+            LogicValue::Boolean(true) if matrix_incomplete => {
+                result.fail(id, LogicErrorCode::RequiredAnswer);
+                result
+                    .error_messages
+                    .insert(id, "请完成矩阵中的所有子项".into());
+                return;
             }
             // 未知的 required_if 视为不必填，不阻断填写。
             _ => {}

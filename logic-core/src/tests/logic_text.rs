@@ -1,6 +1,6 @@
 //! 文本 DSL 内部不变量：字节偏移行列换算、词法预算预检与巡检诊断输出。
 
-use crate::domain::{Question, QuestionKind};
+use crate::domain::{MatrixColumn, MatrixRow, Question, QuestionKind};
 use crate::identity::Uuid;
 use crate::logic::{LogicErrorCode, error};
 use crate::logic_text::{
@@ -240,4 +240,61 @@ fn end_message_parsing_distinguishes_empty_from_omitted_and_locates_invalid_mess
     assert_eq!(error.error.code, LogicErrorCode::InvalidSyntax);
     assert_eq!(error.error.path, "$.logic.flow.nodes[1].message");
     assert_eq!((error.line, error.column), (7, 23));
+}
+
+/// 矩阵行绑定巡检与自定义行别名往返保持一致
+#[test]
+fn matrix_row_binding_inspection_and_custom_row_alias_round_trip() {
+    use crate::logic_text::format_logic_text;
+
+    let q1 = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    let r1 = Uuid::parse_str("00000000-0000-4000-8000-000000000501").unwrap();
+    let c1 = Uuid::parse_str("00000000-0000-4000-8000-000000000601").unwrap();
+    let c2 = Uuid::parse_str("00000000-0000-4000-8000-000000000602").unwrap();
+    let v1 = Uuid::parse_str("00000000-0000-4000-8000-000000002001").unwrap();
+    let questions = [Question {
+        id: q1,
+        title: "矩阵量表".into(),
+        description: String::new(),
+        required: true,
+        kind: QuestionKind::MatrixSingle {
+            rows: vec![MatrixRow {
+                id: r1,
+                label: "教学准备".into(),
+            }],
+            columns: vec![
+                MatrixColumn {
+                    id: c1,
+                    label: "一般".into(),
+                    score: 1,
+                },
+                MatrixColumn {
+                    id: c2,
+                    label: "满意".into(),
+                    score: 5,
+                },
+            ],
+        },
+    }];
+
+    let source = format!(
+        "dsl 1 semantics 1;\n\
+         bind question eval = \"{q1}\";\n\
+         bind row prep = \"{r1}\";\n\
+         bind option good = \"{c2}\";\n\
+         bind variable total = \"{v1}\";\n\
+         let total: number = if row_selected(eval, prep, good) then matrix_score(eval) else row_score(eval, prep) end;\n"
+    );
+    let inspection = inspect_logic_text(&source, &questions);
+    assert!(inspection.error.is_none(), "{:?}", inspection.error);
+    assert_eq!(inspection.bindings.len(), 4);
+    assert_eq!(inspection.bindings[1].category, "row");
+    assert_eq!(inspection.bindings[1].alias, "prep");
+    assert_eq!(inspection.bindings[1].id, r1);
+
+    let parsed = inspection.logic.expect("合法矩阵文本必须返回规则包");
+    assert_eq!(parsed.aliases.get(&r1).map(String::as_str), Some("prep"));
+    let formatted = format_logic_text(&parsed, &questions).unwrap();
+    assert!(formatted.contains(&format!("bind row prep = \"{r1}\";")));
+    assert_eq!(parse_logic_text(&formatted, &questions).unwrap(), parsed);
 }

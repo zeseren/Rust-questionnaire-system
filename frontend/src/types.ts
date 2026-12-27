@@ -3,9 +3,25 @@ import type { LogicErrorCode } from './logic'
 
 export type Status = 'unpublished' | 'collecting' | 'closed' | 'archived'
 export type FillingMode = 'anonymous' | 'login_once'
+/** 校园问卷广场分类（与后端 `CampusCategory` 枚举一一对应）。 */
+export type CampusCategory =
+  'course_feedback' | 'event_signup' | 'academic_research' | 'campus_life' | 'self_assessment'
+/** 校园问卷广场排序方式。 */
+export type PlazaSort = 'latest' | 'closing_soon' | 'quota_tight'
 export interface Choice {
   id: string
   label: string
+}
+/** 矩阵题子问题行。 */
+export interface MatrixRow {
+  id: string
+  label: string
+}
+/** 矩阵题量表等级列（含李克特整数分值）。 */
+export interface MatrixColumn {
+  id: string
+  label: string
+  score: number
 }
 interface QuestionBase {
   id: string
@@ -21,6 +37,7 @@ export type Question = QuestionBase &
     | { type: 'text' | 'textarea'; max_length: number }
     | { type: 'number'; integer: boolean; min: number | null; max: number | null }
     | { type: 'rating'; min: number; max: number; min_label: string; max_label: string }
+    | { type: 'matrix_single'; rows: MatrixRow[]; columns: MatrixColumn[] }
   )
 export interface SurveyDocument {
   logic?: DocumentLogic | null
@@ -46,6 +63,8 @@ export interface SurveySummary {
   title: string
   status: Status
   mode: FillingMode | null
+  is_public: boolean
+  category: CampusCategory | null
   open_at: string | null
   deadline: string | null
   max_responses: number | null
@@ -63,10 +82,31 @@ export interface SurveyDetail extends Omit<SurveySummary, 'title'> {
 /** 回收设置增量更新载荷；字段省略保留原值，null 清空对应配置。 */
 export interface CollectionSettings {
   mode?: FillingMode
+  is_public?: boolean
+  category?: CampusCategory | null
   open_at?: string | null
   deadline?: string | null
   max_responses?: number | null
   access_code?: string | null
+}
+/** 校园问卷广场单条公开卡片投影（仅暴露已发布版本元信息，不含草稿或发布者身份）。 */
+export interface PlazaItem {
+  id: string
+  title: string
+  description_excerpt: string
+  question_count: number
+  category: CampusCategory
+  mode: FillingMode
+  open_at: string | null
+  deadline: string | null
+  max_responses: number | null
+  complete_count: number
+  requires_access_code: boolean
+  published_at: string
+}
+/** 校园问卷广场分页响应（携带服务端校准时间 `server_now`）。 */
+export interface PlazaPage extends Page<PlazaItem> {
+  server_now: string
 }
 export interface SurveyCounts {
   unpublished: number
@@ -125,7 +165,7 @@ export interface PrivacyNotice {
   sensitive_data_notice: string
   public_link_notice: string
 }
-export type AnswerValue = string | string[] | number | null
+export type AnswerValue = string | string[] | number | Record<string, string> | null
 export interface Answer {
   question_id: string
   value: AnswerValue
@@ -183,6 +223,19 @@ export interface OptionFrequency {
   count: number
   proportion: number | null
 }
+export interface MatrixColumnSummary {
+  option_id: string
+  label: string
+  score: number
+}
+export interface MatrixRowStatistics {
+  row_id: string
+  label: string
+  answered_count: number
+  unanswered_count: number
+  options: OptionFrequency[]
+  mean: number | null
+}
 export type QuestionStatistics = {
   question_id: string
   title: string
@@ -204,6 +257,12 @@ export type QuestionStatistics = {
       max: number
       mean: number | null
       distribution: { value: number; count: number }[]
+    }
+  | {
+      type: 'matrix_single'
+      columns: MatrixColumnSummary[]
+      rows: MatrixRowStatistics[]
+      overall_mean: number | null
     }
 )
 export interface TextResponse {
@@ -247,6 +306,8 @@ export interface Statistics extends ReportSelection {
 export interface CrossTabQuery extends ReportFilter {
   row_question_id: string
   col_question_id: string
+  row_sub_id?: string | null
+  col_sub_id?: string | null
 }
 export interface CrossTabSampleSummary {
   complete_count: number
@@ -321,6 +382,8 @@ export interface AdminSurvey {
   owner_id: string
   title: string
   status: Status
+  is_public: boolean
+  category: CampusCategory | null
   taken_down: boolean
   deadline: string | null
   current_version_id: string | null
@@ -340,6 +403,44 @@ export interface Audit {
 
 /** 编译期确定的类型；缺失值沿用原表达式的静态类型。 */
 export type LogicValueType = 'boolean' | 'number' | 'text' | 'choice' | 'choices'
+
+/** 矩阵子行是否已作答表达式节点。 */
+export interface RowAnsweredExpression {
+  op: 'row_answered'
+  question_id: string
+  row_id: string
+}
+/** 矩阵子行当前选中列身份表达式节点。 */
+export interface RowAnswerExpression {
+  op: 'row_answer'
+  question_id: string
+  row_id: string
+}
+/** 矩阵子行是否选中指定量表列表达式节点。 */
+export interface RowSelectedExpression {
+  op: 'row_selected'
+  question_id: string
+  row_id: string
+  option_id: string
+}
+/** 矩阵子行选中列分值表达式节点。 */
+export interface RowScoreExpression {
+  op: 'row_score'
+  question_id: string
+  row_id: string
+}
+/** 矩阵题全部已答子行总分表达式节点。 */
+export interface MatrixScoreExpression {
+  op: 'matrix_score'
+  question_id: string
+}
+/** 矩阵题专属 DSL 表达式节点联合类型。 */
+export type MatrixExpressionNode =
+  | RowAnsweredExpression
+  | RowAnswerExpression
+  | RowSelectedExpression
+  | RowScoreExpression
+  | MatrixScoreExpression
 
 /** 计算变量；`expression` 原文保留给引擎与格式化器，界面只按节点读写。 */
 export interface ComputedVariable {

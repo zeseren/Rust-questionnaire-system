@@ -19,10 +19,11 @@ use crate::logic::{LogicError, LogicErrorCode, LogicValue, error};
 use crate::logic_document::{CompiledDocumentLogic, DocumentLogic};
 use crate::logic_text::{ResolvedAlias, resolve_document_aliases};
 
-/// 动态插值占位符指向的目标实体；仅允许引用题目或计算变量。
+/// 动态插值占位符指向的目标实体；仅允许引用普通题目、矩阵子行或计算变量。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PipingTarget {
     Question(Uuid),
+    MatrixRow { question_id: Uuid, row_id: Uuid },
     Variable(Uuid),
 }
 
@@ -167,6 +168,10 @@ impl Renderer<'_> {
                             let question = &self.document.questions[self.indices[&id]];
                             self.format_question_answer(question, self.answers.get(&id))
                         }
+                        PipingTarget::MatrixRow {
+                            question_id,
+                            row_id,
+                        } => self.format_matrix_row_answer(self.answers.get(&question_id), row_id),
                         PipingTarget::Variable(id) => {
                             let value =
                                 self.logic
@@ -190,12 +195,24 @@ impl Renderer<'_> {
     }
 
     fn label(&self, id: Uuid) -> &str {
-        let (question, option) = self.piping.option_labels[&id];
-        &self.document.questions[question]
-            .kind
-            .options()
-            .expect("选项索引只指向选择题")[option]
-            .label
+        let (question, index) = self.piping.option_labels[&id];
+        match &self.document.questions[question].kind {
+            QuestionKind::SingleChoice { options }
+            | QuestionKind::MultipleChoice { options, .. } => &options[index].label,
+            QuestionKind::MatrixSingle { columns, .. } => &columns[index].label,
+            _ => unreachable!("选项索引只指向选择题或矩阵量表列"),
+        }
+    }
+
+    fn format_matrix_row_answer(&self, value: Option<&Value>, row_id: Uuid) -> Option<String> {
+        let map = value.and_then(Value::as_object)?;
+        let mut buf = Uuid::encode_buffer();
+        let row_key = row_id.hyphenated().encode_lower(&mut buf);
+        let column_id = map
+            .get(row_key)
+            .and_then(Value::as_str)
+            .and_then(crate::identity::parse)?;
+        Some(self.label(column_id).to_owned())
     }
 
     fn format_question_answer(&self, question: &Question, value: Option<&Value>) -> Option<String> {
@@ -222,6 +239,9 @@ impl Renderer<'_> {
                 .map(format_number),
             QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
                 value.as_str().map(str::to_owned)
+            }
+            QuestionKind::MatrixSingle { .. } => {
+                unreachable!("编译期已禁止直接对矩阵整题插值，只允许插值矩阵子行")
             }
         }
     }
@@ -295,14 +315,24 @@ pub(crate) fn compile_piping(
         .collect();
     let mut option_labels = BTreeMap::new();
     for (question_index, question) in questions.iter().enumerate() {
-        if let Some(options) = question.kind.options() {
-            for (option_index, option) in options.iter().enumerate() {
-                option_labels.insert(option.id, (question_index, option_index));
+        match &question.kind {
+            QuestionKind::SingleChoice { options }
+            | QuestionKind::MultipleChoice { options, .. } => {
+                for (option_index, option) in options.iter().enumerate() {
+                    option_labels.insert(option.id, (question_index, option_index));
+                }
             }
+            QuestionKind::MatrixSingle { columns, .. } => {
+                for (column_index, column) in columns.iter().enumerate() {
+                    option_labels.insert(column.id, (question_index, column_index));
+                }
+            }
+            _ => {}
         }
     }
 
     let context = CompileContext {
+        questions,
         aliases: &aliases,
         positions: &positions,
         compiled_logic,
@@ -417,6 +447,7 @@ pub(crate) fn compile_plain_document(
 }
 
 struct CompileContext<'a> {
+    questions: &'a [Question],
     aliases: &'a BTreeMap<String, ResolvedAlias>,
     positions: &'a BTreeMap<Uuid, usize>,
     compiled_logic: Option<&'a CompiledDocumentLogic>,
@@ -439,7 +470,27 @@ impl CompileContext<'_> {
                 RawSegment::Literal(text) => segments.push(Segment::Literal(text)),
                 RawSegment::Placeholder { alias, fallback } => {
                     let target = match self.aliases.get(alias).copied() {
-                        Some(ResolvedAlias::Question(id)) => PipingTarget::Question(id),
+                        Some(ResolvedAlias::Question(id)) => {
+                            // 矩阵整题不能直接插值，需引用具体子行别名（如 `q1_r1`）或计算变量。
+                            if matches!(
+                                self.questions[self.positions[&id]].kind,
+                                QuestionKind::MatrixSingle { .. }
+                            ) {
+                                return Err(error(
+                                    LogicErrorCode::InvalidReference,
+                                    path,
+                                    question_id,
+                                ));
+                            }
+                            PipingTarget::Question(id)
+                        }
+                        Some(ResolvedAlias::Row {
+                            question_id: matrix_question_id,
+                            row_id,
+                        }) => PipingTarget::MatrixRow {
+                            question_id: matrix_question_id,
+                            row_id,
+                        },
                         Some(ResolvedAlias::Variable(id)) => PipingTarget::Variable(id),
                         Some(ResolvedAlias::Option(_) | ResolvedAlias::Node(_)) | None => {
                             return Err(error(LogicErrorCode::InvalidReference, path, question_id));
@@ -473,7 +524,10 @@ impl CompileContext<'_> {
         question_id: Option<Uuid>,
     ) -> Result<(), LogicError> {
         let violates = match target {
-            PipingTarget::Question(id) => self.positions[&id] >= current_pos,
+            PipingTarget::Question(id)
+            | PipingTarget::MatrixRow {
+                question_id: id, ..
+            } => self.positions[&id] >= current_pos,
             PipingTarget::Variable(id) => self
                 .compiled_logic
                 .expect("存在计算变量别名时必然已完成文档规则编译")
@@ -496,7 +550,10 @@ impl CompileContext<'_> {
         question_id: Option<Uuid>,
     ) -> Result<(), LogicError> {
         let unavailable = match target {
-            PipingTarget::Question(id) => !allowed_dominators.contains(&structure.pages[&id]),
+            PipingTarget::Question(id)
+            | PipingTarget::MatrixRow {
+                question_id: id, ..
+            } => !allowed_dominators.contains(&structure.pages[&id]),
             PipingTarget::Variable(id) => structure.variable_reads[&id]
                 .iter()
                 .any(|dep| !allowed_dominators.contains(&structure.pages[dep])),

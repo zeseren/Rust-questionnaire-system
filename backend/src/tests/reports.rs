@@ -567,7 +567,9 @@ fn empty_sample_set_returns_zero_counts_and_empty_statistics() {
                 assert!(distribution.is_empty());
                 assert_eq!(mean, None);
             }
-            QuestionStatisticsData::Text {} | QuestionStatisticsData::Textarea {} => {}
+            QuestionStatisticsData::Text {}
+            | QuestionStatisticsData::Textarea {}
+            | QuestionStatisticsData::MatrixSingle { .. } => {}
         }
     }
 }

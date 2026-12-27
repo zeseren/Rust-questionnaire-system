@@ -12,8 +12,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::domain::{
-    MAX_CHOICES, MAX_QUESTIONS, MAX_TEXT_LENGTH, Question, QuestionKind, canonical_zero,
-    finite_number,
+    MAX_CHOICES, MAX_MATRIX_COLUMNS, MAX_MATRIX_ROWS, MAX_MATRIX_SCORE, MAX_QUESTIONS,
+    MAX_TEXT_LENGTH, Question, QuestionKind, canonical_zero, finite_number,
 };
 
 const MAX_NODES: usize = 256;
@@ -229,6 +229,31 @@ enum Expression {
         question_id: String,
         option_ids: Vec<String>,
     },
+    /// 矩阵子行是否已作答；消除 Missing 并计入存在性守护。
+    RowAnswered {
+        question_id: String,
+        row_id: String,
+    },
+    /// 矩阵子行所选列身份；携带所属矩阵题身份域，可与同题列常量安全比较。
+    RowAnswer {
+        question_id: String,
+        row_id: String,
+    },
+    /// 矩阵子行是否选中指定量表列。
+    RowSelected {
+        question_id: String,
+        row_id: String,
+        option_id: String,
+    },
+    /// 矩阵子行所选列的李克特分值。
+    RowScore {
+        question_id: String,
+        row_id: String,
+    },
+    /// 矩阵题全部已答子行的分值总和；0 行作答时返回 Missing。
+    MatrixScore {
+        question_id: String,
+    },
     Not {
         expression: Box<Expression>,
     },
@@ -325,18 +350,34 @@ enum Rounding {
 }
 
 #[derive(Debug)]
-pub(crate) struct Binding {
-    pub(crate) value_type: LogicValueType,
-    /// 选项身份；每题至多 [`MAX_CHOICES`] 个，线性查找即可。
-    pub(crate) options: Vec<Uuid>,
-    pub(crate) variable: bool,
+pub(crate) enum BindingKind {
+    /// 普通题目（单选、多选、文本、数字、评分）或计算变量。
+    Scalar {
+        value_type: LogicValueType,
+        /// 选项身份；每题至多 [`MAX_CHOICES`] 个，线性查找即可。
+        options: Vec<Uuid>,
+        variable: bool,
+    },
+    /// 矩阵单选 / 李克特量表题。
+    Matrix {
+        /// 子问题行身份；每题至多 [`MAX_MATRIX_ROWS`] 行。
+        rows: Vec<Uuid>,
+        /// 量表列身份到分值的映射；每题至多 [`MAX_MATRIX_COLUMNS`] 列。
+        columns: BTreeMap<Uuid, i32>,
+    },
+}
+
+impl BindingKind {
+    pub(crate) fn is_variable(&self) -> bool {
+        matches!(self, Self::Scalar { variable: true, .. })
+    }
 }
 
 #[derive(Debug)]
 struct Node {
     kind: NodeKind,
     value_type: LogicValueType,
-    /// 单选身份所属题目；仅用于比较两侧的选项域检查。
+    /// 单选或矩阵列身份所属题目；仅用于比较两侧的选项域检查。
     domain: Option<Uuid>,
     path: String,
 }
@@ -348,6 +389,11 @@ enum NodeKind {
     Answered(Uuid),
     Option(Uuid),
     Selected(Uuid, Vec<Uuid>, bool),
+    RowAnswered(Uuid, Uuid),
+    RowAnswer(Uuid, Uuid),
+    RowSelected(Uuid, Uuid, Uuid),
+    RowScore(Uuid, Uuid),
+    MatrixScore(Uuid),
     Not(Box<Node>),
     Logical(Vec<Node>, bool),
     Compare(Comparison, Box<Node>, Box<Node>),
@@ -367,7 +413,7 @@ enum NodeKind {
 #[derive(Debug)]
 pub struct CompiledExpression {
     root: Node,
-    bindings: Arc<BTreeMap<Uuid, Binding>>,
+    bindings: Arc<BTreeMap<Uuid, BindingKind>>,
     dependencies: BTreeSet<Uuid>,
     variable_dependencies: BTreeSet<Uuid>,
 }
@@ -439,13 +485,49 @@ impl CompiledExpression {
         answers: &BTreeMap<Uuid, Value>,
         variable: &mut dyn FnMut(Uuid) -> Result<LogicValue, LogicError>,
     ) -> Result<LogicValue, LogicError> {
-        self.root.evaluate(&mut |id| {
-            if self.variable_dependencies.contains(&id) {
-                variable(id)
-            } else {
-                read_answer(answers.get(&id), &self.bindings[&id], id)
-            }
-        })
+        let mut context = EvalContext {
+            answers,
+            bindings: &self.bindings,
+            variable_dependencies: &self.variable_dependencies,
+            variable,
+        };
+        self.root.evaluate(&mut context)
+    }
+}
+
+/// 表达式求值上下文：统一分发标量答案、矩阵答案与惰性计算变量求值。
+struct EvalContext<'a> {
+    answers: &'a BTreeMap<Uuid, Value>,
+    bindings: &'a BTreeMap<Uuid, BindingKind>,
+    variable_dependencies: &'a BTreeSet<Uuid>,
+    variable: &'a mut dyn FnMut(Uuid) -> Result<LogicValue, LogicError>,
+}
+
+impl EvalContext<'_> {
+    fn read_scalar(&mut self, id: Uuid) -> Result<LogicValue, LogicError> {
+        if self.variable_dependencies.contains(&id) {
+            (self.variable)(id)
+        } else {
+            read_answer(self.answers.get(&id), &self.bindings[&id], id)
+        }
+    }
+
+    fn is_answered(&mut self, id: Uuid) -> Result<bool, LogicError> {
+        match &self.bindings[&id] {
+            BindingKind::Matrix { .. } => Ok(self.read_matrix(id)?.is_some()),
+            BindingKind::Scalar { .. } => Ok(!matches!(self.read_scalar(id)?, LogicValue::Missing)),
+        }
+    }
+
+    fn read_matrix(&self, id: Uuid) -> Result<Option<BTreeMap<Uuid, Uuid>>, LogicError> {
+        read_matrix_answer(self.answers.get(&id), &self.bindings[&id], id)
+    }
+
+    fn matrix_column_score(&self, question_id: Uuid, column_id: Uuid) -> i32 {
+        match &self.bindings[&question_id] {
+            BindingKind::Matrix { columns, .. } => columns[&column_id],
+            BindingKind::Scalar { .. } => unreachable!("矩阵分值节点只指向矩阵题"),
+        }
     }
 }
 
@@ -472,8 +554,8 @@ pub fn compile_expression(
 
 /// 同一文档只构建一次绑定；表达式共享只读表，不复制题目与选项集合。
 pub(crate) struct CompilationContext {
-    bindings: Arc<BTreeMap<Uuid, Binding>>,
-    /// 选项 → 所属题目；选项字面量据此确定身份域。
+    bindings: Arc<BTreeMap<Uuid, BindingKind>>,
+    /// 选项或矩阵列 → 所属题目；选项字面量据此确定身份域。
     option_owners: Arc<BTreeMap<Uuid, Uuid>>,
 }
 
@@ -505,57 +587,111 @@ impl CompilationContext {
         }
         let mut bindings = BTreeMap::new();
         let mut option_owners = BTreeMap::new();
+        let mut occupied = BTreeSet::new();
         for question in questions {
-            let options = question.kind.options().unwrap_or(&[]);
-            let value_type = match &question.kind {
-                QuestionKind::SingleChoice { .. } => LogicValueType::Choice,
-                QuestionKind::MultipleChoice { .. } => LogicValueType::Choices,
-                QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => LogicValueType::Text,
-                QuestionKind::Number { .. } | QuestionKind::Rating { .. } => LogicValueType::Number,
-            };
-            if question.id.is_nil()
-                || bindings.contains_key(&question.id)
-                || options.iter().any(|option| option.id.is_nil())
-            {
+            if question.id.is_nil() || !occupied.insert(question.id) {
                 return Err(error(
                     LogicErrorCode::InvalidReference,
                     "$.questions",
                     Some(question.id),
                 ));
             }
-            if options.len() > MAX_CHOICES {
-                return Err(error(
-                    LogicErrorCode::LimitExceeded,
-                    "$.questions",
-                    Some(question.id),
-                ));
-            }
-            // 选项身份在整份问卷内唯一（同题重复同样拒绝）；否则选项字面量无法确定所属题目。
-            for option in options {
-                if option_owners.insert(option.id, question.id).is_some() {
-                    return Err(error(
-                        LogicErrorCode::InvalidReference,
-                        "$.questions",
-                        Some(question.id),
-                    ));
+            match &question.kind {
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    if rows.len() > MAX_MATRIX_ROWS || columns.len() > MAX_MATRIX_COLUMNS {
+                        return Err(error(
+                            LogicErrorCode::LimitExceeded,
+                            "$.questions",
+                            Some(question.id),
+                        ));
+                    }
+                    let mut row_ids = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row.id.is_nil() || !occupied.insert(row.id) {
+                            return Err(error(
+                                LogicErrorCode::InvalidReference,
+                                "$.questions",
+                                Some(question.id),
+                            ));
+                        }
+                        row_ids.push(row.id);
+                    }
+                    let mut column_scores = BTreeMap::new();
+                    for column in columns {
+                        if column.id.is_nil() || !occupied.insert(column.id) {
+                            return Err(error(
+                                LogicErrorCode::InvalidReference,
+                                "$.questions",
+                                Some(question.id),
+                            ));
+                        }
+                        if !(-MAX_MATRIX_SCORE..=MAX_MATRIX_SCORE).contains(&column.score) {
+                            return Err(error(
+                                LogicErrorCode::LimitExceeded,
+                                "$.questions",
+                                Some(question.id),
+                            ));
+                        }
+                        option_owners.insert(column.id, question.id);
+                        column_scores.insert(column.id, column.score);
+                    }
+                    bindings.insert(
+                        question.id,
+                        BindingKind::Matrix {
+                            rows: row_ids,
+                            columns: column_scores,
+                        },
+                    );
+                }
+                _ => {
+                    let options = question.kind.options().unwrap_or(&[]);
+                    let value_type = match &question.kind {
+                        QuestionKind::SingleChoice { .. } => LogicValueType::Choice,
+                        QuestionKind::MultipleChoice { .. } => LogicValueType::Choices,
+                        QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
+                            LogicValueType::Text
+                        }
+                        QuestionKind::Number { .. } | QuestionKind::Rating { .. } => {
+                            LogicValueType::Number
+                        }
+                        QuestionKind::MatrixSingle { .. } => unreachable!(),
+                    };
+                    if options.len() > MAX_CHOICES {
+                        return Err(error(
+                            LogicErrorCode::LimitExceeded,
+                            "$.questions",
+                            Some(question.id),
+                        ));
+                    }
+                    // 选项身份在整份问卷内唯一（同题重复同样拒绝）；否则选项字面量无法确定所属题目。
+                    for option in options {
+                        if option.id.is_nil() || !occupied.insert(option.id) {
+                            return Err(error(
+                                LogicErrorCode::InvalidReference,
+                                "$.questions",
+                                Some(question.id),
+                            ));
+                        }
+                        option_owners.insert(option.id, question.id);
+                    }
+                    bindings.insert(
+                        question.id,
+                        BindingKind::Scalar {
+                            value_type,
+                            options: options.iter().map(|option| option.id).collect(),
+                            variable: false,
+                        },
+                    );
                 }
             }
-            bindings.insert(
-                question.id,
-                Binding {
-                    value_type,
-                    options: options.iter().map(|option| option.id).collect(),
-                    variable: false,
-                },
-            );
         }
         for (id, value_type) in variables {
-            if bindings.contains_key(id) {
+            if id.is_nil() || !occupied.insert(*id) {
                 return Err(error(LogicErrorCode::InvalidReference, "$.variables", None));
             }
             bindings.insert(
                 *id,
-                Binding {
+                BindingKind::Scalar {
                     value_type: *value_type,
                     options: Vec::new(),
                     variable: true,
@@ -588,9 +724,9 @@ impl CompilationContext {
         let variable_dependencies = dependencies
             .iter()
             .copied()
-            .filter(|id| self.bindings[id].variable)
+            .filter(|id| self.bindings[id].is_variable())
             .collect();
-        dependencies.retain(|id| !self.bindings[id].variable);
+        dependencies.retain(|id| !self.bindings[id].is_variable());
         Ok(CompiledExpression {
             root,
             bindings: Arc::clone(&self.bindings),
@@ -662,7 +798,7 @@ pub(crate) fn numeric(raw: &str) -> Option<f64> {
 fn compile_node(
     expr: Expression,
     path: String,
-    bindings: &BTreeMap<Uuid, Binding>,
+    bindings: &BTreeMap<Uuid, BindingKind>,
     option_owners: &BTreeMap<Uuid, Uuid>,
     dependencies: &mut BTreeSet<Uuid>,
 ) -> Result<Node, LogicError> {
@@ -720,7 +856,7 @@ fn compile_node(
             let binding = bindings
                 .get(&id)
                 .ok_or_else(|| error(LogicErrorCode::InvalidReference, &path, Some(id)))?;
-            if binding.variable != variable {
+            if binding.is_variable() != variable {
                 return Err(error(
                     LogicErrorCode::InvalidReference,
                     &path,
@@ -728,14 +864,69 @@ fn compile_node(
                 ));
             }
             dependencies.insert(id);
-            // 只有题目单选答案携带身份域；计算变量与其它类型的答案不参与选项域检查。
-            let domain =
-                (!binding.variable && binding.value_type == LogicValueType::Choice).then_some(id);
             if answered {
                 (NodeKind::Answered(id), Boolean, None)
             } else {
-                (NodeKind::Answer(id), binding.value_type, domain)
+                match binding {
+                    BindingKind::Scalar {
+                        value_type,
+                        variable,
+                        ..
+                    } => {
+                        // 只有题目单选答案携带身份域；计算变量与其它类型的答案不参与选项域检查。
+                        let domain =
+                            (!*variable && *value_type == LogicValueType::Choice).then_some(id);
+                        (NodeKind::Answer(id), *value_type, domain)
+                    }
+                    // 矩阵题答案是子行映射对象，不能通过 answer(q) 当作标量读取。
+                    BindingKind::Matrix { .. } => {
+                        return Err(error(LogicErrorCode::TypeMismatch, &path, Some(id)));
+                    }
+                }
             }
+        }
+        Expression::RowAnswered {
+            question_id,
+            row_id,
+        } => {
+            let (id, row) = matrix_row_ref(&question_id, &row_id, &path, bindings)?;
+            dependencies.insert(id);
+            (NodeKind::RowAnswered(id, row), Boolean, None)
+        }
+        Expression::RowAnswer {
+            question_id,
+            row_id,
+        } => {
+            let (id, row) = matrix_row_ref(&question_id, &row_id, &path, bindings)?;
+            dependencies.insert(id);
+            (
+                NodeKind::RowAnswer(id, row),
+                LogicValueType::Choice,
+                Some(id),
+            )
+        }
+        Expression::RowSelected {
+            question_id,
+            row_id,
+            option_id,
+        } => {
+            let (id, row, col) =
+                matrix_row_option_ref(&question_id, &row_id, &option_id, &path, bindings)?;
+            dependencies.insert(id);
+            (NodeKind::RowSelected(id, row, col), Boolean, None)
+        }
+        Expression::RowScore {
+            question_id,
+            row_id,
+        } => {
+            let (id, row) = matrix_row_ref(&question_id, &row_id, &path, bindings)?;
+            dependencies.insert(id);
+            (NodeKind::RowScore(id, row), Number, None)
+        }
+        Expression::MatrixScore { question_id } => {
+            let id = matrix_question_ref(&question_id, &path, bindings)?;
+            dependencies.insert(id);
+            (NodeKind::MatrixScore(id), Number, None)
         }
         Expression::Option { option_id } => {
             let option = reference(&option_id, &path)?;
@@ -951,17 +1142,23 @@ pub(crate) fn selection(
     options: Vec<String>,
     multiple: bool,
     path: &str,
-    bindings: &BTreeMap<Uuid, Binding>,
+    bindings: &BTreeMap<Uuid, BindingKind>,
 ) -> Result<(Uuid, Vec<Uuid>), LogicError> {
     let id = reference(question_id, path)?;
     let invalid = || error(LogicErrorCode::InvalidReference, path, Some(id));
     let binding = bindings.get(&id).ok_or_else(invalid)?;
-    if binding.variable {
-        return Err(invalid());
-    }
-    if binding.value_type != LogicValueType::Choices
-        && (multiple || binding.value_type != LogicValueType::Choice)
-    {
+    let (value_type, allowed_options) = match binding {
+        BindingKind::Scalar { variable: true, .. } => return Err(invalid()),
+        BindingKind::Scalar {
+            value_type,
+            options,
+            variable: false,
+        } => (*value_type, options),
+        BindingKind::Matrix { .. } => {
+            return Err(error(LogicErrorCode::TypeMismatch, path, Some(id)));
+        }
+    };
+    if value_type != LogicValueType::Choices && (multiple || value_type != LogicValueType::Choice) {
         return Err(error(LogicErrorCode::TypeMismatch, path, Some(id)));
     }
     if options.is_empty() || options.len() > MAX_CHOICES {
@@ -970,16 +1167,69 @@ pub(crate) fn selection(
     let mut ids = BTreeSet::new();
     for raw in options {
         let option = reference(&raw, path).map_err(|_| invalid())?;
-        if !binding.options.contains(&option) || !ids.insert(option) {
+        if !allowed_options.contains(&option) || !ids.insert(option) {
             return Err(invalid());
         }
     }
     Ok((id, ids.into_iter().collect()))
 }
 
+fn matrix_question_ref(
+    question_id: &str,
+    path: &str,
+    bindings: &BTreeMap<Uuid, BindingKind>,
+) -> Result<Uuid, LogicError> {
+    let id = reference(question_id, path)?;
+    let invalid = || error(LogicErrorCode::InvalidReference, path, Some(id));
+    match bindings.get(&id).ok_or_else(invalid)? {
+        BindingKind::Matrix { .. } => Ok(id),
+        BindingKind::Scalar { variable: true, .. } => Err(invalid()),
+        BindingKind::Scalar {
+            variable: false, ..
+        } => Err(error(LogicErrorCode::TypeMismatch, path, Some(id))),
+    }
+}
+
+fn matrix_row_ref(
+    question_id: &str,
+    row_id: &str,
+    path: &str,
+    bindings: &BTreeMap<Uuid, BindingKind>,
+) -> Result<(Uuid, Uuid), LogicError> {
+    let id = matrix_question_ref(question_id, path, bindings)?;
+    let invalid = || error(LogicErrorCode::InvalidReference, path, Some(id));
+    let row = reference(row_id, path).map_err(|_| invalid())?;
+    let BindingKind::Matrix { rows, .. } = &bindings[&id] else {
+        unreachable!("已确认绑定为矩阵题")
+    };
+    if !rows.contains(&row) {
+        return Err(invalid());
+    }
+    Ok((id, row))
+}
+
+fn matrix_row_option_ref(
+    question_id: &str,
+    row_id: &str,
+    option_id: &str,
+    path: &str,
+    bindings: &BTreeMap<Uuid, BindingKind>,
+) -> Result<(Uuid, Uuid, Uuid), LogicError> {
+    let (id, row) = matrix_row_ref(question_id, row_id, path, bindings)?;
+    let invalid = || error(LogicErrorCode::InvalidReference, path, Some(id));
+    let option = reference(option_id, path).map_err(|_| invalid())?;
+    let BindingKind::Matrix { columns, .. } = &bindings[&id] else {
+        unreachable!("已确认绑定为矩阵题")
+    };
+    if !columns.contains_key(&option) {
+        return Err(invalid());
+    }
+    Ok((id, row, option))
+}
+
 pub(crate) fn read_answer(
     raw: Option<&Value>,
-    binding: &Binding,
+    binding: &BindingKind,
     id: Uuid,
 ) -> Result<LogicValue, LogicError> {
     // 仅在答案不合法时才格式化错误路径，避免成功热路径每次分配 String。
@@ -993,7 +1243,15 @@ pub(crate) fn read_answer(
     let Some(raw) = raw.filter(|value| !value.is_null()) else {
         return Ok(LogicValue::Missing);
     };
-    match binding.value_type {
+    let BindingKind::Scalar {
+        value_type,
+        options: allowed_options,
+        ..
+    } = binding
+    else {
+        return Err(invalid());
+    };
+    match value_type {
         LogicValueType::Boolean => Err(invalid()),
         LogicValueType::Number => finite_number(raw, id)
             .map(canonical_zero)
@@ -1007,7 +1265,7 @@ pub(crate) fn read_answer(
             let option = raw
                 .as_str()
                 .and_then(crate::identity::parse)
-                .filter(|option| binding.options.contains(option))
+                .filter(|option| allowed_options.contains(option))
                 .ok_or_else(invalid)?;
             Ok(LogicValue::Choice(option))
         }
@@ -1021,7 +1279,7 @@ pub(crate) fn read_answer(
                 let option = value
                     .as_str()
                     .and_then(crate::identity::parse)
-                    .filter(|option| binding.options.contains(option))
+                    .filter(|option| allowed_options.contains(option))
                     .ok_or_else(invalid)?;
                 if !options.insert(option) {
                     return Err(invalid());
@@ -1032,25 +1290,79 @@ pub(crate) fn read_answer(
     }
 }
 
+pub(crate) fn read_matrix_answer(
+    raw: Option<&Value>,
+    binding: &BindingKind,
+    id: Uuid,
+) -> Result<Option<BTreeMap<Uuid, Uuid>>, LogicError> {
+    let invalid = || {
+        error(
+            LogicErrorCode::InvalidAnswer,
+            &format!("$.answers.{id}"),
+            Some(id),
+        )
+    };
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let BindingKind::Matrix { rows, columns } = binding else {
+        return Err(invalid());
+    };
+    let entries = raw
+        .as_object()
+        .filter(|entries| entries.len() <= MAX_MATRIX_ROWS)
+        .ok_or_else(invalid)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut seen_rows = BTreeSet::new();
+    let mut selected = BTreeMap::new();
+    for (raw_row, raw_col) in entries {
+        let row = crate::identity::parse(raw_row)
+            .filter(|row| rows.contains(row))
+            .ok_or_else(invalid)?;
+        if !seen_rows.insert(row) {
+            return Err(invalid());
+        }
+        if raw_col.is_null() {
+            continue;
+        }
+        let col = raw_col
+            .as_str()
+            .and_then(crate::identity::parse)
+            .filter(|col| columns.contains_key(col))
+            .ok_or_else(invalid)?;
+        selected.insert(row, col);
+    }
+    Ok((!selected.is_empty()).then_some(selected))
+}
+
 impl Node {
     /// 求值时必然读取的题目；`all`/`any` 的后续分支不再读取已被存在性保护覆盖的题目。
     fn required_reads(
         &self,
-        bindings: &BTreeMap<Uuid, Binding>,
+        bindings: &BTreeMap<Uuid, BindingKind>,
         variables: &BTreeMap<Uuid, BTreeSet<Uuid>>,
     ) -> BTreeSet<Uuid> {
         match &self.kind {
-            // 常量、选项字面量与 answered 都不读取答案内容。
-            NodeKind::Literal(_) | NodeKind::Answered(_) | NodeKind::Option(_) => BTreeSet::new(),
+            // 常量、选项字面量、answered 与 row_answered 都不依赖答案存在即可求值。
+            NodeKind::Literal(_)
+            | NodeKind::Answered(_)
+            | NodeKind::RowAnswered(_, _)
+            | NodeKind::Option(_) => BTreeSet::new(),
             NodeKind::Answer(id) => {
-                if bindings[id].variable {
+                if bindings[id].is_variable() {
                     // 拓扑序保证依赖已展开；缺失说明编译器漏填，直接崩而不是掩盖。
                     variables[id].clone()
                 } else {
                     [*id].into_iter().collect()
                 }
             }
-            NodeKind::Selected(id, ..) => [*id].into_iter().collect(),
+            NodeKind::Selected(id, ..)
+            | NodeKind::RowAnswer(id, _)
+            | NodeKind::RowSelected(id, _, _)
+            | NodeKind::RowScore(id, _)
+            | NodeKind::MatrixScore(id) => [*id].into_iter().collect(),
             NodeKind::Not(expression) => expression.required_reads(bindings, variables),
             NodeKind::Logical(expressions, all) => {
                 let mut reads = BTreeSet::new();
@@ -1094,7 +1406,9 @@ impl Node {
     /// 在 `truth` 取该值时保证子表达式“有答案”的题目集合。
     fn presence_guards(&self, truth: bool) -> BTreeSet<Uuid> {
         match &self.kind {
-            NodeKind::Answered(id) if truth => [*id].into_iter().collect(),
+            NodeKind::Answered(id) | NodeKind::RowAnswered(id, _) if truth => {
+                [*id].into_iter().collect()
+            }
             NodeKind::Not(expression) => expression.presence_guards(!truth),
             NodeKind::Logical(expressions, all) if *all == truth => expressions
                 .iter()
@@ -1104,18 +1418,15 @@ impl Node {
         }
     }
 
-    fn evaluate(
-        &self,
-        context: &mut dyn FnMut(Uuid) -> Result<LogicValue, LogicError>,
-    ) -> Result<LogicValue, LogicError> {
+    fn evaluate(&self, context: &mut EvalContext<'_>) -> Result<LogicValue, LogicError> {
         use LogicValue::{Boolean, Missing, Number};
         let mismatch = || error(LogicErrorCode::TypeMismatch, &self.path, None);
         match &self.kind {
             NodeKind::Literal(value) => Ok(value.clone()),
-            NodeKind::Answer(id) => context(*id),
-            NodeKind::Answered(id) => Ok(Boolean(!matches!(context(*id)?, Missing))),
+            NodeKind::Answer(id) => context.read_scalar(*id),
+            NodeKind::Answered(id) => Ok(Boolean(context.is_answered(*id)?)),
             NodeKind::Option(id) => Ok(LogicValue::Choice(*id)),
-            NodeKind::Selected(id, expected, all) => match context(*id)? {
+            NodeKind::Selected(id, expected, all) => match context.read_scalar(*id)? {
                 Missing => Ok(Missing),
                 LogicValue::Choice(option) => Ok(Boolean(expected.contains(&option))),
                 LogicValue::Choices(options) => Ok(Boolean(if *all {
@@ -1125,6 +1436,37 @@ impl Node {
                 })),
                 _ => Err(mismatch()),
             },
+            NodeKind::RowAnswered(id, row) => Ok(Boolean(
+                context
+                    .read_matrix(*id)?
+                    .is_some_and(|map| map.contains_key(row)),
+            )),
+            NodeKind::RowAnswer(id, row) => Ok(context
+                .read_matrix(*id)?
+                .and_then(|map| map.get(row).copied())
+                .map_or(Missing, LogicValue::Choice)),
+            NodeKind::RowSelected(id, row, expected) => Ok(context
+                .read_matrix(*id)?
+                .and_then(|map| map.get(row).copied())
+                .map_or(Missing, |actual| Boolean(actual == *expected))),
+            NodeKind::RowScore(id, row) => Ok(context
+                .read_matrix(*id)?
+                .and_then(|map| map.get(row).copied())
+                .map_or(Missing, |col| {
+                    Number(canonical_zero(f64::from(
+                        context.matrix_column_score(*id, col),
+                    )))
+                })),
+            NodeKind::MatrixScore(id) => {
+                let Some(map) = context.read_matrix(*id)? else {
+                    return Ok(Missing);
+                };
+                let sum: i64 = map
+                    .values()
+                    .map(|col| i64::from(context.matrix_column_score(*id, *col)))
+                    .sum();
+                Ok(Number(canonical_zero(sum as f64)))
+            }
             NodeKind::Not(expr) => match expr.evaluate(context)? {
                 Boolean(value) => Ok(Boolean(!value)),
                 Missing => Ok(Missing),

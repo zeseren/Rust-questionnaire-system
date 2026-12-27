@@ -6,7 +6,8 @@ use serde_json::json;
 
 use crate::domain::{
     Answer, Choice, Document, DocumentLogic, FlowBranch, FlowDefinition, FlowEvent, FlowNode,
-    FlowOutcome, FlowSession, LogicErrorCode, LogicValueType, Question, QuestionKind,
+    FlowOutcome, FlowSession, LogicErrorCode, LogicValueType, MatrixColumn, MatrixRow, Question,
+    QuestionKind, rewrite_piping_aliases,
 };
 use crate::logic_document::ComputedVariable;
 use crate::tests::support::{id, 版本};
@@ -761,4 +762,205 @@ fn piping_survives_document_renew_ids_with_default_and_custom_aliases() {
         session.snapshot().rendered_titles[&q4],
         "来自 理工科，安全分 95"
     );
+}
+
+/// 矩阵子行插值支持默认与自定义别名且遵守前向限制字节限额与身份重写
+#[test]
+fn matrix_subrow_piping_supports_aliases_dominance_budget_rewriting_and_renew_ids() {
+    let matrix = Question {
+        id: id(1),
+        title: "课程评价".into(),
+        description: String::new(),
+        required: false,
+        kind: QuestionKind::MatrixSingle {
+            rows: vec![
+                MatrixRow {
+                    id: id(501),
+                    label: "教学准备".into(),
+                },
+                MatrixRow {
+                    id: id(502),
+                    label: "作业反馈".into(),
+                },
+            ],
+            columns: vec![
+                MatrixColumn {
+                    id: id(601),
+                    label: "不满意".into(),
+                    score: 1,
+                },
+                MatrixColumn {
+                    id: id(602),
+                    label: "非常满意".into(),
+                    score: 5,
+                },
+            ],
+        },
+    };
+
+    // 无 logic 文档默认支持 {{ q1_r1 }} 与 {{ q1_r2 | "未评价" }}，同时拒绝整题 {{ q1 }}。
+    let mut plain = 文档(
+        vec![
+            matrix.clone(),
+            文本题(
+                2,
+                "准备={{ q1_r1 }}，反馈={{ q1_r2 | \"未评价\" }}",
+                "自定义前验证",
+            ),
+        ],
+        "结束：{{ q1_r1 | \"空\" }}",
+        None,
+    );
+    let mut session = FlowSession::new(&plain).unwrap();
+    assert_eq!(
+        session.snapshot().rendered_titles[&id(2)],
+        "准备=，反馈=未评价"
+    );
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!({id(501).to_string(): id(602).to_string()}),
+        })
+        .unwrap();
+    assert_eq!(
+        session.snapshot().rendered_titles[&id(2)],
+        "准备=非常满意，反馈=未评价"
+    );
+    session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(
+        session.snapshot().rendered_end_message,
+        Some("结束：非常满意")
+    );
+
+    // 直接引用矩阵整题 {{ q1 }} 报 InvalidReference。
+    plain.questions[1].title = "整题 {{ q1 }}".into();
+    let err = plain.compile_logic().unwrap_err();
+    assert_eq!(err.code, LogicErrorCode::InvalidReference);
+    assert_eq!(err.path, "$.questions[1].title");
+
+    // 结构编辑别名改写同步更新矩阵子行占位符，保留兜底与转义。
+    let rewritten = rewrite_piping_aliases(
+        r#"\{{ q1_r1 }} {{ q1_r1 }} {{ q1_r2 | "q1_r1" }} {{ q1_r2 | "默认" }}"#,
+        &BTreeMap::from([
+            ("q1_r1".into(), "q2_r1".into()),
+            ("q1_r2".into(), "q2_r2".into()),
+        ]),
+    );
+    assert_eq!(
+        rewritten,
+        r#"\{{ q1_r1 }} {{ q2_r1 }} {{ q2_r2 | "q1_r1" }} {{ q2_r2 | "默认" }}"#
+    );
+
+    // 带自定义行别名与 choice 变量（row_answer）的文档在 renew_ids 后插值继续生效。
+    let mut custom = 文档(
+        vec![matrix, 文本题(2, "准备={{ prep }}，变量={{ picked }}", "")],
+        "总分 {{ total }}，评价 {{ prep }}",
+        Some(DocumentLogic {
+            dsl_version: 版本(),
+            semantics_version: 版本(),
+            variables: vec![
+                ComputedVariable {
+                    id: id(2001),
+                    value_type: LogicValueType::Number,
+                    expression: json!({"op": "matrix_score", "question_id": id(1)}),
+                },
+                ComputedVariable {
+                    id: id(2002),
+                    value_type: LogicValueType::Choice,
+                    expression: json!({
+                        "op": "row_answer",
+                        "question_id": id(1),
+                        "row_id": id(501)
+                    }),
+                },
+            ],
+            rules: Vec::new(),
+            flow: None,
+            aliases: BTreeMap::from([
+                (id(501), "prep".into()),
+                (id(2001), "total".into()),
+                (id(2002), "picked".into()),
+            ]),
+        }),
+    );
+    custom.renew_ids();
+    let new_q1 = custom.questions[0].id;
+    let new_q2 = custom.questions[1].id;
+    let QuestionKind::MatrixSingle { rows, columns } = &custom.questions[0].kind else {
+        panic!("首题必须是矩阵题");
+    };
+    let mut renewed_session = FlowSession::new(&custom).unwrap();
+    renewed_session
+        .dispatch(FlowEvent::Change {
+            question_id: new_q1,
+            value: json!({rows[0].id.to_string(): columns[1].id.to_string()}),
+        })
+        .unwrap();
+    assert_eq!(
+        renewed_session.snapshot().rendered_titles[&new_q2],
+        "准备=非常满意，变量=非常满意"
+    );
+    renewed_session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(
+        renewed_session.snapshot().rendered_end_message,
+        Some("总分 5，评价 非常满意")
+    );
+
+    // 矩阵子行插值同样遵守单字段 FIELD_BYTES（128 KiB）展开预算：
+    // 列标题 200 个四字节标量 = 800 字节；163 次展开 130_400 字节通过，164 次 131_200 字节超限。
+    let long_col = "😀".repeat(200);
+    let mut budget_doc = 文档(
+        vec![Question {
+            id: id(1),
+            title: "长列矩阵".into(),
+            description: String::new(),
+            required: false,
+            kind: QuestionKind::MatrixSingle {
+                rows: vec![MatrixRow {
+                    id: id(501),
+                    label: "行".into(),
+                }],
+                columns: vec![
+                    MatrixColumn {
+                        id: id(601),
+                        label: long_col,
+                        score: 1,
+                    },
+                    MatrixColumn {
+                        id: id(602),
+                        label: "短".into(),
+                        score: 2,
+                    },
+                ],
+            },
+        }],
+        &"{{r}}".repeat(163),
+        Some(DocumentLogic {
+            dsl_version: 版本(),
+            semantics_version: 版本(),
+            variables: Vec::new(),
+            rules: Vec::new(),
+            flow: None,
+            aliases: BTreeMap::from([(id(501), "r".into())]),
+        }),
+    );
+    let submit = || {
+        vec![Answer {
+            question_id: id(1),
+            value: json!({id(501).to_string(): id(601).to_string()}),
+        }]
+    };
+    let ok = crate::domain::FlowEvaluator::new(&budget_doc)
+        .unwrap()
+        .evaluate_answers(submit())
+        .unwrap();
+    assert_eq!(ok.end_message.unwrap().len(), 130_400);
+
+    budget_doc.thank_you.push_str("{{r}}");
+    let err = crate::domain::FlowEvaluator::new(&budget_doc)
+        .unwrap()
+        .evaluate_answers(submit())
+        .unwrap_err();
+    assert_eq!(err.code, LogicErrorCode::LimitExceeded);
+    assert_eq!(err.path, "$.thank_you");
 }

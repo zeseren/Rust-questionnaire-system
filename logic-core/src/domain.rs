@@ -35,6 +35,12 @@ pub use crate::piping::{piping_can_be_empty, rewrite_piping_aliases};
 pub const MAX_QUESTIONS: usize = 100;
 /// 每道选择题最多允许的选项数。
 pub const MAX_CHOICES: usize = 50;
+/// 每道矩阵题最多允许的子问题行数。
+pub const MAX_MATRIX_ROWS: usize = 20;
+/// 每道矩阵题最多允许的量表等级列数。
+pub const MAX_MATRIX_COLUMNS: usize = 10;
+/// 矩阵量表列分值的绝对值上限（闭区间 -10_000..=10_000）。
+pub const MAX_MATRIX_SCORE: i32 = 10_000;
 /// 调查说明与收集目的最多允许的 Unicode 标量值数。
 pub const MAX_TEXT_LENGTH: usize = 5000;
 /// 草稿与发布版本的单行文本答案最多允许的 Unicode 标量值数。
@@ -50,6 +56,10 @@ const MAX_DOCUMENT_TITLE_LENGTH: usize = 200;
 const MAX_QUESTION_TITLE_LENGTH: usize = 500;
 /// 单个选项显示文字的 Unicode 标量值上限。
 const MAX_CHOICE_LABEL_LENGTH: usize = 500;
+/// 矩阵子问题行标题的 Unicode 标量值上限。
+const MAX_MATRIX_ROW_LABEL_LENGTH: usize = 500;
+/// 矩阵量表列标题的 Unicode 标量值上限。
+const MAX_MATRIX_COLUMN_LABEL_LENGTH: usize = 200;
 /// 提交结束语与结束节点自定义文案的 Unicode 标量值上限。
 pub(crate) const MAX_THANK_YOU_LENGTH: usize = 1000;
 /// 评分端点说明的 Unicode 标量值上限。
@@ -165,7 +175,7 @@ impl<'de> Deserialize<'de> for Question {
     }
 }
 
-/// 六种题型的配置；JSON 使用 `type` 字段和 `snake_case` 题型名区分。
+/// 七种题型的配置；JSON 使用 `type` 字段和 `snake_case` 题型名区分。
 /// 除 `type` 外只接受所选题型自己的配置项，未知字段直接拒绝。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -214,6 +224,13 @@ pub enum QuestionKind {
         /// 最高分说明，最多 100 个 Unicode 标量值，可以留空。
         max_label: String,
     },
+    /// 矩阵单选 / 李克特量表题：答案是以 `row.id` 为键、`column.id` 为值的 JSON 对象。
+    MatrixSingle {
+        /// 按显示顺序排列的子问题行；发布时至少 1 行，最多 20 行。
+        rows: Vec<MatrixRow>,
+        /// 按显示顺序排列的量表等级列；发布时至少 2 列，最多 10 列。
+        columns: Vec<MatrixColumn>,
+    },
 }
 
 impl QuestionKind {
@@ -225,7 +242,8 @@ impl QuestionKind {
             Self::Text { .. }
             | Self::Textarea { .. }
             | Self::Number { .. }
-            | Self::Rating { .. } => None,
+            | Self::Rating { .. }
+            | Self::MatrixSingle { .. } => None,
         }
     }
 
@@ -236,7 +254,8 @@ impl QuestionKind {
             Self::Text { .. }
             | Self::Textarea { .. }
             | Self::Number { .. }
-            | Self::Rating { .. } => None,
+            | Self::Rating { .. }
+            | Self::MatrixSingle { .. } => None,
         }
     }
 }
@@ -250,6 +269,30 @@ pub struct Choice {
     pub id: Uuid,
     /// 显示文字，最多 500 个 Unicode 标量值；发布时不能为空白。
     pub label: String,
+}
+
+/// 矩阵题的一个子问题行；身份在整份问卷内全局唯一。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixRow {
+    /// 在整份问卷中唯一且非空的稳定子行 ID。
+    #[serde(deserialize_with = "crate::identity::deserialize")]
+    pub id: Uuid,
+    /// 子问题题干，最多 500 个 Unicode 标量值；发布时不能为空白。
+    pub label: String,
+}
+
+/// 矩阵题的一个量表列（含李克特整数分值）；身份在整份问卷内全局唯一。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixColumn {
+    /// 在整份问卷中唯一且非空的稳定量表列 ID。
+    #[serde(deserialize_with = "crate::identity::deserialize")]
+    pub id: Uuid,
+    /// 列标题（如“非常同意”），最多 200 个 Unicode 标量值；发布时不能为空白。
+    pub label: String,
+    /// 李克特量表权重分值（闭区间 -10_000..=10_000），用于统计均值对比与 DSL 算分。
+    pub score: i32,
 }
 
 /// 提交的单题答案；使用数组接收，避免 JSON 对象提前覆盖重复题目。
@@ -387,17 +430,21 @@ impl Document {
             .at("$.questions"));
         }
 
-        // 选项总数可一次性算出，避免校验期间为集合反复扩容。
-        let option_capacity = self
+        // 整卷身份总数（题目 + 选项 + 矩阵行 + 矩阵列）可一次性算出，避免校验期间反复扩容。
+        let identity_capacity: usize = self
             .questions
             .iter()
-            .map(|question| question.kind.options().map_or(0, <[Choice]>::len))
+            .map(|question| match &question.kind {
+                QuestionKind::SingleChoice { options }
+                | QuestionKind::MultipleChoice { options, .. } => 1 + options.len(),
+                QuestionKind::MatrixSingle { rows, columns } => 1 + rows.len() + columns.len(),
+                _ => 1,
+            })
             .sum();
-        let mut question_ids = HashSet::with_capacity(self.questions.len());
-        let mut option_ids = HashSet::with_capacity(option_capacity);
+        let mut identities = HashSet::with_capacity(identity_capacity);
         for (question_index, question) in self.questions.iter().enumerate() {
             let id = Some(question.id);
-            if question.id.is_nil() || !question_ids.insert(question.id) {
+            if question.id.is_nil() || !identities.insert(question.id) {
                 return Err(InputError::new(
                     LogicErrorCode::InvalidReference,
                     id,
@@ -419,7 +466,7 @@ impl Document {
                     .at("$.questions"));
                 }
                 for (option_index, option) in options.iter().enumerate() {
-                    if option.id.is_nil() || !option_ids.insert(option.id) {
+                    if option.id.is_nil() || !identities.insert(option.id) {
                         return Err(InputError::new(
                             LogicErrorCode::InvalidReference,
                             id,
@@ -509,6 +556,82 @@ impl Document {
                         .map_err(|error| {
                             error.at(format!("$.questions[{question_index}].max_label"))
                         })?;
+                }
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    if rows.len() > MAX_MATRIX_ROWS {
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
+                            id,
+                            format!("每道矩阵题最多允许 {MAX_MATRIX_ROWS} 个子行"),
+                        )
+                        .at(format!("$.questions[{question_index}].rows")));
+                    }
+                    if columns.len() > MAX_MATRIX_COLUMNS {
+                        return Err(InputError::new(
+                            LogicErrorCode::LimitExceeded,
+                            id,
+                            format!("每道矩阵题最多允许 {MAX_MATRIX_COLUMNS} 个量表列"),
+                        )
+                        .at(format!("$.questions[{question_index}].columns")));
+                    }
+                    for (row_index, row) in rows.iter().enumerate() {
+                        if row.id.is_nil() || !identities.insert(row.id) {
+                            return Err(InputError::new(
+                                LogicErrorCode::InvalidReference,
+                                id,
+                                "矩阵子行 ID 不能为空或在问卷中重复",
+                            )
+                            .at(format!(
+                                "$.questions[{question_index}].rows[{row_index}].id"
+                            )));
+                        }
+                        check_input_length(
+                            &row.label,
+                            MAX_MATRIX_ROW_LABEL_LENGTH,
+                            id,
+                            "矩阵子行标题",
+                        )
+                        .map_err(|error| {
+                            error.at(format!(
+                                "$.questions[{question_index}].rows[{row_index}].label"
+                            ))
+                        })?;
+                    }
+                    for (column_index, column) in columns.iter().enumerate() {
+                        if column.id.is_nil() || !identities.insert(column.id) {
+                            return Err(InputError::new(
+                                LogicErrorCode::InvalidReference,
+                                id,
+                                "矩阵列 ID 不能为空或在问卷中重复",
+                            )
+                            .at(format!(
+                                "$.questions[{question_index}].columns[{column_index}].id"
+                            )));
+                        }
+                        check_input_length(
+                            &column.label,
+                            MAX_MATRIX_COLUMN_LABEL_LENGTH,
+                            id,
+                            "矩阵列标题",
+                        )
+                        .map_err(|error| {
+                            error.at(format!(
+                                "$.questions[{question_index}].columns[{column_index}].label"
+                            ))
+                        })?;
+                        if !(-MAX_MATRIX_SCORE..=MAX_MATRIX_SCORE).contains(&column.score) {
+                            return Err(InputError::new(
+                                LogicErrorCode::LimitExceeded,
+                                id,
+                                format!(
+                                    "矩阵列分值必须在 -{MAX_MATRIX_SCORE} 到 {MAX_MATRIX_SCORE} 之间"
+                                ),
+                            )
+                            .at(format!(
+                                "$.questions[{question_index}].columns[{column_index}].score"
+                            )));
+                        }
+                    }
                 }
                 QuestionKind::SingleChoice { .. } => {}
             }
@@ -615,31 +738,62 @@ impl Document {
                         return Err(ValidationError::new(id, "最高分不能小于最低分"));
                     }
                 }
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    if rows.is_empty() {
+                        return Err(ValidationError::new(id, "矩阵题至少需要一个子行"));
+                    }
+                    if columns.len() < 2 {
+                        return Err(ValidationError::new(id, "矩阵题至少需要两个量表列"));
+                    }
+                    if rows.iter().any(|row| row.label.trim().is_empty()) {
+                        return Err(ValidationError::new(id, "发布前请填写所有矩阵子行标题"));
+                    }
+                    if columns.iter().any(|column| column.label.trim().is_empty()) {
+                        return Err(ValidationError::new(id, "发布前请填写所有矩阵列标题"));
+                    }
+                }
             }
         }
         Ok(compiled)
     }
 
-    /// 为复制出的问卷重新生成所有题目和选项的 UUIDv7，并按映射重写规则引用。
+    /// 为复制出的问卷重新生成所有题目、选项、矩阵子行与量表列的 UUIDv7，并按映射重写规则引用。
     ///
     /// 除身份外，内容、规则和显示顺序均保持不变；普通保存和排序不要调用。
     pub fn renew_ids(&mut self) {
         let mut question_ids = BTreeMap::new();
         let mut option_ids = BTreeMap::new();
+        let mut row_ids = BTreeMap::new();
         for question in &mut self.questions {
             let new_id = Uuid::now_v7();
             question_ids.insert(question.id, new_id);
             question.id = new_id;
-            if let Some(options) = question.kind.options_mut() {
-                for option in options {
-                    let new_id = Uuid::now_v7();
-                    option_ids.insert(option.id, new_id);
-                    option.id = new_id;
+            match &mut question.kind {
+                QuestionKind::SingleChoice { options }
+                | QuestionKind::MultipleChoice { options, .. } => {
+                    for option in options {
+                        let new_id = Uuid::now_v7();
+                        option_ids.insert(option.id, new_id);
+                        option.id = new_id;
+                    }
                 }
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    for row in rows {
+                        let new_id = Uuid::now_v7();
+                        row_ids.insert(row.id, new_id);
+                        row.id = new_id;
+                    }
+                    for column in columns {
+                        let new_id = Uuid::now_v7();
+                        option_ids.insert(column.id, new_id);
+                        column.id = new_id;
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(logic) = &mut self.logic {
-            logic.renew_references(&question_ids, &option_ids);
+            logic.renew_references(&question_ids, &option_ids, &row_ids);
         }
     }
 
@@ -876,7 +1030,54 @@ impl Question {
                 }
                 Ok(Some(canonical_number(number)))
             }
+            QuestionKind::MatrixSingle { rows, columns } => {
+                self.normalize_matrix_single(rows, columns, value)
+            }
         }
+    }
+
+    /// 校验矩阵单选答案的行与列归属，全空归一为 `None`，非空按子行身份排序返回。
+    fn normalize_matrix_single(
+        &self,
+        rows: &[MatrixRow],
+        columns: &[MatrixColumn],
+        value: &Value,
+    ) -> Result<Option<Value>, ValidationError> {
+        let id = Some(self.id);
+        let Value::Object(entries) = value else {
+            return Err(ValidationError::new(id, "矩阵答案必须是 JSON 对象"));
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut seen_rows = BTreeSet::new();
+        let mut selected = BTreeMap::new();
+        for (raw_row, raw_col) in entries {
+            let row_id = crate::identity::parse(raw_row)
+                .ok_or_else(|| ValidationError::new(id, "矩阵子行 ID 必须是合法的 UUID 字符串"))?;
+            if !rows.iter().any(|row| row.id == row_id) {
+                return Err(ValidationError::new(id, "矩阵子行不属于此版本的当前题目"));
+            }
+            if !seen_rows.insert(row_id) {
+                return Err(ValidationError::new(id, "矩阵答案不能包含重复子行"));
+            }
+            if raw_col.is_null() {
+                continue;
+            }
+            let column_id = parse_option_id(raw_col, self.id)?;
+            if !columns.iter().any(|column| column.id == column_id) {
+                return Err(ValidationError::new(id, "选项不属于此版本的当前题目"));
+            }
+            selected.insert(row_id, column_id);
+        }
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let mut normalized = serde_json::Map::with_capacity(selected.len());
+        for (row_id, column_id) in selected {
+            normalized.insert(row_id.to_string(), Value::String(column_id.to_string()));
+        }
+        Ok(Some(Value::Object(normalized)))
     }
 
     /// 校验多选答案的数量、归属与重复，并按选项身份排序返回。

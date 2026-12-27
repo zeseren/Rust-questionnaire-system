@@ -27,10 +27,22 @@ export function textBindingLabel(
   if (binding.category === 'node') return '流程节点'
   if (binding.category === 'question')
     return questions.find((question) => question.id === binding.id)?.title || '未命名或已删除题目'
+  if (binding.category === 'row') {
+    for (const question of questions) {
+      if (question.type !== 'matrix_single') continue
+      const row = question.rows.find((item) => item.id === binding.id)
+      if (row) return row.label || '未命名矩阵子行'
+    }
+    return '未命名或已删除矩阵子行'
+  }
   for (const question of questions) {
-    if (!('options' in question)) continue
-    const option = question.options.find((item) => item.id === binding.id)
-    if (option) return option.label || '未命名选项'
+    if ('options' in question) {
+      const option = question.options.find((item) => item.id === binding.id)
+      if (option) return option.label || '未命名选项'
+    } else if (question.type === 'matrix_single') {
+      const column = question.columns.find((item) => item.id === binding.id)
+      if (column) return column.label || '未命名矩阵列'
+    }
   }
   return '未命名或已删除选项'
 }

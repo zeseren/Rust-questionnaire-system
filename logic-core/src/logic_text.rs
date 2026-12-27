@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
 
-use crate::domain::Question;
+use crate::domain::{Question, QuestionKind};
 use crate::flow::{FlowBranch, FlowDefinition, FlowNode, FlowOutcome};
 use crate::logic::{LogicError, LogicErrorCode, LogicValueType, check_budget, error};
 use crate::logic_document::{ComputedVariable, DocumentLogic, QuestionRule};
@@ -74,6 +74,7 @@ pub(crate) const RESERVED_WORDS: &[&str] = &[
     "length",
     "let",
     "matches",
+    "matrix_score",
     "node",
     "number",
     "option",
@@ -81,6 +82,11 @@ pub(crate) const RESERVED_WORDS: &[&str] = &[
     "question",
     "required",
     "round",
+    "row",
+    "row_answer",
+    "row_answered",
+    "row_score",
+    "row_selected",
     "screen_out",
     "selected",
     "semantics",
@@ -280,6 +286,7 @@ struct Frame {
 enum Category {
     Question,
     Option,
+    Row,
     Variable,
     Node,
 }
@@ -557,7 +564,7 @@ impl<'a> Compiler<'a> {
                         json!({"op":"variable", "variable_id":binding.id})
                     }
                     Category::Option => json!({"op":"option", "option_id":binding.id}),
-                    Category::Question | Category::Node => {
+                    Category::Question | Category::Row | Category::Node => {
                         return Err(self.failure(&pair, LogicErrorCode::InvalidReference));
                     }
                 }
@@ -578,9 +585,10 @@ impl<'a> Compiler<'a> {
         let op = name.as_str();
         let arguments: Vec<_> = parts.collect();
         let arity = match op {
-            "answer" | "answered" | "number" | "length" => Some(1),
+            "answer" | "answered" | "matrix_score" | "number" | "length" => Some(1),
             "selected" | "contains_any" | "contains_all" | "coalesce" | "contains"
-            | "starts_with" | "matches" => Some(2),
+            | "starts_with" | "matches" | "row_answered" | "row_answer" | "row_score" => Some(2),
+            "row_selected" => Some(3),
             // 取整函数允许省略位数；位数范围由编译期统一核对。
             "round" | "floor" | "ceil" => {
                 if !(1..=2).contains(&arguments.len()) {
@@ -600,8 +608,25 @@ impl<'a> Compiler<'a> {
         }
         let argument = |index: usize| arguments[index].clone();
         let (value, budget) = match op {
-            "answer" | "answered" => (
+            "answer" | "answered" | "matrix_score" => (
                 json!({"op":op,"question_id":self.reference(argument(0), Category::Question)?}),
+                Budget::LEAF,
+            ),
+            "row_answered" | "row_answer" | "row_score" => (
+                json!({
+                    "op":op,
+                    "question_id":self.reference(argument(0), Category::Question)?,
+                    "row_id":self.reference(argument(1), Category::Row)?
+                }),
+                Budget::LEAF,
+            ),
+            "row_selected" => (
+                json!({
+                    "op":op,
+                    "question_id":self.reference(argument(0), Category::Question)?,
+                    "row_id":self.reference(argument(1), Category::Row)?,
+                    "option_id":self.reference(argument(2), Category::Option)?
+                }),
                 Budget::LEAF,
             ),
             "number" => {
@@ -744,6 +769,7 @@ impl<'a> Compiler<'a> {
                     let category = match category.as_str() {
                         "question" => Category::Question,
                         "option" => Category::Option,
+                        "row" => Category::Row,
                         "variable" => Category::Variable,
                         _ => Category::Node,
                     };
@@ -950,19 +976,28 @@ impl<'a> Compiler<'a> {
         Ok((declarations, logic))
     }
 
-    /// 按源码顺序校验每个别名都绑定到文档中真实存在的题目、选项、变量或流程节点。
+    /// 按源码顺序校验每个别名都绑定到文档中真实存在的题目、选项、矩阵子行、变量或流程节点。
     fn validate_bindings(
         &self,
         questions: &[Question],
         definitions: &BTreeSet<Uuid>,
     ) -> Result<(), LogicTextError> {
-        // 预先索引题目与选项身份，绑定校验从逐项扫描降为集合查找。
+        // 预先索引题目、选项（含矩阵列）与矩阵子行身份，绑定校验从逐项扫描降为集合查找。
         let mut question_ids = BTreeSet::new();
         let mut option_ids = BTreeSet::new();
+        let mut row_ids = BTreeSet::new();
         for question in questions {
             question_ids.insert(question.id);
-            if let Some(options) = question.kind.options() {
-                option_ids.extend(options.iter().map(|option| option.id));
+            match &question.kind {
+                QuestionKind::SingleChoice { options }
+                | QuestionKind::MultipleChoice { options, .. } => {
+                    option_ids.extend(options.iter().map(|option| option.id));
+                }
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    row_ids.extend(rows.iter().map(|row| row.id));
+                    option_ids.extend(columns.iter().map(|column| column.id));
+                }
+                _ => {}
             }
         }
         // 源码顺序与别名排序无关；第一条非法绑定决定诊断位置。
@@ -971,6 +1006,7 @@ impl<'a> Compiler<'a> {
             let valid = match binding.category {
                 Category::Question => question_ids.contains(&binding.id),
                 Category::Option => option_ids.contains(&binding.id),
+                Category::Row => row_ids.contains(&binding.id),
                 _ => definitions.contains(&binding.id),
             };
             if !valid {
@@ -1058,7 +1094,7 @@ pub fn parse_logic_text(
 /// 文本文档中的一条别名绑定，供右侧速查栏展示。
 #[derive(Debug, Serialize)]
 pub struct LogicTextBinding {
-    /// 绑定类别：`question` / `option` / `variable` / `node`。
+    /// 绑定类别：`question` / `option` / `row` / `variable` / `node`。
     pub category: &'static str,
     /// 源码中的别名。
     pub alias: String,
@@ -1174,6 +1210,7 @@ fn scan_bindings(source: &str) -> Vec<LogicTextBinding> {
         let category = match category {
             "question" => "question",
             "option" => "option",
+            "row" => "row",
             "variable" => "variable",
             "node" => "node",
             _ => continue,
@@ -1258,6 +1295,7 @@ fn read_string(source: &str, index: usize) -> Option<(&str, usize)> {
 enum DefaultAlias {
     Question(usize),
     Option(usize, usize),
+    Row(usize, usize),
     Variable(usize),
     Node(usize),
 }
@@ -1267,43 +1305,88 @@ impl DefaultAlias {
         match self {
             Self::Question(index) => format!("q{index}"),
             Self::Option(index, order) => format!("q{index}_o{order}"),
+            Self::Row(index, order) => format!("q{index}_r{order}"),
             Self::Variable(index) => format!("v{index}"),
             Self::Node(index) => format!("n{index}"),
         }
     }
 }
 
+/// 绑定目标的实体类别；矩阵子行额外携带所属题目身份供插值使用。
+#[derive(Clone, Copy)]
+enum TargetKind {
+    Question,
+    Option,
+    Row { question_id: Uuid },
+    Variable,
+    Node,
+}
+
+impl TargetKind {
+    const fn category(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Option => "option",
+            Self::Row { .. } => "row",
+            Self::Variable => "variable",
+            Self::Node => "node",
+        }
+    }
+}
+
 /// 文本绑定目标：类别、身份与默认别名位置。
 struct BindingTarget {
-    category: &'static str,
+    kind: TargetKind,
     id: Uuid,
     default: DefaultAlias,
 }
 
-/// 按格式化器的绑定顺序枚举题目、选项、变量与流程节点。
+/// 按格式化器的绑定顺序枚举题目、选项、矩阵子行、矩阵列、变量与流程节点。
 ///
 /// 解析端据此判断 `bind` 别名是否偏离默认名；两端共用同一顺序与命名规则。
 fn binding_targets(logic: &DocumentLogic, questions: &[Question]) -> Vec<BindingTarget> {
     let mut targets = Vec::new();
     for (index, question) in questions.iter().enumerate() {
         targets.push(BindingTarget {
-            category: "question",
+            kind: TargetKind::Question,
             id: question.id,
             default: DefaultAlias::Question(index + 1),
         });
-        if let Some(options) = question.kind.options() {
-            for (order, option) in options.iter().enumerate() {
-                targets.push(BindingTarget {
-                    category: "option",
-                    id: option.id,
-                    default: DefaultAlias::Option(index + 1, order + 1),
-                });
+        match &question.kind {
+            QuestionKind::SingleChoice { options }
+            | QuestionKind::MultipleChoice { options, .. } => {
+                for (order, option) in options.iter().enumerate() {
+                    targets.push(BindingTarget {
+                        kind: TargetKind::Option,
+                        id: option.id,
+                        default: DefaultAlias::Option(index + 1, order + 1),
+                    });
+                }
             }
+            QuestionKind::MatrixSingle { rows, columns } => {
+                for (order, row) in rows.iter().enumerate() {
+                    targets.push(BindingTarget {
+                        kind: TargetKind::Row {
+                            question_id: question.id,
+                        },
+                        id: row.id,
+                        default: DefaultAlias::Row(index + 1, order + 1),
+                    });
+                }
+                for (order, column) in columns.iter().enumerate() {
+                    targets.push(BindingTarget {
+                        kind: TargetKind::Option,
+                        id: column.id,
+                        default: DefaultAlias::Option(index + 1, order + 1),
+                    });
+                }
+            }
+            _ => {}
         }
     }
     for (index, variable) in logic.variables.iter().enumerate() {
         targets.push(BindingTarget {
-            category: "variable",
+            kind: TargetKind::Variable,
             id: variable.id,
             default: DefaultAlias::Variable(index + 1),
         });
@@ -1311,7 +1394,7 @@ fn binding_targets(logic: &DocumentLogic, questions: &[Question]) -> Vec<Binding
     if let Some(flow) = &logic.flow {
         for (index, node) in flow.nodes.iter().enumerate() {
             targets.push(BindingTarget {
-                category: "node",
+                kind: TargetKind::Node,
                 id: node.id(),
                 default: DefaultAlias::Node(index + 1),
             });
@@ -1322,7 +1405,7 @@ fn binding_targets(logic: &DocumentLogic, questions: &[Question]) -> Vec<Binding
 
 /// 默认名被自定义别名占用时追加 `_2`、`_3`…，直到得到未占用的别名。
 ///
-/// 默认名形如 `q1`、`q1_o1`、`v1`、`n1`，加后缀后不会与其它默认名相撞，
+/// 默认名形如 `q1`、`q1_o1`、`q1_r1`、`v1`、`n1`，加后缀后不会与其它默认名相撞，
 /// 因此只需避开自定义别名。
 fn unique_alias(base: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&base) {
@@ -1338,6 +1421,7 @@ fn unique_alias(base: String, taken: impl Fn(&str) -> bool) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedAlias {
     Question(Uuid),
+    Row { question_id: Uuid, row_id: Uuid },
     Variable(Uuid),
     Option(Uuid),
     Node(Uuid),
@@ -1346,7 +1430,7 @@ pub(crate) enum ResolvedAlias {
 /// 解析文档内全部生效别名（别名字符串 → 实体类别与稳定身份）。
 ///
 /// 若文档配置了 `logic`，沿用 `assign_aliases` 的完整映射（自定义别名优先，默认名冲突追加后缀）；
-/// 若未配置 `logic`，按题目与选项顺序生成默认位置名（`q1..qN`、`q1_o1..`）。
+/// 若未配置 `logic`，按题目、选项、矩阵子行与矩阵列顺序生成默认位置名（`q1..qN`、`q1_r1..`、`q1_o1..`）。
 pub(crate) fn resolve_document_aliases(
     logic: Option<&DocumentLogic>,
     questions: &[Question],
@@ -1358,11 +1442,15 @@ pub(crate) fn resolve_document_aliases(
             let aliases = assign_aliases(logic, &targets)?;
             for target in &targets {
                 let name = aliases[&target.id].clone();
-                let entry = match target.category {
-                    "question" => ResolvedAlias::Question(target.id),
-                    "option" => ResolvedAlias::Option(target.id),
-                    "variable" => ResolvedAlias::Variable(target.id),
-                    _ => ResolvedAlias::Node(target.id),
+                let entry = match target.kind {
+                    TargetKind::Question => ResolvedAlias::Question(target.id),
+                    TargetKind::Option => ResolvedAlias::Option(target.id),
+                    TargetKind::Row { question_id } => ResolvedAlias::Row {
+                        question_id,
+                        row_id: target.id,
+                    },
+                    TargetKind::Variable => ResolvedAlias::Variable(target.id),
+                    TargetKind::Node => ResolvedAlias::Node(target.id),
                 };
                 resolved.insert(name, entry);
             }
@@ -1373,13 +1461,34 @@ pub(crate) fn resolve_document_aliases(
                     DefaultAlias::Question(index + 1).name(),
                     ResolvedAlias::Question(question.id),
                 );
-                if let Some(options) = question.kind.options() {
-                    for (order, option) in options.iter().enumerate() {
-                        resolved.insert(
-                            DefaultAlias::Option(index + 1, order + 1).name(),
-                            ResolvedAlias::Option(option.id),
-                        );
+                match &question.kind {
+                    QuestionKind::SingleChoice { options }
+                    | QuestionKind::MultipleChoice { options, .. } => {
+                        for (order, option) in options.iter().enumerate() {
+                            resolved.insert(
+                                DefaultAlias::Option(index + 1, order + 1).name(),
+                                ResolvedAlias::Option(option.id),
+                            );
+                        }
                     }
+                    QuestionKind::MatrixSingle { rows, columns } => {
+                        for (order, row) in rows.iter().enumerate() {
+                            resolved.insert(
+                                DefaultAlias::Row(index + 1, order + 1).name(),
+                                ResolvedAlias::Row {
+                                    question_id: question.id,
+                                    row_id: row.id,
+                                },
+                            );
+                        }
+                        for (order, column) in columns.iter().enumerate() {
+                            resolved.insert(
+                                DefaultAlias::Option(index + 1, order + 1).name(),
+                                ResolvedAlias::Option(column.id),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1595,9 +1704,21 @@ fn write_expression(
             let quoted = serde_json::to_string(text("value")?).map_err(|_| invalid_syntax())?;
             output.push_str(&quoted);
         }
-        "answer" | "answered" => {
+        "answer" | "answered" | "matrix_score" => {
             let question = reference(aliases, field("question_id")?)?;
             write!(output, "{op}({question})").expect("写入 String 不会失败");
+        }
+        "row_answered" | "row_answer" | "row_score" => {
+            let question = reference(aliases, field("question_id")?)?;
+            let row = reference(aliases, field("row_id")?)?;
+            write!(output, "{op}({question}, {row})").expect("写入 String 不会失败");
+        }
+        "row_selected" => {
+            let question = reference(aliases, field("question_id")?)?;
+            let row = reference(aliases, field("row_id")?)?;
+            let option = reference(aliases, field("option_id")?)?;
+            write!(output, "row_selected({question}, {row}, {option})")
+                .expect("写入 String 不会失败");
         }
         "variable" => {
             output.push_str(reference(aliases, field("variable_id")?)?);
@@ -1728,7 +1849,7 @@ pub fn format_logic_text(
     let aliases = assign_aliases(logic, &targets)?;
     let mut formatter = Formatter::new(&logic.dsl_version, &logic.semantics_version, aliases);
     for target in &targets {
-        formatter.bind(target.category, target.id)?;
+        formatter.bind(target.kind.category(), target.id)?;
     }
     // 绑定与定义之间、以及输出末尾各保留一个空行，对应原实现的 `lines.join("\n")`。
     formatter.output.push('\n');

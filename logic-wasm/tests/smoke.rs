@@ -369,3 +369,54 @@ fn compile_document_capacity_boundaries_keep_limit_exceeded_and_field_paths() {
     assert_eq!(error["path"], "$.questions", "{error}");
     assert!(error["question_id"].is_null(), "{error}");
 }
+
+/// 矩阵量表文档穿透_wasm_编译巡检行绑定与容量超限路径信封
+#[test]
+fn matrix_document_passes_through_wasm_compile_inspect_row_bindings_and_limit_paths() {
+    let matrix = support::flow_document("matrix");
+    let questions = matrix["questions"].to_string();
+    let logic = matrix["logic"].to_string();
+
+    // 1. 完整矩阵文档编译成功并返回 2 个变量拓扑序。
+    let compiled = ok_envelope(&logic_wasm::compile_document(&matrix.to_string()));
+    assert_eq!(compiled["variable_order"].as_array().unwrap().len(), 2);
+
+    // 2. 格式化与巡检保留 row 类别绑定并无诊断错误。
+    let formatted = ok_envelope(&logic_wasm::format_logic_text(&logic, &questions));
+    let text = formatted.as_str().expect("格式化必须返回字符串");
+    assert!(
+        text.contains("bind row q1_r1 = \"00000000-0000-4000-8000-000000000501\";"),
+        "{text}"
+    );
+    let inspected = ok_envelope(&logic_wasm::inspect_logic_text(text, &questions));
+    assert!(inspected["error"].is_null(), "{inspected}");
+    let row_bindings: Vec<&Value> = inspected["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["category"] == "row")
+        .collect();
+    assert_eq!(row_bindings.len(), 4, "{inspected}");
+
+    // 3. 矩阵分值超限与行数超限经 compile_document 精确返回 limit_exceeded 与字段路径。
+    let mut bad_score = matrix.clone();
+    bad_score["questions"][0]["columns"][0]["score"] = json!(10_001);
+    let err = domain_envelope(&logic_wasm::compile_document(&bad_score.to_string()));
+    assert_eq!(err["code"], "limit_exceeded", "{err}");
+    assert_eq!(err["path"], "$.questions[0].columns[0].score", "{err}");
+    assert_eq!(err["question_id"], matrix["questions"][0]["id"], "{err}");
+
+    let mut over_rows = matrix;
+    over_rows["questions"][0]["rows"] = json!(
+        (0..21)
+            .map(|i| json!({
+                "id": format!("00000000-0000-4000-8000-{:012}", 5000 + i),
+                "label": format!("子行 {}", i + 1),
+            }))
+            .collect::<Vec<_>>()
+    );
+    let err = domain_envelope(&logic_wasm::compile_document(&over_rows.to_string()));
+    assert_eq!(err["code"], "limit_exceeded", "{err}");
+    assert_eq!(err["path"], "$.questions[0].rows", "{err}");
+    assert_eq!(err["question_id"], over_rows["questions"][0]["id"], "{err}");
+}

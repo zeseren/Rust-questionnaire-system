@@ -3,7 +3,10 @@
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
 
-use crate::domain::{Document, Question, QuestionKind, ValidationError, check_input_length};
+use crate::domain::{
+    Document, MAX_MATRIX_COLUMNS, MAX_MATRIX_ROWS, MAX_MATRIX_SCORE, MatrixColumn, MatrixRow,
+    Question, QuestionKind, ValidationError, check_input_length,
+};
 use crate::tests::support::{id, 数字题, 选项};
 
 fn 问卷(questions: Vec<Question>) -> Document {
@@ -311,4 +314,317 @@ fn rating_answer_must_be_integer_within_range() {
         非数字.message,
         "答案必须是有限的 JSON 数字（例如 3 或 -1.5）"
     );
+}
+
+/// 矩阵单选草稿与发布校验覆盖容量边界分值范围与整卷全局身份唯一性
+#[test]
+fn matrix_single_draft_and_publish_validation_enforce_bounds_and_global_identity_uniqueness() {
+    let make_rows = |count: usize, base: u128| {
+        (0..count)
+            .map(|i| MatrixRow {
+                id: id(base + i as u128),
+                label: format!("子项 {}", i + 1),
+            })
+            .collect::<Vec<_>>()
+    };
+    let make_cols = |count: usize, base: u128| {
+        (0..count)
+            .map(|i| MatrixColumn {
+                id: id(base + i as u128),
+                label: format!("等级 {}", i + 1),
+                score: i as i32 + 1,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 恰好达到 20 行 × 10 列与 ±10_000 分值边界均通过草稿与发布校验。
+    let mut boundary_cols = make_cols(MAX_MATRIX_COLUMNS, 200);
+    boundary_cols[0].score = -MAX_MATRIX_SCORE;
+    boundary_cols[1].score = MAX_MATRIX_SCORE;
+    let mut boundary_doc = Document {
+        title: "矩阵问卷".into(),
+        purpose: "教学评价".into(),
+        questions: vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(MAX_MATRIX_ROWS, 100),
+                columns: boundary_cols,
+            },
+        )],
+        ..Document::default()
+    };
+    boundary_doc
+        .validate_draft()
+        .expect("矩阵容量与分值边界应通过草稿校验");
+    boundary_doc
+        .validate_publish()
+        .expect("矩阵容量与分值边界应通过发布校验");
+
+    // 超过 20 行或 10 列在草稿期即拦截。
+    let over_rows = 问卷(vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: make_rows(MAX_MATRIX_ROWS + 1, 100),
+            columns: make_cols(2, 200),
+        },
+    )]);
+    assert_eq!(
+        over_rows.validate_draft().unwrap_err().message,
+        format!("每道矩阵题最多允许 {MAX_MATRIX_ROWS} 个子行")
+    );
+    let over_cols = 问卷(vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: make_rows(1, 100),
+            columns: make_cols(MAX_MATRIX_COLUMNS + 1, 200),
+        },
+    )]);
+    assert_eq!(
+        over_cols.validate_draft().unwrap_err().message,
+        format!("每道矩阵题最多允许 {MAX_MATRIX_COLUMNS} 个量表列")
+    );
+
+    // 列分值越界与标签超长/含空字符在草稿期即拦截。
+    for bad_score in [MAX_MATRIX_SCORE + 1, -MAX_MATRIX_SCORE - 1, i32::MIN] {
+        let mut cols = make_cols(2, 200);
+        cols[0].score = bad_score;
+        let doc = 问卷(vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(1, 100),
+                columns: cols,
+            },
+        )]);
+        assert_eq!(
+            doc.validate_draft().unwrap_err().message,
+            format!("矩阵列分值必须在 -{MAX_MATRIX_SCORE} 到 {MAX_MATRIX_SCORE} 之间")
+        );
+    }
+
+    let mut long_row = make_rows(1, 100);
+    long_row[0].label = "行".repeat(501);
+    assert_eq!(
+        问卷(vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: long_row,
+                columns: make_cols(2, 200),
+            },
+        )])
+        .validate_draft()
+        .unwrap_err()
+        .message,
+        "矩阵子行标题最多允许 500 个 Unicode 字符"
+    );
+
+    let mut long_col = make_cols(2, 200);
+    long_col[0].label = "列".repeat(201);
+    assert_eq!(
+        问卷(vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(1, 100),
+                columns: long_col,
+            },
+        )])
+        .validate_draft()
+        .unwrap_err()
+        .message,
+        "矩阵列标题最多允许 200 个 Unicode 字符"
+    );
+
+    let mut nul_col = make_cols(2, 200);
+    nul_col[0].label = "非\0法".into();
+    assert_eq!(
+        问卷(vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(1, 100),
+                columns: nul_col,
+            },
+        )])
+        .validate_draft()
+        .unwrap_err()
+        .message,
+        "矩阵列标题不能包含 U+0000 空字符"
+    );
+
+    // 矩阵行/列身份不得与题目、选择题选项或彼此重复，也不得为 Nil。
+    let mut row_col_collision = make_cols(2, 200);
+    row_col_collision[0].id = id(100);
+    assert_eq!(
+        问卷(vec![题目(
+            1,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(1, 100),
+                columns: row_col_collision,
+            },
+        )])
+        .validate_draft()
+        .unwrap_err()
+        .message,
+        "矩阵列 ID 不能为空或在问卷中重复"
+    );
+    let option_row_collision = 问卷(vec![
+        题目(
+            1,
+            QuestionKind::SingleChoice {
+                options: vec![选项(100), 选项(101)],
+            },
+        ),
+        题目(
+            2,
+            QuestionKind::MatrixSingle {
+                rows: make_rows(1, 100),
+                columns: make_cols(2, 200),
+            },
+        ),
+    ]);
+    assert_eq!(
+        option_row_collision.validate_draft().unwrap_err().message,
+        "矩阵子行 ID 不能为空或在问卷中重复"
+    );
+
+    // 发布期要求至少 1 行、至少 2 列且所有行列标题非纯空白。
+    boundary_doc.questions = vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: Vec::new(),
+            columns: make_cols(2, 200),
+        },
+    )];
+    boundary_doc.validate_draft().expect("草稿允许暂空矩阵行");
+    assert_eq!(
+        boundary_doc.validate_publish().unwrap_err().message,
+        "矩阵题至少需要一个子行"
+    );
+
+    boundary_doc.questions = vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: make_rows(1, 100),
+            columns: make_cols(1, 200),
+        },
+    )];
+    assert_eq!(
+        boundary_doc.validate_publish().unwrap_err().message,
+        "矩阵题至少需要两个量表列"
+    );
+
+    let mut blank_row = make_rows(1, 100);
+    blank_row[0].label = " \u{3000} ".into();
+    boundary_doc.questions = vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: blank_row,
+            columns: make_cols(2, 200),
+        },
+    )];
+    assert_eq!(
+        boundary_doc.validate_publish().unwrap_err().message,
+        "发布前请填写所有矩阵子行标题"
+    );
+
+    let mut blank_col = make_cols(2, 200);
+    blank_col[1].label = "\t".into();
+    boundary_doc.questions = vec![题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: make_rows(1, 100),
+            columns: blank_col,
+        },
+    )];
+    assert_eq!(
+        boundary_doc.validate_publish().unwrap_err().message,
+        "发布前请填写所有矩阵列标题"
+    );
+}
+
+/// 矩阵单选答案规范化归一空对象与大小写并按子行排序
+#[test]
+fn matrix_single_answer_normalization_handles_empty_case_sorting_and_invalid_entries() {
+    let 题 = 题目(
+        1,
+        QuestionKind::MatrixSingle {
+            rows: vec![
+                MatrixRow {
+                    id: id(501),
+                    label: "教学准备".into(),
+                },
+                MatrixRow {
+                    id: id(502),
+                    label: "课堂互动".into(),
+                },
+            ],
+            columns: vec![
+                MatrixColumn {
+                    id: id(601),
+                    label: "不满意".into(),
+                    score: 1,
+                },
+                MatrixColumn {
+                    id: id(602),
+                    label: "非常满意".into(),
+                    score: 5,
+                },
+            ],
+        },
+    );
+
+    assert_eq!(题.normalize_answer(None).unwrap(), None);
+    assert_eq!(题.normalize_answer(Some(&Value::Null)).unwrap(), None);
+    assert_eq!(题.normalize_answer(Some(&json!({}))).unwrap(), None);
+    assert_eq!(
+        题.normalize_answer(Some(&json!({
+            id(501).to_string(): null,
+            id(502).to_string(): null
+        })))
+        .unwrap(),
+        None,
+        "全 null 值对象归一为未作答"
+    );
+
+    // 乱序且大写十六进制键/值归一为按 row.id 升序的小写标准 UUID。
+    let normalized = 题
+        .normalize_answer(Some(&json!({
+            id(502).to_string().to_uppercase(): id(601).to_string().to_uppercase(),
+            id(501).to_string(): id(602).to_string()
+        })))
+        .unwrap()
+        .expect("应返回规范化对象");
+    assert_eq!(
+        serde_json::to_string(&normalized).unwrap(),
+        format!(
+            "{{\"{}\":\"{}\",\"{}\":\"{}\"}}",
+            id(501),
+            id(602),
+            id(502),
+            id(601)
+        )
+    );
+
+    // 非对象、未知子行、未知列、非字符串列与大小写重复子行均拒绝。
+    for (值, 消息) in [
+        (json!([]), "矩阵答案必须是 JSON 对象"),
+        (
+            json!({"not-a-uuid": id(601).to_string()}),
+            "矩阵子行 ID 必须是合法的 UUID 字符串",
+        ),
+        (
+            json!({id(999).to_string(): id(601).to_string()}),
+            "矩阵子行不属于此版本的当前题目",
+        ),
+        (
+            json!({id(501).to_string(): 601}),
+            "选项 ID 必须是合法的 UUID 字符串",
+        ),
+        (
+            json!({id(501).to_string(): id(999).to_string()}),
+            "选项不属于此版本的当前题目",
+        ),
+    ] {
+        let 错误 = 题.normalize_answer(Some(&值)).unwrap_err();
+        assert_eq!(错误.question_id, Some(id(1)));
+        assert_eq!(错误.message, 消息, "{值}");
+    }
 }

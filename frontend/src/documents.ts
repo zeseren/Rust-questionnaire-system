@@ -44,6 +44,20 @@ export function newQuestion<T extends Question['type']>(type: T): QuestionOf<T> 
     case 'rating':
       question = { ...base, type, min: 1, max: 5, min_label: '很不满意', max_label: '非常满意' }
       break
+    case 'matrix_single':
+      question = {
+        ...base,
+        type,
+        rows: [
+          { id: newId(), label: '子项 1' },
+          { id: newId(), label: '子项 2' },
+        ],
+        columns: [
+          { id: newId(), label: '很不满意', score: 1 },
+          { id: newId(), label: '非常满意', score: 5 },
+        ],
+      }
+      break
     default:
       throw new Error('未知题型')
   }

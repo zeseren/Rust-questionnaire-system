@@ -14,6 +14,7 @@ export const questionNames: Record<Question['type'], string> = {
   textarea: '多行文本',
   number: '数字题',
   rating: '评分题',
+  matrix_single: '矩阵量表题',
 }
 const shanghaiDateTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',

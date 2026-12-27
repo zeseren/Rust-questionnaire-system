@@ -144,7 +144,10 @@ pub(crate) fn validate_cross_tab_questions(
                 return Err(AppError::validation("分组行题的评分跨度不能超过 20"));
             }
         }
-        QuestionKind::Number { .. } | QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
+        QuestionKind::Number { .. }
+        | QuestionKind::Text { .. }
+        | QuestionKind::Textarea { .. }
+        | QuestionKind::MatrixSingle { .. } => {
             return Err(AppError::validation(
                 "分组行题仅支持单选题、多选题或跨度不超过 20 的评分题",
             ));
@@ -159,7 +162,9 @@ pub(crate) fn validate_cross_tab_questions(
                 return Err(AppError::validation("统计列题的评分跨度不能超过 20"));
             }
         }
-        QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
+        QuestionKind::Text { .. }
+        | QuestionKind::Textarea { .. }
+        | QuestionKind::MatrixSingle { .. } => {
             return Err(AppError::validation(
                 "统计列题仅支持单选题、多选题、跨度不超过 20 的评分题或数字题",
             ));
@@ -176,6 +181,7 @@ fn question_meta(question: &Question) -> CrossTabQuestionMeta {
         QuestionKind::Textarea { .. } => ("textarea", false),
         QuestionKind::Number { .. } => ("number", false),
         QuestionKind::Rating { .. } => ("rating", false),
+        QuestionKind::MatrixSingle { .. } => ("matrix_single", false),
     };
     CrossTabQuestionMeta {
         question_id: question.id,
@@ -225,6 +231,9 @@ impl AxisSpec {
             QuestionKind::Number { .. } => Ok(Self::NumericOnly),
             QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
                 Err(AppError::validation("文本题不支持交叉列联分析"))
+            }
+            QuestionKind::MatrixSingle { .. } => {
+                Err(AppError::validation("矩阵题交叉分析需指定具体子行"))
             }
         }
     }

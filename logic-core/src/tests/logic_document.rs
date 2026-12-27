@@ -105,7 +105,8 @@ fn rewrite_covers_all_expression_reference_paths_and_keeps_unmapped_identities()
             {"op": "answer", "question_id": id(999).to_string()},
         ],
     });
-    rewrite(&mut expression, &questions, &options, &variables);
+    let rows = BTreeMap::from([(id(501), id(601))]);
+    rewrite(&mut expression, &questions, &options, &rows, &variables);
     let items = expression["expressions"]
         .as_array()
         .expect("表达式数组应保留");
@@ -341,6 +342,7 @@ fn resigning_identity_rewrites_alias_keys_with_entities() {
     logic.renew_references(
         &BTreeMap::from([(旧题目, 新题目)]),
         &BTreeMap::from([(旧选项, 新选项)]),
+        &BTreeMap::new(),
     );
 
     let 新变量 = logic.variables[0].id;

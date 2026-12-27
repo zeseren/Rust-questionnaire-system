@@ -128,7 +128,7 @@ export function parseLogicText(source: string, questions: readonly Question[]): 
 }
 
 /** 文本 DSL 工作台的绑定类别；与 Rust `LogicTextBinding.category` 一致。 */
-export type LogicTextBindingCategory = 'question' | 'option' | 'variable' | 'node'
+export type LogicTextBindingCategory = 'question' | 'option' | 'row' | 'variable' | 'node'
 
 /** 已扫描到的合法绑定；`id` 是非零 UUID 文本。 */
 export interface LogicTextBinding {

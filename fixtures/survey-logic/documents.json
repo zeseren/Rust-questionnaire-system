@@ -284,6 +284,46 @@
           }
         }
       }
+    },
+    {
+      "name": "矩阵总分变量与自身约束规则按拓扑求值",
+      "overrides": {
+        "variables": [
+          {
+            "id": "00000000-0000-4000-8000-000000000201",
+            "value_type": "number",
+            "expression": {
+              "op": "matrix_score",
+              "question_id": "00000000-0000-4000-8000-000000000005"
+            }
+          }
+        ],
+        "rules": [
+          {
+            "question_id": "00000000-0000-4000-8000-000000000005",
+            "validate": {
+              "op": "compare",
+              "comparison": "ge",
+              "left": {"op": "variable", "variable_id": "00000000-0000-4000-8000-000000000201"},
+              "right": {"op": "number", "value": "6"}
+            }
+          }
+        ]
+      },
+      "answers_json": "{\"00000000-0000-4000-8000-000000000005\":{\"00000000-0000-4000-8000-000000000501\":\"00000000-0000-4000-8000-000000000603\",\"00000000-0000-4000-8000-000000000502\":\"00000000-0000-4000-8000-000000000602\"}}",
+      "expected": {
+        "order": ["00000000-0000-4000-8000-000000000201"],
+        "value": {
+          "variables": {"00000000-0000-4000-8000-000000000201": {"type": "number", "value": 8}},
+          "rules": {
+            "00000000-0000-4000-8000-000000000005": {
+              "visible_if": null,
+              "required_if": null,
+              "validate": {"type": "boolean", "value": true}
+            }
+          }
+        }
+      }
     }
   ],
   "piping_cases": [
@@ -340,6 +380,28 @@
       "field": "title",
       "template": "字面 \\{{ 不解析 }}",
       "expected_error": null
+    },
+    {
+      "name": "矩阵题自身题干引用自身子行报前向引用错误",
+      "question_index": 4,
+      "field": "title",
+      "template": "不能自引 {{ q5_r1 }}",
+      "expected_error": {
+        "code": "forward_reference",
+        "path": "$.questions[4].title",
+        "question_id": "00000000-0000-4000-8000-000000000005"
+      }
+    },
+    {
+      "name": "直接对矩阵整题插值报无效引用错误",
+      "question_index": 4,
+      "field": "description",
+      "template": "矩阵整题不可插值 {{ q5 }}",
+      "expected_error": {
+        "code": "invalid_reference",
+        "path": "$.questions[4].description",
+        "question_id": "00000000-0000-4000-8000-000000000005"
+      }
     }
   ]
 }

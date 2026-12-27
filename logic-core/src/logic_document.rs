@@ -7,7 +7,7 @@ use serde_json::{Number, Value, json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::domain::{MAX_QUESTIONS, Question};
+use crate::domain::{MAX_QUESTIONS, Question, QuestionKind};
 use crate::logic::{
     CompilationContext, CompiledExpression, LogicError, LogicErrorCode, LogicValue, LogicValueType,
     check_raw_budget, error,
@@ -429,15 +429,23 @@ impl DocumentLogic {
         Ok(())
     }
 
-    /// 登记题目、选项与变量身份，返回占用集合及变量声明类型。
+    /// 登记题目、选项、矩阵子行、矩阵列与变量身份，返回占用集合及变量声明类型。
     fn collect_identities(
         &self,
         questions: &[Question],
     ) -> Result<(BTreeSet<Uuid>, BTreeMap<Uuid, LogicValueType>), LogicError> {
         let mut occupied: BTreeSet<_> = questions.iter().map(|question| question.id).collect();
         for question in questions {
-            if let Some(options) = question.kind.options() {
-                occupied.extend(options.iter().map(|option| option.id));
+            match &question.kind {
+                QuestionKind::SingleChoice { options }
+                | QuestionKind::MultipleChoice { options, .. } => {
+                    occupied.extend(options.iter().map(|option| option.id));
+                }
+                QuestionKind::MatrixSingle { rows, columns } => {
+                    occupied.extend(rows.iter().map(|row| row.id));
+                    occupied.extend(columns.iter().map(|column| column.id));
+                }
+                _ => {}
             }
         }
         let mut types = BTreeMap::new();
@@ -552,6 +560,7 @@ impl DocumentLogic {
         &mut self,
         questions: &BTreeMap<Uuid, Uuid>,
         options: &BTreeMap<Uuid, Uuid>,
+        rows: &BTreeMap<Uuid, Uuid>,
     ) {
         let variables: BTreeMap<_, _> = self
             .variables
@@ -560,7 +569,13 @@ impl DocumentLogic {
             .collect();
         for variable in &mut self.variables {
             variable.id = variables[&variable.id];
-            rewrite(&mut variable.expression, questions, options, &variables);
+            rewrite(
+                &mut variable.expression,
+                questions,
+                options,
+                rows,
+                &variables,
+            );
         }
         for rule in &mut self.rules {
             if let Some(id) = questions.get(&rule.question_id) {
@@ -574,12 +589,12 @@ impl DocumentLogic {
             .into_iter()
             .flatten()
             {
-                rewrite(expression, questions, options, &variables);
+                rewrite(expression, questions, options, rows, &variables);
             }
         }
         let mut nodes = BTreeMap::new();
         if let Some(flow) = &mut self.flow {
-            nodes = flow.renew_ids(questions, options, &variables);
+            nodes = flow.renew_ids(questions, options, rows, &variables);
         }
         // 别名键随实体身份一起改写；找不到新身份的条目（已删除实体）直接丢弃。
         self.aliases = std::mem::take(&mut self.aliases)
@@ -589,6 +604,7 @@ impl DocumentLogic {
                     .get(&id)
                     .or_else(|| questions.get(&id))
                     .or_else(|| options.get(&id))
+                    .or_else(|| rows.get(&id))
                     .or_else(|| variables.get(&id))
                     .map(|next| (*next, alias))
             })
@@ -600,6 +616,7 @@ pub(crate) fn rewrite(
     expression: &mut Value,
     questions: &BTreeMap<Uuid, Uuid>,
     options: &BTreeMap<Uuid, Uuid>,
+    rows: &BTreeMap<Uuid, Uuid>,
     variables: &BTreeMap<Uuid, Uuid>,
 ) {
     let Value::Object(fields) = expression else {
@@ -608,6 +625,7 @@ pub(crate) fn rewrite(
     for (key, ids) in [
         ("question_id", questions),
         ("option_id", options),
+        ("row_id", rows),
         ("variable_id", variables),
     ] {
         if let Some(value) = fields.get_mut(key)
@@ -644,12 +662,12 @@ pub(crate) fn rewrite(
         "prefix",
     ] {
         if let Some(value) = fields.get_mut(key) {
-            rewrite(value, questions, options, variables);
+            rewrite(value, questions, options, rows, variables);
         }
     }
     if let Some(Value::Array(values)) = fields.get_mut("expressions") {
         for value in values {
-            rewrite(value, questions, options, variables);
+            rewrite(value, questions, options, rows, variables);
         }
     }
 }

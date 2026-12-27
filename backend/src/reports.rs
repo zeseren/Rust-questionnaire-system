@@ -206,7 +206,24 @@ pub(crate) struct TextResponse {
     pub(crate) value: String,
 }
 
-/// 六种题型按实际类型返回对应统计，不使用无意义的通用空字段。
+#[derive(Serialize, ToSchema)]
+pub(crate) struct MatrixColumnSummary {
+    pub(crate) option_id: Uuid,
+    pub(crate) label: String,
+    pub(crate) score: i32,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct MatrixRowStatistics {
+    pub(crate) row_id: Uuid,
+    pub(crate) label: String,
+    pub(crate) answered_count: u64,
+    pub(crate) unanswered_count: u64,
+    pub(crate) options: Vec<OptionFrequency>,
+    pub(crate) mean: Option<f64>,
+}
+
+/// 七种题型按实际类型返回对应统计，不使用无意义的通用空字段。
 ///
 /// 文本答案正文不随统计返回，改用按题目分页的文本答案接口读取。
 #[derive(Serialize, ToSchema)]
@@ -235,6 +252,12 @@ pub(crate) enum QuestionStatisticsData {
         distribution: Vec<RatingFrequency>,
         /// 排除缺失值，合法 0 参与；无有效回答时为 null。
         mean: Option<f64>,
+    },
+    MatrixSingle {
+        columns: Vec<MatrixColumnSummary>,
+        rows: Vec<MatrixRowStatistics>,
+        /// 整题各子行均值的总体算术平均；无有效回答时为 null。
+        overall_mean: Option<f64>,
     },
 }
 
@@ -1373,6 +1396,46 @@ fn summarize_complete_question(
                     .map(|(value, count)| RatingFrequency { value, count })
                     .collect(),
                 mean: (answered_count > 0).then_some(sum / answered_count as f64),
+            }
+        }
+        QuestionKind::MatrixSingle {
+            rows: matrix_rows,
+            columns,
+        } => {
+            // 最小编译适配：完整矩阵子行频次与均分聚合由阶段三报表批次实现。
+            for row in rows {
+                let _ = observe_row(row, question.id, &mut answered_count, &mut skipped_count);
+            }
+            let applicable = rows.len() as u64 - skipped_count;
+            QuestionStatisticsData::MatrixSingle {
+                columns: columns
+                    .iter()
+                    .map(|column| MatrixColumnSummary {
+                        option_id: column.id,
+                        label: column.label.clone(),
+                        score: column.score,
+                    })
+                    .collect(),
+                rows: matrix_rows
+                    .iter()
+                    .map(|row| MatrixRowStatistics {
+                        row_id: row.id,
+                        label: row.label.clone(),
+                        answered_count: 0,
+                        unanswered_count: applicable,
+                        options: columns
+                            .iter()
+                            .map(|column| OptionFrequency {
+                                option_id: column.id,
+                                label: column.label.clone(),
+                                count: 0,
+                                proportion: None,
+                            })
+                            .collect(),
+                        mean: None,
+                    })
+                    .collect(),
+                overall_mean: None,
             }
         }
     };

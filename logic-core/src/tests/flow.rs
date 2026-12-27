@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
-use crate::domain::{Answer, Document, DocumentLogic, Question, QuestionKind, QuestionRule};
+use crate::domain::{
+    Answer, Document, DocumentLogic, MatrixColumn, MatrixRow, Question, QuestionKind, QuestionRule,
+};
 use crate::flow::{
     CompiledFlow, FlowBranch, FlowDefinition, FlowEvent, FlowNode, FlowOutcome, FlowSession,
     MAX_BRANCHES, Node,
@@ -323,7 +325,12 @@ fn flow_continuation_identity_returns_old_to_new_node_mapping() {
         nodes: vec![页面(201, &[1], 202), 结束(202)],
     };
     let 旧身份: Vec<_> = flow.nodes.iter().map(FlowNode::id).collect();
-    let 映射 = flow.renew_ids(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    let 映射 = flow.renew_ids(
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     assert_eq!(映射.len(), 2);
     for 旧 in 旧身份 {
         assert!(映射.contains_key(&旧), "缺少旧节点身份 {旧}");
@@ -403,7 +410,12 @@ fn end_node_message_propagates_to_snapshot_and_evaluation_and_survives_renew_ids
     assert_eq!(screened.end_message.as_deref(), Some("仅面向本校同学"));
 
     // 重签身份时只更新节点 ID，保留自定义文案。
-    flow.renew_ids(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    flow.renew_ids(
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     match &flow.nodes[2] {
         FlowNode::End { message, .. } => assert_eq!(message.as_deref(), Some("领奖结束语")),
         _ => panic!("第三节点必须是结束节点"),
@@ -446,4 +458,128 @@ fn end_node_message_validates_length_limit_and_null_character() {
         .unwrap_err();
     assert_eq!(nul.code, LogicErrorCode::InvalidSyntax);
     assert_eq!(nul.path, "$.logic.flow.nodes[1].message");
+}
+
+/// 矩阵题必填漏行触发特定提示并撤销未完整答案而选填允许部分作答
+#[test]
+fn matrix_required_partial_answer_triggers_message_and_revokes_while_optional_allows_partial() {
+    let matrix = Question {
+        id: id(1),
+        title: "矩阵评价".into(),
+        description: String::new(),
+        required: false,
+        kind: QuestionKind::MatrixSingle {
+            rows: vec![
+                MatrixRow {
+                    id: id(501),
+                    label: "维度一".into(),
+                },
+                MatrixRow {
+                    id: id(502),
+                    label: "维度二".into(),
+                },
+            ],
+            columns: vec![
+                MatrixColumn {
+                    id: id(601),
+                    label: "低".into(),
+                    score: 1,
+                },
+                MatrixColumn {
+                    id: id(602),
+                    label: "高".into(),
+                    score: 5,
+                },
+            ],
+        },
+    };
+    let followup = Question {
+        id: id(2),
+        title: "追问".into(),
+        description: String::new(),
+        required: false,
+        kind: QuestionKind::Text { max_length: 100 },
+    };
+
+    // 动态必填场景：选填时允许部分行；一旦触发 required_if，漏行立即报 RequiredAnswer 并撤销答案。
+    let trigger = 单选题(10, &[101, 102]);
+    let doc = 文档(
+        vec![trigger, matrix, followup],
+        Some(逻辑带规则(
+            FlowDefinition {
+                entry: id(201),
+                nodes: vec![页面(201, &[10, 1, 2], 202), 结束(202)],
+            },
+            vec![
+                QuestionRule {
+                    question_id: id(1),
+                    visible_if: None,
+                    required_if: Some(json!({
+                        "op": "selected",
+                        "question_id": id(10),
+                        "option_id": id(101)
+                    })),
+                    validate: None,
+                },
+                QuestionRule {
+                    question_id: id(2),
+                    visible_if: Some(json!({"op": "answered", "question_id": id(1)})),
+                    required_if: None,
+                    validate: None,
+                },
+            ],
+        )),
+    );
+
+    let mut session = FlowSession::new(&doc).unwrap();
+    // 未触发动态必填：仅答第一行合法，且 q2 因 answered(q1) 变为可见。
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!({id(501).to_string(): id(602).to_string()}),
+        })
+        .unwrap();
+    assert!(session.snapshot().errors.is_empty());
+    assert!(session.snapshot().answers.contains_key(&id(1)));
+    assert!(session.snapshot().visible.contains(&id(2)));
+
+    // 触发动态必填：漏选第二行立即报 RequiredAnswer + 专属文案，并撤销未完整答案使 q2 隐藏。
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(10),
+            value: json!(id(101)),
+        })
+        .unwrap();
+    assert_eq!(
+        session.snapshot().errors.get(&id(1)),
+        Some(&LogicErrorCode::RequiredAnswer)
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .error_messages
+            .get(&id(1))
+            .map(String::as_str),
+        Some("请完成矩阵中的所有子项")
+    );
+    assert!(!session.snapshot().answers.contains_key(&id(1)));
+    assert!(!session.snapshot().visible.contains(&id(2)));
+    let next_err = session.dispatch(FlowEvent::Next).unwrap_err();
+    assert_eq!(next_err.code, LogicErrorCode::RequiredAnswer);
+    assert_eq!(next_err.message, "请完成矩阵中的所有子项");
+
+    // 补齐全部两行后错误消失并可正常推进至终点。
+    session
+        .dispatch(FlowEvent::Change {
+            question_id: id(1),
+            value: json!({
+                id(501).to_string(): id(602).to_string(),
+                id(502).to_string(): id(601).to_string()
+            }),
+        })
+        .unwrap();
+    assert!(session.snapshot().errors.is_empty());
+    assert!(session.snapshot().answers.contains_key(&id(1)));
+    session.dispatch(FlowEvent::Next).unwrap();
+    assert_eq!(session.snapshot().outcome, Some(FlowOutcome::Complete));
 }

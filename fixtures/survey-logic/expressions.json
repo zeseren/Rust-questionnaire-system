@@ -38,6 +38,21 @@
       "integer": false,
       "min": null,
       "max": null
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005",
+      "title": "矩阵量表",
+      "required": false,
+      "type": "matrix_single",
+      "rows": [
+        {"id": "00000000-0000-4000-8000-000000000501", "label": "教学准备"},
+        {"id": "00000000-0000-4000-8000-000000000502", "label": "课堂互动"}
+      ],
+      "columns": [
+        {"id": "00000000-0000-4000-8000-000000000601", "label": "不满意", "score": 1},
+        {"id": "00000000-0000-4000-8000-000000000602", "label": "一般", "score": 3},
+        {"id": "00000000-0000-4000-8000-000000000603", "label": "非常满意", "score": 5}
+      ]
     }
   ],
   "cases": [
@@ -856,6 +871,137 @@
       },
       "answers_json": "{}",
       "expected": {"error": {"code": "arithmetic_error", "path": "$.expression", "question_id": null}}
+    },
+    {
+      "name": "矩阵子行已作答消除缺失",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "all",
+          "expressions": [
+            {
+              "op": "row_answered",
+              "question_id": "00000000-0000-4000-8000-000000000005",
+              "row_id": "00000000-0000-4000-8000-000000000501"
+            },
+            {
+              "op": "not",
+              "expression": {
+                "op": "row_answered",
+                "question_id": "00000000-0000-4000-8000-000000000005",
+                "row_id": "00000000-0000-4000-8000-000000000502"
+              }
+            }
+          ]
+        }
+      },
+      "answers_json": "{\"00000000-0000-4000-8000-000000000005\":{\"00000000-0000-4000-8000-000000000501\":\"00000000-0000-4000-8000-000000000603\"}}",
+      "expected": {"value": {"type": "boolean", "value": true}}
+    },
+    {
+      "name": "矩阵子行答案与同题量表列常量安全比较",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "compare",
+          "comparison": "eq",
+          "left": {
+            "op": "row_answer",
+            "question_id": "00000000-0000-4000-8000-000000000005",
+            "row_id": "00000000-0000-4000-8000-000000000501"
+          },
+          "right": {"op": "option", "option_id": "00000000-0000-4000-8000-000000000603"}
+        }
+      },
+      "answers_json": "{\"00000000-0000-4000-8000-000000000005\":{\"00000000-0000-4000-8000-000000000501\":\"00000000-0000-4000-8000-000000000603\"}}",
+      "expected": {"value": {"type": "boolean", "value": true}}
+    },
+    {
+      "name": "矩阵子行答案跨题与单选题选项比较报类型不匹配",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "compare",
+          "comparison": "eq",
+          "left": {
+            "op": "row_answer",
+            "question_id": "00000000-0000-4000-8000-000000000005",
+            "row_id": "00000000-0000-4000-8000-000000000501"
+          },
+          "right": {"op": "option", "option_id": "00000000-0000-4000-8000-000000000101"}
+        }
+      },
+      "answers_json": "{}",
+      "expected": {"error": {"code": "type_mismatch", "path": "$.expression", "question_id": null}}
+    },
+    {
+      "name": "矩阵子行选中与未作答缺失传播",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "row_selected",
+          "question_id": "00000000-0000-4000-8000-000000000005",
+          "row_id": "00000000-0000-4000-8000-000000000502",
+          "option_id": "00000000-0000-4000-8000-000000000601"
+        }
+      },
+      "answers_json": "{\"00000000-0000-4000-8000-000000000005\":{\"00000000-0000-4000-8000-000000000501\":\"00000000-0000-4000-8000-000000000603\"}}",
+      "expected": {"value": {"type": "missing"}}
+    },
+    {
+      "name": "矩阵子行分值与整题总分按已答子行求和",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "arithmetic",
+          "operator": "add",
+          "left": {
+            "op": "row_score",
+            "question_id": "00000000-0000-4000-8000-000000000005",
+            "row_id": "00000000-0000-4000-8000-000000000501"
+          },
+          "right": {
+            "op": "matrix_score",
+            "question_id": "00000000-0000-4000-8000-000000000005"
+          }
+        }
+      },
+      "answers_json": "{\"00000000-0000-4000-8000-000000000005\":{\"00000000-0000-4000-8000-000000000501\":\"00000000-0000-4000-8000-000000000603\",\"00000000-0000-4000-8000-000000000502\":\"00000000-0000-4000-8000-000000000601\"}}",
+      "expected": {"value": {"type": "number", "value": 11}}
+    },
+    {
+      "name": "矩阵题零行作答时总分返回缺失",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {
+          "op": "matrix_score",
+          "question_id": "00000000-0000-4000-8000-000000000005"
+        }
+      },
+      "answers_json": "{}",
+      "expected": {"value": {"type": "missing"}}
+    },
+    {
+      "name": "直接对矩阵题调用answer报类型不匹配",
+      "program": {
+        "dsl_version": 1,
+        "semantics_version": 1,
+        "expression": {"op": "answer", "question_id": "00000000-0000-4000-8000-000000000005"}
+      },
+      "answers_json": "{}",
+      "expected": {
+        "error": {
+          "code": "type_mismatch",
+          "path": "$.expression",
+          "question_id": "00000000-0000-4000-8000-000000000005"
+        }
+      }
     }
   ]
 }

@@ -178,6 +178,12 @@ fn builtin_functions_check_argument_arity_and_reference_kinds() {
         "round(1, 1.5)",
         "round(1, -1)",
         "float_round(1)",
+        "matrix_score()",
+        "matrix_score(1, 2)",
+        "row_answered(1)",
+        "row_answer(1)",
+        "row_score(1)",
+        "row_selected(1, 2)",
     ] {
         let error = parse_program(&format!("{prefix}{expression};"), &[]).unwrap_err();
         assert_eq!(
@@ -339,6 +345,12 @@ fn reserved_keywords_cannot_be_used_as_aliases_or_reference_names() {
         "round",
         "floor",
         "ceil",
+        "row",
+        "row_answered",
+        "row_answer",
+        "row_selected",
+        "row_score",
+        "matrix_score",
     ] {
         let source =
             format!("{header}bind question {alias} = \"00000000-0000-4000-8000-000000000001\";");
@@ -597,7 +609,8 @@ fn formatting_is_rejected_when_question_and_option_ids_collide() {
     };
     let error = format_logic_text(&logic, &questions).unwrap_err();
     assert_eq!(error.code, LogicErrorCode::InvalidReference);
-    assert_eq!(error.path, "$");
+    assert_eq!(error.path, "$.questions");
+    assert_eq!(error.question_id, Some(questions[1].id));
 }
 
 /// 长逻辑链扁平化为单层all

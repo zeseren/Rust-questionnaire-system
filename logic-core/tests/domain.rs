@@ -1100,6 +1100,55 @@ fn question_description_omits_empty_enforces_limits_and_plain_publish_validates_
     );
 }
 
+/// 矩阵问卷复制重写身份后行列与规则引用无旧身份残留且保持可发布
+#[test]
+fn matrix_document_renew_ids_rewrites_rows_columns_and_logic_without_stale_ids() {
+    let mut doc: Document = serde_json::from_value(support::flow_document("matrix")).unwrap();
+    let mut old_ids = Vec::new();
+    for q in &doc.questions {
+        old_ids.push(q.id);
+        if let QuestionKind::MatrixSingle { rows, columns } = &q.kind {
+            old_ids.extend(rows.iter().map(|r| r.id));
+            old_ids.extend(columns.iter().map(|c| c.id));
+        }
+    }
+    let logic = doc.logic.as_ref().unwrap();
+    old_ids.extend(logic.variables.iter().map(|v| v.id));
+    old_ids.extend(logic.flow.as_ref().unwrap().nodes.iter().map(node_id));
+
+    doc.renew_ids();
+    doc.validate_publish()
+        .expect("复制重写身份后的矩阵问卷必须可发布");
+    let serialized = serde_json::to_string(&doc).unwrap();
+    for old in &old_ids {
+        assert!(
+            !serialized.contains(&old.to_string()),
+            "复制后的矩阵文档仍残留旧身份 {old}"
+        );
+    }
+    let prepared = doc
+        .prepare_publish()
+        .expect("复制重写身份后的矩阵问卷必须可编译为发布态");
+    let q1 = prepared.document().questions[0].id;
+    let QuestionKind::MatrixSingle { rows, columns } = &prepared.document().questions[0].kind
+    else {
+        panic!("首题必须是矩阵题");
+    };
+    let evaluated = prepared
+        .evaluate_submission(vec![Answer {
+            question_id: q1,
+            value: json!({
+                rows[0].id.to_string(): columns[2].id.to_string(),
+                rows[1].id.to_string(): columns[2].id.to_string()
+            }),
+        }])
+        .expect("重写身份后的矩阵问卷应可正常提交求值");
+    assert_eq!(
+        evaluated.end_message.as_deref(),
+        Some("感谢评分！均分 5，准备度：非常满意。")
+    );
+}
+
 /// 读取选择题选项身份；其他题型没有选项。
 fn option_ids(kind: &QuestionKind) -> Vec<Uuid> {
     match kind {

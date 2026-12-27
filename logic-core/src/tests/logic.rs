@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::domain::{MAX_CHOICES, Question, QuestionKind};
+use crate::domain::{MAX_CHOICES, MatrixColumn, MatrixRow, Question, QuestionKind};
 use crate::logic::{
-    Binding, CompiledExpression, LogicErrorCode, LogicValue, LogicValueType, compile_expression,
-    error, numeric, read_answer, selection,
+    BindingKind, CompiledExpression, LogicErrorCode, LogicValue, LogicValueType,
+    compile_expression, error, numeric, read_answer, selection,
 };
 use crate::tests::support::{id, 数字题, 选项};
 
@@ -78,11 +78,11 @@ fn numeric_constant_accepts_only_whitespace_free_json_number() {
 }
 
 /// 选择器用例的题目绑定：单选、多选、非选择与计算变量各一题。
-fn 选择绑定() -> BTreeMap<Uuid, Binding> {
+fn 选择绑定() -> BTreeMap<Uuid, BindingKind> {
     [
         (
             id(1),
-            Binding {
+            BindingKind::Scalar {
                 value_type: LogicValueType::Choice,
                 options: vec![id(101), id(102)],
                 variable: false,
@@ -90,7 +90,7 @@ fn 选择绑定() -> BTreeMap<Uuid, Binding> {
         ),
         (
             id(2),
-            Binding {
+            BindingKind::Scalar {
                 value_type: LogicValueType::Choices,
                 options: vec![id(201)],
                 variable: false,
@@ -98,7 +98,7 @@ fn 选择绑定() -> BTreeMap<Uuid, Binding> {
         ),
         (
             id(3),
-            Binding {
+            BindingKind::Scalar {
                 value_type: LogicValueType::Text,
                 options: Vec::new(),
                 variable: false,
@@ -106,7 +106,7 @@ fn 选择绑定() -> BTreeMap<Uuid, Binding> {
         ),
         (
             id(4),
-            Binding {
+            BindingKind::Scalar {
                 value_type: LogicValueType::Number,
                 options: Vec::new(),
                 variable: true,
@@ -210,7 +210,7 @@ fn selector_validates_question_kind_option_ownership_and_duplicates() {
 /// 答案读取拒绝越界与超量选项
 #[test]
 fn answer_read_rejects_out_of_range_and_excess_options() {
-    let 单选 = Binding {
+    let 单选 = BindingKind::Scalar {
         value_type: LogicValueType::Choice,
         options: vec![id(101)],
         variable: false,
@@ -221,7 +221,7 @@ fn answer_read_rejects_out_of_range_and_excess_options() {
         assert_eq!(错误.question_id, Some(id(4)));
     }
 
-    let 多选 = Binding {
+    let 多选 = BindingKind::Scalar {
         value_type: LogicValueType::Choices,
         options: vec![id(101), id(102), id(103)],
         variable: false,
@@ -578,5 +578,164 @@ fn rounding_operator_scales_by_decimal_and_validates_digits() {
     assert_eq!(
         溢出.evaluate(&BTreeMap::new()).unwrap_err().code,
         LogicErrorCode::ArithmeticError
+    );
+}
+
+/// 矩阵表达式守住类型域存在性守护负分求和与非法答案防御
+#[test]
+fn matrix_expressions_enforce_domains_presence_guards_negative_scores_and_invalid_answers() {
+    let matrix = Question {
+        id: id(10),
+        title: "状态量表".into(),
+        description: String::new(),
+        required: false,
+        kind: QuestionKind::MatrixSingle {
+            rows: vec![
+                MatrixRow {
+                    id: id(501),
+                    label: "专注度".into(),
+                },
+                MatrixRow {
+                    id: id(502),
+                    label: "睡眠质量".into(),
+                },
+            ],
+            columns: vec![
+                MatrixColumn {
+                    id: id(601),
+                    label: "偏弱".into(),
+                    score: -2,
+                },
+                MatrixColumn {
+                    id: id(602),
+                    label: "平稳".into(),
+                    score: 0,
+                },
+                MatrixColumn {
+                    id: id(603),
+                    label: "充沛".into(),
+                    score: 3,
+                },
+            ],
+        },
+    };
+    let single = 单选题(11, &[701, 702]);
+    let questions = [matrix, single];
+
+    // row_answered(q, r) 不计入 required_reads，且在 all 中作为同题矩阵读取的存在性守护。
+    let guarded = 编译(
+        &json!({
+            "op": "all",
+            "expressions": [
+                {"op": "row_answered", "question_id": id(10), "row_id": id(501)},
+                {
+                    "op": "compare",
+                    "comparison": "ge",
+                    "left": {"op": "row_score", "question_id": id(10), "row_id": id(501)},
+                    "right": {"op": "number", "value": "0"}
+                }
+            ]
+        }),
+        &questions,
+    );
+    assert!(guarded.required_reads(&BTreeMap::new()).is_empty());
+
+    // 未受守护的 matrix_score 与 row_score 必须登记矩阵题为必然读取。
+    let total = 编译(
+        &json!({"op": "matrix_score", "question_id": id(10)}),
+        &questions,
+    );
+    assert_eq!(total.value_type(), LogicValueType::Number);
+    assert_eq!(
+        total.required_reads(&BTreeMap::new()),
+        BTreeSet::from([id(10)])
+    );
+
+    // 0 行作答返回 Missing；含负分与 0 分时精确求和且 -0 归一。
+    assert_eq!(
+        total.evaluate(&BTreeMap::new()).unwrap(),
+        LogicValue::Missing
+    );
+    let partial = BTreeMap::from([(id(10), json!({id(501).to_string(): id(601).to_string()}))]);
+    assert_eq!(total.evaluate(&partial).unwrap(), LogicValue::Number(-2.0));
+    let full = BTreeMap::from([(
+        id(10),
+        json!({
+            id(501).to_string(): id(601).to_string(),
+            id(502).to_string(): id(603).to_string()
+        }),
+    )]);
+    assert_eq!(total.evaluate(&full).unwrap(), LogicValue::Number(1.0));
+
+    // answered(q_matrix) 支持判断整道矩阵题是否至少作答一行。
+    let matrix_answered = 编译(
+        &json!({"op": "answered", "question_id": id(10)}),
+        &questions,
+    );
+    assert_eq!(
+        matrix_answered.evaluate(&BTreeMap::new()).unwrap(),
+        LogicValue::Boolean(false)
+    );
+    assert_eq!(
+        matrix_answered.evaluate(&partial).unwrap(),
+        LogicValue::Boolean(true)
+    );
+
+    // 同题两子行 row_answer 可直接相等比较，且可与同题列常量比较；跨题选项拒绝。
+    let same_matrix = 编译(
+        &json!({
+            "op": "compare",
+            "comparison": "eq",
+            "left": {"op": "row_answer", "question_id": id(10), "row_id": id(501)},
+            "right": {"op": "row_answer", "question_id": id(10), "row_id": id(502)}
+        }),
+        &questions,
+    );
+    assert_eq!(
+        same_matrix.evaluate(&full).unwrap(),
+        LogicValue::Boolean(false)
+    );
+    let cross_domain = 编译失败(
+        &json!({
+            "op": "compare",
+            "comparison": "eq",
+            "left": {"op": "row_answer", "question_id": id(10), "row_id": id(501)},
+            "right": {"op": "option", "option_id": id(701)}
+        }),
+        &questions,
+    );
+    assert_eq!(cross_domain.code, LogicErrorCode::TypeMismatch);
+
+    // 非矩阵题调用矩阵函数报 TypeMismatch，未知行/列报 InvalidReference。
+    assert_eq!(
+        编译失败(
+            &json!({"op": "matrix_score", "question_id": id(11)}),
+            &questions
+        )
+        .code,
+        LogicErrorCode::TypeMismatch
+    );
+    assert_eq!(
+        编译失败(
+            &json!({"op": "row_score", "question_id": id(10), "row_id": id(999)}),
+            &questions
+        )
+        .code,
+        LogicErrorCode::InvalidReference
+    );
+    assert_eq!(
+        编译失败(
+            &json!({"op": "row_selected", "question_id": id(10), "row_id": id(501), "option_id": id(701)}),
+            &questions
+        )
+        .code,
+        LogicErrorCode::InvalidReference
+    );
+
+    // 非法矩阵答案上下文（非对象或外来列 ID）返回 InvalidAnswer。
+    let bad = BTreeMap::from([(id(10), json!("不是对象"))]);
+    assert_eq!(
+        total.evaluate(&bad).unwrap_err().code,
+        LogicErrorCode::InvalidAnswer
     );
 }
