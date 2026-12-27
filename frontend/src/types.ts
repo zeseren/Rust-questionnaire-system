@@ -381,9 +381,7 @@ export interface FlowDefinition {
 /** 某题在最终有效路径上的适用性；跳过与可选未答不可混用。 */
 export type AnswerState = 'answered' | 'unanswered' | 'skipped'
 export type FlowEvent =
-  | { type: 'change'; question_id: string; value: unknown }
-  | { type: 'next' }
-  | { type: 'previous' }
+  { type: 'change'; question_id: string; value: unknown } | { type: 'next' } | { type: 'previous' }
 /** 会话只读快照；改动返回值不会影响会话状态。 */
 export interface FlowSnapshot {
   current_node: string

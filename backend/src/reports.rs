@@ -1372,7 +1372,7 @@ fn summarize_complete_question(
                     .into_iter()
                     .map(|(value, count)| RatingFrequency { value, count })
                     .collect(),
-                mean: (answered_count > 0).then(|| sum / answered_count as f64),
+                mean: (answered_count > 0).then_some(sum / answered_count as f64),
             }
         }
     };
@@ -1438,7 +1438,7 @@ fn summarize_choices(
                 option_id: option.id,
                 label: option.label.clone(),
                 count,
-                proportion: (total_answered > 0).then(|| count as f64 / total_answered as f64),
+                proportion: (total_answered > 0).then_some(count as f64 / total_answered as f64),
             }
         })
         .collect())

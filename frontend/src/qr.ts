@@ -494,16 +494,16 @@ function hasFinderLikePattern(line: readonly boolean[], start: number): boolean 
   if (forward) return true
   return Boolean(
     !line[start] &&
-      !line[start + 1] &&
-      !line[start + 2] &&
-      !line[start + 3] &&
-      line[start + 4] &&
-      !line[start + 5] &&
-      line[start + 6] &&
-      line[start + 7] &&
-      line[start + 8] &&
-      !line[start + 9] &&
-      line[start + 10],
+    !line[start + 1] &&
+    !line[start + 2] &&
+    !line[start + 3] &&
+    line[start + 4] &&
+    !line[start + 5] &&
+    line[start + 6] &&
+    line[start + 7] &&
+    line[start + 8] &&
+    !line[start + 9] &&
+    line[start + 10],
   )
 }
 

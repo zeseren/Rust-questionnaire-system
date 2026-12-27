@@ -106,7 +106,7 @@ pnpm run wasm:build                                           # 仅在改动 log
 | `logic-core` 契约集成 | `logic-core/tests/{domain,logic,flow,logic_text}.rs` | 领域校验、三值逻辑、前向流程与文本 DSL 的跨模块契约，并与 `fixtures/survey-logic/` 的六份夹具共读人工预期 |
 | `logic-wasm` 边界 | `logic-wasm/tests/smoke.rs` | JSON 字符串信封的成功/错误形状与错误分类穿透 |
 | `backend` 单元与 HTTP | `backend/src/tests/{config,error_and_http,security_and_router,auth_and_admin,surveys_and_submissions,reports}.rs` | 配置解析、错误信封与抽取器、CSRF/盲化 IP 限流/路由、认证与治理、问卷生命周期与提交、报表聚合与分批 CSV 导出 |
-| `backend` 真实 DB | `backend/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 迁移、字面标题筛选、`login_once` + `screen_out` 并发唯一约束与三态持久化测试 |
+| `backend` 真实 DB | `backend/src/tests/pg_integration.rs` | 由 `TEST_DATABASE_URL` 门控的真实 PostgreSQL 18 迁移、字面标题筛选、`login_once` + `screen_out` 并发唯一约束与三态持久化测试 |
 | `frontend` 契约 | `frontend/tests/contract/` | 与 Rust 共读 `fixtures/survey-logic/` 的 `flows`、`input-contracts` 与 `texts` 三份夹具，断言两端语义一致 |
 | `frontend` 单元 | `frontend/tests/unit/` | 18 个模块：`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`、`uuid` |
 | `frontend` 集成 | `frontend/tests/integration/` | `editor-workflow`、`flow-inputs`：编辑器工具与 `FlowSession` 输入适配的跨模块流程 |

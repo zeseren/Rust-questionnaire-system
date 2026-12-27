@@ -463,11 +463,11 @@ pub(crate) fn compute_cross_tab(
                             col_key: col_bucket.key.clone(),
                             count,
                             row_proportion: (row_count > 0)
-                                .then(|| count as f64 / row_count as f64),
+                                .then_some(count as f64 / row_count as f64),
                             col_proportion: (col_count > 0)
-                                .then(|| count as f64 / col_count as f64),
+                                .then_some(count as f64 / col_count as f64),
                             total_proportion: (joint_answered_count > 0)
-                                .then(|| count as f64 / joint_answered_count as f64),
+                                .then_some(count as f64 / joint_answered_count as f64),
                             expected_count,
                         }
                     })
@@ -499,7 +499,7 @@ pub(crate) fn compute_cross_tab(
                 col_key: col_bucket.key.clone(),
                 count,
                 proportion: (joint_answered_count > 0)
-                    .then(|| count as f64 / joint_answered_count as f64),
+                    .then_some(count as f64 / joint_answered_count as f64),
             }
         })
         .collect();
