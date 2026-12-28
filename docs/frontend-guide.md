@@ -1,176 +1,290 @@
 # 前端开发指南
 
-`frontend/` 是问序（Wenxu）的 Vue 3 前端工作台，基于 **Vue 3 + TypeScript + Vite + Pinia + Vue Router** 构建，包管理器固定为 **pnpm**（锁文件 `frontend/pnpm-lock.yaml`）。前端通过入库的 WebAssembly 产物（`src/wasm/pkg/`）直接调用 Rust `logic-core` 规则与流程引擎，并采用 **Editorial Craft（纸本与松烟墨）** 视觉设计体系。
+`frontend/` 是问序的 Vue 3 + TypeScript 单页应用，负责发布者工作台、问卷编纂、公开填写、校园问卷广场、报表与平台治理界面。应用使用 Vite 构建、Pinia 管理状态、Vue Router 管理路由，并通过入库的 WebAssembly 包调用与后端同源的 Rust 规则与流程引擎。包管理器为 pnpm，锁文件为 `frontend/pnpm-lock.yaml`。
+
+## 模块导航
+
+| 文档 | 覆盖内容 |
+| --- | --- |
+| [发布者工作台与编纂前端](editor.md) | 工作台问卷列表、四工作区编辑器、模板、规则与流程、试填预览、回收设置 |
+| [受访者填写前端](fill.md) | `/s/:id` 公开填写、开放倒计时、登录与口令门禁、流程会话、草稿恢复、幂等提交 |
+| [分发与报表前端](report-ui.md) | 二维码与分享海报、统计概览、交叉分析、答卷明细、课堂投屏、CSV 与打印导出 |
+| [校园问卷广场与治理全链路](governance.md) | `/plaza` 公开广场、`/admin` 用户与问卷治理、审计日志 |
+| [WASM 引擎边界](wasm.md) | `logic-wasm` 产物、信封协议、引擎包装层与重建流程 |
+
+相关文档还包括 [认证和请求防护](auth.md)、[问卷模型与规范化](domain.md)、[流程与动态文本](flow.md)、[规则引擎入口与表达式](survey-dsl-plan.md) 与 [后端开发指南](backend-guide.md)。
 
 ---
 
-## 1. 核心业务流程与路由
+## 1. 应用入口与应用壳
 
-| 路由路径 | 视图组件 | 核心流程与职责 |
-| --- | --- | --- |
-| `/plaza` | `PlazaView.vue` | **校园问卷广场**（免登录可访）：按五大校园分类、标题关键词与「最新发布 / 即将截止 / 名额紧俏」排序浏览公开征集中的已发布问卷，基于 `server_now` 实时校准开放/截止倒计时与剩余名额进度，不暴露草稿或发布者身份 |
-| `/`、`/surveys`、`/archive` | `DashboardView.vue` | **工作台与案卷库**：展示核心指标账本栏（全部、回收中、草稿、已归档）、案卷列表/卡片视图切换、校园分类与广场公开标牌、开放/截止时间摘要、有效限额进度与口令保护标牌、已发布卡片行「二维码」快捷入口、按状态与标题搜索、新建问卷（空白或五套大学校园内置规则模板）、复制问卷 |
-| `/login`、`/register` | `AuthView.vue` | **认证入口**：普通用户注册、全角色统一登录（管理员登录后侧边栏自动展示「平台管理」入口），支持安全站内跳转 `redirect` |
-| `/surveys/:id/edit` | `EditorView.vue` | **四工作区编纂台**：<br>1. **题目设计**：问卷标题、说明、收集目的、结束语及七类题型配置（含矩阵量表题 `matrix_single` 的子行/量表列/李克特分值与预设量表一键套用，以及可选折叠「题目补充说明 `description`」）；题干、说明与结束语均提供「＋ 插入引用 `{{…}}`」下拉菜单（含矩阵子行 `{{q1_r1}}`，自动识别跨分支补全 `{{alias \| "未填写"}}` 兜底），实时展示文档级 Piping 诊断并一键定位；<br>2. **规则与跳题**：可视化条件/变量/页面流程（支持矩阵 `row_answered`/`row_selected`/`row_score`/`matrix_score` 构造，默认展示零依赖 SVG DAG 拓扑图，支持与紧凑列表切换、编译错误节点朱红高亮、点击定位节点，及 `end` 节点自定义结束语 Piping 插入）与松烟墨文本 DSL 控制台（附可开关的实时流程拓扑折叠窗，光标与图节点双向联动）；<br>3. **试填预览**：基于内存会话直接试填当前未保存草稿（支持 Piping 动态文本渲染、矩阵窄屏手风琴折叠与桌面/手机宽度切换），桌面视口右侧并排展示实时路径追踪 DAG（已走/当前/预测/跳过即时流转）；<br>4. **回收设置**：填写模式（公开匿名 / 登录限次）、校园问卷广场公开收录开关（`is_public`）与五大校园分类必选联动（`category`）、定时开放（`open_at`）、截止时间（`deadline`）、有效回收份数上限（`max_responses`）与进度条、访问口令状态/设置/清除、发布、关闭/恢复、归档、删除草稿，以及顶栏/回收设置「二维码与海报」弹窗（`QrShareModal.vue`） |
-| `/s/:id` | `FillView.vue` | **受访者沉浸填写页**：支持 `?ch=` 渠道参数清洗与冻结；基于 `performance.now()` 与 `visibilitychange` 无感记录页面活跃填答耗时（跨刷新累加暂存，重置归零，首次提交冻结进 `FrozenPending.payload.duration_ms`）；先拉取免登录 `/meta`，未开放时基于 `server_now` 展示精准倒计时并自动解锁，启用口令时展示内存态口令门禁（经 `X-Survey-Access-Code` 发送），登录限次先认证，名额紧张时展示余量提醒；所有问卷统一由 WASM `FlowSession` 驱动，矩阵量表题宽屏呈表格式、`<760px` 自动切换为带完成度提示的手风琴折叠卡片，以纯文本 `{{ }}` 渲染 `rendered_titles` / `rendered_descriptions` 与终点 `rendered_end_message`（零 `v-html`），提交回执直接展示服务端 `receipt.message` 并提供直达 `/plaza` 出口；首次提交由 `newId()` 生成 UUIDv7 幂等键并在重试时原样冻结 |
-| `/surveys/:id/reports` | `ReportsView.vue` | **分版本报表、交叉分析、课堂投屏与打印导出**：按发布版本、北京时间 `[from, to)`、分发渠道（含 `__direct__` 直达筛）、废卷过滤（`min_duration_seconds`，预设 `<5s`/`<15s`/`<30s` 或自定义秒数）与答卷状态（`outcome`，作用于明细与导出）筛选；顶栏提供「课堂投屏」（打开 `PresentationOverlay.vue` 全屏专注统计舞台：左栏实时扫码二维码与有效份数大字，右栏单题聚焦，默认防跟风遮罩，支持 5 秒静默轮询与 `Space`/`←`/`→`/`R`/`Esc` 快捷键，主观文本默认折叠且永不暴露回执号）与「打印 / 导出 PDF」（基于 `@media print` A4 专属排版，隐藏交互栏、附打印刊头、保留热力底纹与避免卡片跨页截断）；页签分为 **「统计概览」|「交叉分析」|「答卷明细」**：概览展示完成/甄别率漏斗、分日双色叠柱趋势、渠道统计与逐题三态统计（矩阵量表含各维度均分排序条形图与选项分布热力明细表）；交叉分析（`CrossTabPanel.vue`）提供行列选择、矩阵子行维度下拉与互换、三态样本漏斗条、热力阶梯列联表（行/列/总占比与频次切换）、数字/评分/矩阵分值分组均值条形图、Pearson χ²/df/p 值显著性星号与 Cramér's V 解读卡片（含 Cochran 警告）及交叉表 CSV 导出；答卷明细与详情展示单份渠道与填答耗时 |
-| `/admin` | `AdminView.vue` | **平台治理**（仅管理员）：用户分页列表与禁用/启用、问卷治理列表（含校园分类与广场公开状态标记）与下架/恢复（可查看当前已发布题面，不暴露他人答卷）、操作审计日志列表 |
-| `/settings` | `SettingsView.vue` | **账户设置**：查看账户角色、切换外观主题（浅色 / 深色 / 跟随系统）、修改密码（成功后全设备会话失效并跳转登录） |
-| `/:pathMatch(.*)*` | `NotFoundView.vue` | **404 页面**：提供返回工作台出口 |
+### 1.1 入口与挂载
 
-> 前端路由守卫（`router.ts`）仅控制界面导航体验，所有接口的数据归属与角色权限均由后端严格裁决。服务器 `GET /api/surveys/{id}/preview` 仍用于发布前校验已保存草稿（修订号与可发布性），但不再对应独立预览页面；未保存草稿的试填留在编辑器内，同样可切换桌面/手机宽度。
+- 浏览器入口为 `frontend/index.html` 中的 `<div id="app">`，模块脚本指向 `/src/main.ts`。
+- `index.html` 在首次绘制前执行内联主题脚本：读取 `localStorage` 的 `wenxu-theme`，缺省或非法值按 `system` 处理；根据显式偏好或 `matchMedia('(prefers-color-scheme: dark)')` 设置 `document.documentElement.dataset.theme`，并同步 `meta[name="theme-color"]` 的浅色 `#f5f2eb` / 深色 `#121210`。
+- [main.ts](../frontend/src/main.ts) 创建 Vue 应用，安装 Pinia 与路由实例，依次导入 `styles.css`、`application.css`，最后挂载到 `#app`。
+- 根组件为 [App.vue](../frontend/src/App.vue)。所有业务样式均为全局 CSS 文件，`frontend/src` 内的 Vue 单文件组件不包含 `<style>` 块。
 
----
+### 1.2 工作台外壳与公共外壳
 
-## 2. 本地运行、代理与构建
-
-| 操作 | 命令 / 配置 | 说明 |
-| --- | --- | --- |
-| 安装依赖 | `pnpm install --frozen-lockfile` | 严格遵循 `pnpm-lock.yaml`，禁止使用 npm/yarn |
-| 启动开发服 | `pnpm run dev` | 固定监听 `http://localhost:5173`（`strictPort: true`） |
-| 后端同源配置 | 根目录 `.env` 设 `PUBLIC_ORIGIN=http://localhost:5173` | Vite 将 `/api` 代理至后端（默认 `http://127.0.0.1:3000`）并保留原始 `Origin` 与 Cookie |
-| 自定义代理目标 | `frontend/.env` 设 `API_PROXY_TARGET=http://...` | 仅由 Vite 服务端读取，不暴露给浏览器包 |
-| 类型检查与构建 | `pnpm run build` | 依次执行 `vue-tsc --noEmit` 与 `vite build`，产物输出至 `frontend/dist/` |
-| 本地预览构建产物 | `pnpm run preview` | 需先停止 `dev`，同样监听 `http://localhost:5173` 并代理 `/api` |
-| 回归测试与格式化 | `pnpm run test:regression`、`pnpm run format:check` | Node 内置测试运行器递归执行 `tests/{contract,unit,integration}/` 下的分层测试；Prettier 检查代码风格 |
-
----
-
-## 3. 目录结构与模块职责
+`App.vue` 根据路由元信息和登录状态切换两套外壳：
 
 ```text
-frontend/
-├── index.html                  # 应用入口与首绘前主题设置脚本（同步 data-theme 与 theme-color）
-├── vite.config.ts              # 固定 5173 端口与 /api 同源代理配置
-├── scripts/copy-wasm.mjs       # 将 wasm-pack 产物五件套同步到 src/wasm/pkg/
-├── tests/                      # 分层测试：contract/ 跨端契约、unit/ 纯函数与基础设施、integration/ 跨模块流程
-│   └── helpers/                # fixtures.mjs 夹具缓存、documents.mjs 固定身份构造器、browser.mjs 环境桩
-└── src/
-    ├── main.ts / App.vue       # 应用挂载、左侧编辑部导航栏、顶栏、全局提示与会话过期弹窗
-    ├── router.ts / stores.ts   # 路由守卫与 Pinia 状态（useAuth、useAppearance、useNotice）
-    ├── api.ts / resource.ts    # Fetch 封装（含 CSRF、X-Expected-Account 与 X-Survey-Access-Code 头及 30s 超时）、防竞态异步资源加载器
-    ├── json.ts / types.ts      # JSON 编解码助手与完整 API / 领域 TypeScript 类型定义
-    ├── value-contract.ts       # Unicode 空白判定（U+0085 为空白、U+FEFF 为内容）与标量计数校验
-    ├── numbers.ts / format.ts  # 数字输入清洗与文法判定；北京时间格式化、倒计时格式化、sanitizeChannel、状态名与带渠道分享链接
-    ├── qr.ts                   # 零外部依赖 ISO/IEC 18004 Byte UTF-8 V1–V12 ECC-M 二维码矩阵与单 <path> 矢量 SVG 生成器
-    ├── pending-submission.ts   # 填报草稿与未决提交冻结作用域（含 channel 与 duration_ms 裁剪/校验，访问口令仅驻留内存不落盘）
-    ├── uuid.ts                 # 浏览器与 Node 共用的 RFC 4122 UUIDv7 生成器
-    ├── documents.ts / answers.ts # 新题与复制题身份生成、文本上限常量；作答输入类型、是否已答判定与本地提交载荷校验
-    ├── survey-templates.ts     # 五套大学校园内置规则模板（课程评教、活动报名、学术调研、轻量测评、校园生活）
-    ├── logic.ts                # LogicError / LogicTextError 错误类型与中文文案映射
-    ├── editor-context.ts / editor-logic.ts # 编辑器禁用态与草稿注入、文档级 compileDocument Piping 诊断定位、支配集与前置 Piping 候选生成
-    ├── condition-builder.ts    # 可视化简洁条件与表达式 AST 双向转换（同类运算符切换保留原操作数）
-    ├── flow-graph.ts           # 零外部依赖分层 DAG 布局引擎（最长路径分层、虚拟航点绕障、2 轮重心法降交叉、贝塞尔路径与 6 态着色）
-    ├── flow-tools.ts / flow-inputs.ts # 页面流程节点插入（自动回接后继出口）与填写会话输入适配器
-    ├── logic-text-tools.ts     # 文本 DSL 签名比对、可读别名绑定提取、Unicode 行列偏移换算及节点行区间与光标双向定位
-    ├── wasm/                   # index.ts 引擎包装层与 pkg/ 入库 WASM 五件套
-    ├── styles.css              # Editorial Craft 设计令牌、字体阶梯、侧边栏、刊头、概览卡片与 @media print A4 报告打印排版
-    ├── application.css         # 表单控件、面板、校园问卷广场卡片网格、公开填写纸张舞台（倒计时、口令门禁、题目说明）、报表漏斗/双色叠柱/渠道图/秒填提示/矩阵热力与交叉分析/课堂投屏舞台、治理表格与认证页样式
-    ├── editor.css              # 四工作区切换栏、回收限额/广场收录/口令控件、二维码纸墨海报弹窗、Piping 下拉菜单、可视化规则卡片、SVG DAG 画布与松烟墨 DSL 控制台样式
-    ├── matrix.css              # 矩阵量表题编纂与宽屏表格 / <760px 窄屏手风琴折叠填报专属样式
-    ├── views/                  # 9 个路由页面组件（含免登录校园问卷广场 PlazaView.vue）
-    └── components/             # 23 个业务与基础 UI 组件（含 QrShareModal.vue、FlowDagGraph.vue、CrossTabPanel.vue 与 PresentationOverlay.vue）
+publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 ```
 
----
+- **工作台外壳**：当路由不是 standalone、且不是匿名访问的 `public` 路由时显示。
+  - 左侧固定侧欄栏展示「问序工坊」品牌、`DSL v1` 标记、工作区导航（「工作台」「我的问卷」「问卷广场」「已归档」「账户设置」，管理员额外显示「平台管理」）、规则引擎状态卡片、外观切换控件和当前账号信息及退出按钮。
+  - 桌面侧栏在 `760px` 以下隐藏，由顶栏的菜单按钮打开原生 `<dialog>` 移动导航；移动导航包含同样的导航项与「退出登录」。
+  - 顶部栏（sticky）展示「个人工作区 / 当前路由标题」面包屑与浅深主题切换按钮。
+  - 主内容区为 `<main id="main-content" class="main-content">`。
+- **公共外壳**：用于 `meta.standalone` 路由（登录、注册、填写问卷、404），以及未登录访客访问 `meta.public` 路由（校园问卷广场）。
+  - 公共顶栏左侧为品牌链接：已登录时指向 `/`，未登录时指向 `/plaza`。
+  - 已登录时显示「返回工作台」；未登录访问登录/注册页时显示「问卷广场」；未登录访问广场时显示「登录 / 发布问卷」。
+  - 顶栏始终提供主题切换按钮；主体直接渲染路由视图。
+- 两套外壳都渲染全局跳转链接 `<a href="#main-content">跳至主要内容</a>` 与 `RouterView`。路由视图的 `key` 为路由名加 `route.params.id`，因此切换列表、创建/编辑不同问卷或进入不同报表会重新挂载视图。
+- 工作台侧栏的「规则引擎状态」通过动态 `import('./wasm/index')` 读取 `wasmReady` 得到。该导入只在进入工作台外壳后触发一次，导入失败时将状态置为 `WASM 未就绪`；登录页与匿名广场不加载该模块。引擎边界细节见 [WASM 引擎边界](wasm.md)。
 
-## 4. 状态一致性与关键交互设计
+### 1.3 全局提示、退出与会话过期
 
-### 4.1 文本长度与数字语义
-
-- **Unicode 标量计数**：文本长度按 `[...text].length`（Unicode 标量值）统计，单行文本默认上限 200、多行文本默认上限 1000（发布者可按题调低）。`value-contract.ts` 与后端共享同一空白标准（`U+0085` 视为空白，`U+FEFF` 视为有效字符），拒绝含 `U+0000` 或孤立代理项的输入。
-- **有限 `f64` 数字**：前后端统一使用原生 JSON 数字与标准 JS `number`（IEEE 754 binary64 有限值），`1` 与 `1.0`、正零与负零等价（负零归一为 `0.0`）。
-
-### 4.2 草稿修订号（`revision`）与冲突保护
-
-- `EditorView.vue` 独立维护当前已加载草稿的 `revision`。修改回收设置（`PATCH /collection`）不会覆盖本地草稿修订号，防止掩盖其他窗口的并发草稿修改。
-- 当保存或发布遇到 `409 revision_conflict` 时，界面不会丢弃当前未保存内容，而是提供 **「下载当前草稿（JSON）」** 与 **「重新加载服务器最新内容」** 两个显式操作。
-
-### 4.3 可视化规则、SVG DAG 流程图与 Piping 编纂辅助
-
-- 可视化配置（`LogicEditor.vue`）与文本 DSL（`LogicTextEditor.vue`）共享同一份 `DocumentLogic` 模型。
-- **零依赖 SVG DAG 三处联动（`flow-graph.ts` + `FlowDagGraph.vue`）**：
-  1. `FlowEditor.vue`：默认展示分层 DAG 拓扑图（可与紧凑列表切换），编译错误节点以朱红双线框标红，点击节点平滑滚动聚焦对应 `#logic-node-${id}`；
-  2. `LogicTextEditor.vue`：在松烟墨控制台下方提供可开关的「实时流程拓扑」折叠窗，依托 `logic-text-tools.ts` 的节点行区间扫描实现光标所在节点高亮与点击图节点反向定位 DSL 偏移；
-  3. `DraftPreview.vue` 直接显示试填会话的快照，按实际出口区分经过的分支与预测路径。数字输入失焦时，图和题面一起更新。
-- **Piping 编纂辅助与诊断**：`QuestionEditor.vue`、`FlowEditor.vue`（`end` 节点自定义结束语）与 `EditorView.vue`（`survey-thank-you`）均接入「＋ 插入引用 `{{…}}`」下拉菜单；`editor-logic.ts` 基于 `computeFlowDominators` 自动识别非必经跨分支引用并补全 `{{alias | "未填写"}}` 兜底模板，并通过 WASM `compileDocument` 将题干/说明/结束语中的 Piping 编译错误精准定位回对应字段。
-- **未应用保护**：文本缓冲区存在未应用的修改或语法错误时，不会覆盖当前规则模型，但会阻止误保存草稿或切回可视化模式，并在离开页面前触发提醒。
-
-### 4.4 填写会话、活跃耗时记录与幂等提交重试
-
-`__direct__` 仅用于报表筛选直接访问的答卷，不能用作分发渠道名。提交最后一个名额后如果未收到回执，刷新后仍可在原账号或匿名作用域内重试原提交。
-
-- **定时开放、口令门禁与渠道采集**：进入 `/s/:id` 时经 `format.ts` 的 `sanitizeChannel` 清洗 `?ch=` 渠道参数；先读取 `/meta` 并以 `Date.parse(server_now) - Date.now()` 校准本地时钟，未到 `open_at` 时渲染翻页式倒计时牌并在归零瞬间自动解锁；启用口令时渲染门禁卡片，输入口令仅保存在组件内存与内存态 `FrozenPending.accessCode`（绝不写入 `localStorage`），经 `X-Survey-Access-Code` 请求头发送并在 403/429 时给出明确反馈。
-- **WASM 会话、Piping 安全渲染与节点结束语驱动**：填写页与编辑器试填预览共用 `FlowFields.vue` + `FlowInputs` + WASM `FlowSession`。`SurveyFields.vue` 与 `FlowFields.vue` 优先展示快照 `rendered_titles`、`rendered_descriptions` 与 `rendered_end_message`，全程仅使用 Vue `{{ }}` 纯文本转义绑定（**严禁 `v-html`**），防止受访者输入触发 XSS。普通问卷以隐式单页呈现，提交时临时前进完成本页必填与格式校验，通过后直接提交、不进入核对页；有规则问卷修改答案（`change`）会从入口重算有效路径并立即清理被跳过分支上的旧输入，抵达终点后须显式确认才发起提交；提交成功回执直接展示服务端解析后的 `receipt.message`。`FlowSnapshot` 同时返回稳定错误码 `errors` 与题级可修正说明 `error_messages`；数字输入停留在未完成的过渡前缀（如 `-`、`12.`、`1e-`）时不提前判错，失焦结算后才显示结果。界面文案优先使用服务端题级错误，其次使用引擎 `error_messages`，最后才回退 `errors` 的稳定错误码文案。
-- **暂存进度恢复与活跃作答耗时**：未提交进度按问卷与发布版本写入本地，同步累加基于 `performance.now()` 与 `document.visibilitychange` 统计的页面可见作答耗时 `duration_ms`（切后台暂停，清空重填归零，裁剪在 `0..=604_800_000` 毫秒区间）；重新打开时按顺序回放事件并恢复累计耗时，只应用形状有效且当前路径可用的成功前缀（普通问卷只认改答），跳过页或损坏事件不会被当作已恢复。`FlowFields` 通过 `replayed(applied, total)` 通知父级展示全成功、部分恢复或全失败反馈；重置与空草稿不会重新弹出恢复提示。
-- **冻结载荷与幂等重放**：点击提交时由 `newId()` 生成一次 UUIDv7 作为 `idempotency_key`，随后将原版本、原答案、渠道标签 `channel`、冻结的填答耗时 `duration_ms` 与该键一起冻结，重试不会再生成新键或改写耗时（访问口令仅留在内存不落盘）。若遇到网络中断、30 秒读取超时或 `5xx` 错误，页面仅展示「重试原提交」按钮。`login_once` 模式重试时携带 `X-Expected-Account: <首次提交的账号 ID>` 条件头；后端先按 Cookie 认证，再核对声明账号与真实身份一致，不一致返回 `409 account_changed`，声明头绝不能覆盖认证结果。匿名模式完全不采集、不发送账号 ID。
-- **版本更新保护**：若提交时返回 `409 version_changed`，页面保留用户已填内容并提示在新窗口打开最新题面核对，绝不把旧答案静默映射到新版本。
+- 全局提示来自 `useNotice`，渲染为 `.toast`（`role="status"`），带关闭按钮；连续调用 `show()` 会重置 4.5 秒计时器。
+- 侧栏和移动导航的退出逻辑由 `App.vue` 统一处理：先通过临时 `router.beforeResolve` 确认离开当前路由的守卫已放行，再调用 `auth.logout()`；登出请求失败时会取消跳转并显示错误，成功后跳转 `/login` 并提示「已退出登录。」。
+- [api.ts](../frontend/src/api.ts) 在非 `/api/auth/me` 请求收到 `code: "unauthorized"` 错误信封时派发 `window` 事件 `session-expired`。`App.vue` 仅当当前路由 `meta.auth` 为真时把 `auth.expired` 置为真，并显示不可通过右上角关闭的「请重新登录」模态框；弹窗内复用 `AuthForm`，登录成功会清除 `expired`，页面与当前输入保留。底部另提供「退出并稍后处理」逃生按钮，执行退出并进入登录页。
+- 模态框、提示和错误展示组件分别见后文「共享组件」一节。
 
 ---
 
-## 5. 视觉规范（Editorial Craft · 纸本与松烟墨）
+## 2. 路由与访问守卫
 
-界面设计以 `frontend/editorial-prototype.html` 为视觉基线，样式分为 `styles.css`、`application.css`、`editor.css` 三层：
+路由定义位于 [router.ts](../frontend/src/router.ts)，使用 `createWebHistory()`，切换路由时滚动到顶部。所有页面组件均通过动态 `import()` 懒加载。
 
-1. **纸墨基底与经纬纹理**：
-   - 宣纸浅色（`--bg-canvas: #f5f2eb`、`--bg-surface: #fdfcfa`、`--bg-subtle: #ede9df`）与玄墨深色（`--bg-canvas: #121210`、`--bg-surface: #1a1917`、`--bg-subtle: #22211e`）。
-   - `body` 叠加 `32px × 32px` 极淡线性网格模拟编辑部稿纸秩序；`index.html` 首绘脚本在首次渲染前即同步 `data-theme` 与 `<meta name="theme-color">`，避免深色模式闪白。
-2. **三级字体阶梯**：
-   - `--font-serif`（中文衬线体）：用于品牌标题、页面刊头 `h1`、面板标题 `h2`、指标大数字及问卷题干。
-   - `--font-mono`（等宽 `tabular-nums`）：用于眉题（`.eyebrow`）、案卷编号、修订号、回执编号、统计数值、时间戳及 DSL 代码。
-   - `--font-sans`（无衬线体）：用于界面正文、表单输入与操作按钮。
-3. **编辑部语义色盘**：
-   - **朱砂印泥**（`--accent: #c84b31` / 深色 `#e4684e`）：品牌方印标志「问」、主操作按钮、必填徽章、选中项高亮与问卷纸张顶部标尺。
-   - **松石绿**（`--jade: #1d634d` / 深色 `#46b593`）：「回收中」状态签、「WASM 已就绪」状态点、规则校验通过提示与流程结束节点。
-   - **靛青**（`--indigo: #294c7a` / 深色 `#76a1de`）：计算变量、已绑定规则提示条、流程条件分支节点与报表趋势柱图。
-   - **琥珀**（`--amber: #945d14` / 深色 `#e2a54f`）：草稿状态签与规则诊断提示。
-   - **松烟墨控制台**（`--bg-ink-panel: #191816` / 深色 `#0d0d0c`）：专用于文本 DSL 代码工作台，配朱砂/靛青/松石绿语法高亮。
-4. **响应式与无障碍**：
-   - 覆盖 `1600px / 1190px / 980px / 900px / 760px / 540px` 断点，在 `375px` 手机视口下零横向溢出；支持键盘焦点环、`prefers-reduced-motion` 与 `forced-colors` 高对比度模式。
-5. **交互与操作布局规范（Interaction & Action Placement Rules）**：
-   - **对象与操作就近绑定**：实体级管理操作（删除草稿、重命名、导出、切换状态）绑定在入口卡片行（List Item Row）或编辑器顶部固定栏（Sticky Top Header）；禁止塞进分步表单的最后一步或页面流式末尾。
-   - **全流程随时可退**：多步向导与长表单中，「保存草稿」「丢弃/删除草稿」「取消返回」属于全局逃生口，必须在每一步的顶栏或固定底栏左侧常驻可见，不能要求用户翻到流程终点才能删除或取消。
-   - **主次与破坏性操作分离**：每个视图只允许 1 个最高视觉权重的主按钮（Primary CTA，置于主操作区右侧）；破坏性操作必须与主提交在空间上拉开距离（顶栏更多菜单、卡片操作列或固定栏最左端），使用低饱和度幽灵按钮（`button.text-button.danger-text`、`.ghost-danger` 等），静止态为 `--text-muted`，`:hover`/`:focus-visible` 时变为 `--rose` 与 `--rose-soft` 背景。
-   - **写代码前先过动线自检**：生成任何带状态界面前，先用三行注释写明 `[入口在哪] -> [用户在第 1 步后悔了怎么删/退] -> [主提交通道在哪]`，并保留在对应 `.vue` 文件顶部第 1–3 行。
+### 2.1 路由表
+
+| 路径 | 名称 | 视图 | `meta` | 说明 |
+| --- | --- | --- | --- | --- |
+| `/` | `home` | `DashboardView.vue` | `auth: true, title: '工作台'` | 工作台问卷概览与列表 |
+| `/surveys` | `surveys` | `DashboardView.vue` | `auth: true, title: '我的问卷'` | 我的问卷列表 |
+| `/plaza` | `plaza` | `PlazaView.vue` | `public: true, title: '校园问卷广场'` | 公开广场；登录用户仍使用工作台外壳 |
+| `/archive` | `archive` | `DashboardView.vue` | `auth: true, title: '已归档'` | 已归档问卷 |
+| `/surveys/:id/edit` | `editor` | `EditorView.vue` | `auth: true, title: '编辑问卷'` | 发布者编辑器 |
+| `/surveys/:id/reports` | `reports` | `ReportsView.vue` | `auth: true, title: '答卷与统计'` | 报表与答卷 |
+| `/settings` | `settings` | `SettingsView.vue` | `auth: true, title: '账户设置'` | 账户、外观与修改密码 |
+| `/admin` | `admin` | `AdminView.vue` | `auth: true, admin: true, title: '平台管理'` | 管理员治理界面 |
+| `/login` | `login` | `AuthView.vue` | `standalone: true, title: '登录'` | 登录 |
+| `/register` | `register` | `AuthView.vue` | `standalone: true, title: '注册'` | 注册 |
+| `/s/:id` | `fill` | `FillView.vue` | `standalone: true, title: '填写问卷'` | 公开填写 |
+| `/:pathMatch(.*)*` | `not-found` | `NotFoundView.vue` | `standalone: true, title: '页面不存在'` | 404 页，提供返回上一页与返回工作台 |
+
+### 2.2 守卫与回跳保护
+
+- `router.beforeEach` 每次导航都会 `await auth.restore()`。如果会话尚未初始化，会先请求 `/api/auth/me`；该请求只在首次尝试时执行，并可在进行中的请求之间复用。401 被视为未登录并完成初始化，非 401 错误会记录到 `restoreError` 且保持未初始化，后续导航会再次尝试。
+- 受保护路由在 `auth.user` 为空时重定向到 `{ name: 'login', query: { redirect: to.fullPath } }`。
+- `meta.admin` 路由在非管理员访问时展示「没有访问平台管理的权限。」提示并返回 `/`。
+- `safeReturn()` 只接受以单个 `/` 开头、不含反斜杠与换行的站内路径，并拒绝 `/login`、`/register` 及其带查询或哈希的地址；其他值统一回退到 `/`，用于登录/注册成功后的回跳。
+- `router.afterEach` 将文档标题设为 `${route.meta.title} · 问序`。路由守卫只处理界面入口和提示，接口权限仍由后端判定。
+- `/login`、`/register`、`/s/:id` 与 404 页使用公共外壳；`/plaza` 的匿名访客使用公共外壳，已登录访客使用工作台外壳。
 
 ---
 
-## 6. WASM DSL 引擎接入与重建
+## 3. 账户、登录与会话
 
-`frontend/src/wasm/index.ts` 在模块顶层通过 `await loadEngine()` 完成 WASM 实例化，对外同步暴露以下接口：
+### 3.1 登录与注册
 
-| 导出项 | 职责 |
+`AuthView.vue` 同时承载 `/login` 与 `/register`，根据路由名称切换文案和 `AuthForm` 模式：
+
+- 登录/注册切换链接保留当前 `route.query.redirect`。
+- 页面顶部展示 `auth.restoreError`，并带有「重试」按钮，调用 `auth.restore()` 后如已登录则执行安全回跳。
+- 页面底部返回链接的规则：已登录时指向工作台；未登录且存在 `redirect` 时，只有解析结果既非需要认证的路由，也不是 404、`login`、`register` 时才显示返回链接；目标是 `fill` 时文案为「← 返回问卷」，其他为「← 返回上一页」。
+- 表单成功后使用 `router.replace(safeReturn(route.query.redirect))` 返回目标页。
+
+`AuthForm.vue` 由登录/注册页和会话过期弹窗共用：
+
+- 默认 `mode: 'login'`，可传入 `initialUsername`。
+- 用户名校验为 `^[A-Za-z0-9_]{3,32}$`；密码长度由 `passwordProblem()` 按 Unicode 标量值 `[...password].length` 校验为 8–128，注册时还需两次输入一致。
+- 注册模式下先调用 `POST /api/auth/register`，成功后置 `registered` 并继续调用 `auth.login()`；若自动登录失败，表单保留「账号已创建」状态，用户名锁定，提供「更换账号重新注册」以重置注册流程。最终成功后清空密码并发出 `success` 事件。
+- 密码输入框提供显示/隐藏切换按钮，`aria-pressed` 同步可见状态。
+
+### 3.2 账户设置
+
+`SettingsView.vue` 包含三个面板：
+
+1. **个人账户**：展示用户名与账户角色（平台管理员/普通用户），并提供「退出当前登录」。退出失败显示错误，成功则跳转 `/login`。
+2. **外观**：通过共享 `themeOptions('跟随系统')` 渲染浅色、深色、跟随系统三个按钮，当前选项以 `aria-pressed` 标记；点击后更新 `useAppearance`。
+3. **修改密码**：字段为当前密码、新密码、确认新密码；前端先校验新密码长度与两次输入一致性，再调用 `PUT /api/auth/password`。成功后清空本地 `auth.user` 与 `expired`，显示「密码已修改，所有设备需重新登录。」并跳转 `/login`。表单提供「清空输入」和「更新密码」按钮，处理中禁用输入。
+
+---
+
+## 4. 请求层、状态管理与异步资源
+
+### 4.1 `api.ts` 传输契约
+
+[api.ts](../frontend/src/api.ts) 封装全部浏览器端 HTTP 访问：
+
+- 导出 `ApiError`，包含 `status`、`code`、`message`、`question_id`（缺省为 `null`）。`message(error, fallback)` 对 `Error` 取 `error.message`，否则返回回退文案。
+- `query(values)` 丢弃 `''`、`null`、`undefined`，保留 `0`、`false` 等假值，使用 `URLSearchParams` 编码。
+- `send()` 统一设置：
+  - 请求头 `Accept: application/json`；
+  - 非 GET 请求附加 `X-CSRF-Protection: 1`；
+  - 请求体存在时附加 `Content-Type: application/json` 并序列化；
+  - `SendOptions` 仅在非空时附加 `X-Expected-Account` 与去除首尾空白后的 `X-Survey-Access-Code`；
+  - `credentials: 'same-origin'`、`cache: 'no-store'`；
+  - 使用 `AbortController` 设置 30 秒截止，计时器持续到响应正文读取完成后才清除；所有失败路径也清除计时器。
+- 非 2xx 响应会尝试解析 `{ error: { code, message, question_id } }`，缺失字段回退到 `request_failed`、通用错误文案与 `null`。当错误码为 `unauthorized` 且路径不是 `/api/auth/me` 时派发 `session-expired`。
+- `api()` 对 `204` 返回 `undefined`；成功正文 JSON 解析失败时抛出 `ApiError(0, 'invalid_response', ...)`。`fetch` 阶段的网络失败按读写语义返回不同提示：GET 为「无法连接服务…」，写请求为「尚未确认操作结果，请保留当前内容后重试。」。
+- `download(path, filename)` 以 GET 拉取二进制内容，读取 Blob 失败时报网络错误；`downloadBlob()` 通过临时 `<a download>` 触发浏览器下载，并在 1 秒后释放对象 URL。
+- 前端未使用单独的服务地址，所有请求均为同源相对路径。开发环境由 Vite 将 `/api` 代理到后端。
+
+主要接口分组如下，具体业务行为分别见对应模块文档：
+
+| 范围 | 主要路径 |
 | --- | --- |
-| `parseLogicText(source, questions)` | 将文本 DSL 解析并编译为 `DocumentLogic`；失败抛出带行列号的 `LogicTextError` |
-| `inspectLogicText(source, questions)` | 解析并返回绑定速查与诊断（不抛出），供规则文本编辑器使用 |
-| `formatLogicText(logic, questions)` | 将 `DocumentLogic` 格式化为确定性文本 DSL（与后端逐字节一致） |
-| `compileDocumentLogic(logic, questions)` | 校验整份规则模型，返回计算变量拓扑顺序 `variableOrder` |
-| `compileDocument(document)` | 联合编译整份文档的规则、流程与动态文本插值（Piping），返回变量顺序并抛出精准路径诊断 |
-| `pipingRewriter(changes)` | 移动、复制和删除题目时按原身份更新模板引用，删除来源后提示引用无效 |
-| `FlowSession` | 有状态流程会话类：支持 `snapshot()` 与 `dispatch(event)`；快照除 `errors`、`error_messages` 外，还稀疏返回 `rendered_titles`、`rendered_descriptions` 与 `rendered_end_message` |
+| 账户 | `/api/auth/me`、`/api/auth/login`、`/api/auth/logout`、`/api/auth/register`、`/api/auth/password` |
+| 问卷与发布者 | `/api/surveys`、`/api/surveys/counts`、`/api/surveys/:id`、`/draft`、`/collection`、`/preview`、`/publish`、`/copy`、`/close`、`/resume`、`/archive`、`/published-title` |
+| 公开广场与填写 | `/api/public/plaza`、`/api/public/surveys/:id/meta`、`/api/public/surveys/:id`、`/api/public/surveys/:id/responses` |
+| 报表 | `/api/surveys/:id/versions`、`/statistics`、`/responses`、`/export.csv`、`/questions/:question_id/responses`、`/cross-tab`、`/cross-tab.csv` |
+| 平台治理 | `/api/admin/users`、`/api/admin/surveys`、`/api/admin/audits` 及对应详情/更新接口 |
 
-- **双环境兼容**：Vite 浏览器构建使用 `pkg/logic_wasm.js` bundler 胶水；Node 测试环境（`node --test`）通过 `pkg/logic_wasm_bg.js` 配合 `readFileSync` 加载本地 `logic_wasm_bg.wasm`。
-- **重建命令**：修改 `logic-core/` 或 `logic-wasm/` 后，在 `frontend/` 下运行 `pnpm run wasm:build` 即可重新编译并更新 `src/wasm/pkg/` 下的五件套入库产物。
+### 4.2 Pinia 状态
+
+[stores.ts](../frontend/src/stores.ts) 定义三个组合式 store：
+
+| Store | 状态与职责 |
+| --- | --- |
+| `useAuth` | 持有 `user`、`expired`、`restoreError`；提供 `restore`、`login`、`logout`。`restore()` 内部使用 `initialized` 与共享中的 `restoring` Promise 避免并发重复请求；登录成功清除过期和恢复错误；退出请求成功后才清空用户与过期标记。认证会话只保存在内存中，页面刷新依赖 `/api/auth/me` 恢复。 |
+| `useAppearance` | 持有 `preference`（`light`/`dark`/`system`）与计算值 `dark`；读取/写入 `localStorage` 的 `wenxu-theme`，监听系统深色偏好变化；`setTheme()` 同步 `data-theme`、`meta[name="theme-color"]` 与本地存储，本地存储异常时仍保留内存偏好。 |
+| `useNotice` | 持有单条 `text`，`show()` 设置提示并重置 4.5 秒自动清除计时器。 |
+
+`themeOptions(systemLabel)` 统一生成浅色/深色/系统三个选项，侧栏传入「系统」，设置页传入「跟随系统」。`passwordProblem(password, confirmation?)` 对登录、注册、改密共享密码长度与确认密码校验。
+
+填报页的草稿与未决提交使用 `FillView` 自身的本地存储逻辑，访问口令仅驻留内存，具体规则见 [受访者填写前端](fill.md)。
+
+### 4.3 异步资源与基础工具
+
+- [resource.ts](../frontend/src/resource.ts) 的 `useResource(loader, sources)` 返回 `data`（`shallowRef`）、`error`、`loading`、`refresh`。创建时立即加载，`sources` 变化时重新加载；每次请求递增序号，只有最新请求可以写入数据、错误与加载状态；刷新会先清空旧数据；组件卸载时递增序号使挂起请求作废。
+- `json.ts` 的 `decode`、`encode` 直接使用原生 `JSON.parse` / `JSON.stringify`；`copy` 通过 JSON 往返实现深拷贝。
+- `value-contract.ts` 提供与 Rust `str::trim` 一致的 Unicode 空白判定与修剪；`numbers.ts` 定义有限双精度十进制数字及可补全前缀的文法。
+- `uuid.ts` 的 `newId()` 使用 `crypto.getRandomValues` 生成 RFC 9562 UUIDv7；`qr.ts` 提供零依赖 ISO/IEC 18004 Byte UTF-8、Version 1–12、纠错等级 M 的二维码矩阵编码与 SVG 渲染（最大 287 UTF-8 字节）。
+- `format.ts` 负责北京时间日期时间、状态/题型/校园分类名称、答案文本、倒计时、`+08:00` 时间输入转换、渠道清洗与站内分享链接生成。
+- `survey-actions.ts` 统一问卷生命周期操作名称、确认描述、请求调用与成功提示；`published-title.ts` 读取 `/api/surveys/:id/published-title` 并校验标题字段。
+- `editor-context.ts` 导出 `editorDisabledKey` 注入键，供自定义控件共享编辑器禁用状态。
+- `logic.ts` 定义 `LogicError`、`LogicTextError` 与中文错误码映射；`types.ts` 定义与后端字段对应的问卷、用户、广场、填写、报表、交叉分析等 DTO 与领域类型。
 
 ---
 
-## 7. 测试结构与约定
+## 5. 共享组件
 
-`frontend/tests/` 按依赖边界分层，`pnpm run test:regression`（`node --test`）会递归执行全部 `*.test.mjs`：
+共享基础组件位于 `frontend/src/components/`，供多个视图复用：
 
-| 目录 / 文件 | 覆盖内容 |
+| 组件 | 职责 |
 | --- | --- |
-| `tests/contract/` | 与 Rust 共读 `fixtures/survey-logic/` 中 `flows`、`input-contracts` 与 `texts` 三份夹具的跨端语义契约 |
-| `tests/unit/`（20 个模块） | 纯函数与基础设施契约：`value-contract`、`numbers`、`json`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`flow-tools`、`flow-graph`、`editor-logic`、`survey-templates`、`logic-text-tools`、`api`、`resource`、`stores`、`router`、`wasm-envelope`、`uuid`、`qr` |
-| `tests/integration/` | 跨模块流程：`editor-workflow`、`flow-inputs`，组合编辑器工具、`FlowSession` 与页面级输入适配 |
-| `tests/helpers/fixtures.mjs` | `fixtures/survey-logic/` 的进程内只读缓存与命名夹具读取 |
-| `tests/helpers/documents.mjs` | 固定 v4 UUID 的问卷/题目构造器，断言可直接引用常量 |
-| `tests/helpers/browser.mjs` | 浏览器环境桩：`installBrowserEnv(t, options)` 按需安装 `window`/`document`/`localStorage`/`matchMedia`/`history`/`fetch`/`URL` 与定时器 |
+| `Icons.vue` / `Icon.vue` | `Icons.vue` 在应用根部一次性注入内联 SVG `<symbol>` 集合；`Icon` 通过 `<use href="#i-${name}">` 渲染图标，图标默认 `aria-hidden="true"`，不依赖外部图片资源。 |
+| `Modal.vue` | 基于原生 `<dialog>`，挂载时 `showModal()`，卸载时关闭；支持 `title`、`dismissible`、`wide` 与默认/页脚插槽。`dismissible` 为假时隐藏关闭按钮并阻止 Esc、遮罩点击关闭；页脚使用粘性定位。 |
+| `ErrorNotice.vue` | 以 `role="alert"` 展示错误信息，可选 `retry` 按钮并发出 `retry` 事件。 |
+| `LoadingState.vue` | 以 `role="status"` 展示转圈与「正在加载…」。 |
+| `Pagination.vue` | 根据 `total`、`page`、`pageSize`（默认 20）计算页数，发出 `change` 事件；到达边界或 `disabled` 时禁用翻页按钮。 |
+| `AuthForm.vue` | 登录/注册表单，供 `AuthView` 与会话过期弹窗共用。 |
+| `SearchSelect.vue` | 封装 Element Plus `ElSelect` / `ElOption` 并只引入对应样式；支持过滤搜索，注入 `editorDisabledKey` 与 `disabled` 组合锁定；当前值不在选项列表中时显示「当前引用不可用，请重新选择」的禁用选项。 |
+| `SurveyActionDialog.vue` | 基于 `Modal` 的问卷生命周期确认框，复用 `survey-actions.ts` 的标题和描述；`busy` 时不可关闭，删除、归档、关闭使用危险按钮样式，发布、恢复使用主按钮样式。 |
+| `QrShareModal.vue` | 工作台与编辑器共用的二维码和分享海报弹窗，使用 `qr.ts`、`downloadBlob`、`format.ts` 的渠道清洗和分享链接；分布与导出细节见 [分发与报表前端](report-ui.md)。 |
 
-其中 `unit/api`、`unit/resource`、`unit/stores`、`unit/router`、`unit/wasm-envelope` 分别覆盖传输契约与下载链路、加载序号竞态与卸载作废、Pinia 状态迁移、开放重定向防护与守卫/`afterEach` 行为、WASM 信封错误还原。
+编辑器、填写、报表与治理相关的业务组件（如 `QuestionEditor.vue`、`FlowEditor.vue`、`FlowFields.vue`、`SurveyFields.vue`、`QuestionStats.vue`、`CrossTabPanel.vue` 等）由对应模块文档说明。
 
-约定：
+---
 
-- 单元测试直接导入 `src/*.ts`（依赖 Node 原生类型擦除），不启动 Vite、不打包，也不 mock 被测模块本身；外部边界（`fetch`、本地存储、媒体查询、定时器）统一由环境桩替换。
-- `installBrowserEnv(t, options)` 通过 `t.after(restore)` 自动卸载，禁止在测试间遗留全局变量；需要同步断言 30 秒截止或对象地址释放时传入 `timers: 'manual'`。
-- 契约测试只断言与 Rust 共读夹具的语义；跨模块组合行为放进 `tests/integration/`，避免重复覆盖同一代码路径。
+## 6. 主题、样式与交互规范
+
+### 6.1 主题与设计令牌
+
+[styles.css](../frontend/src/styles.css) 定义浅色 `:root` 与深色 `:root[data-theme='dark']` 两套 CSS 变量。主要令牌如下：
+
+| 类别 | 浅色 | 深色 |
+| --- | --- | --- |
+| 画布 / 表面 / 次级表面 | `#f5f2eb` / `#fdfcfa` / `#ede9df` | `#121210` / `#1a1917` / `#22211e` |
+| 主文本 / 次文本 / 弱文本 | `#181715` / `#57534d` / `#878177` | `#f2efe9` / `#a8a298` / `#706b62` |
+| 朱砂主色 | `#c84b31` | `#e4684e` |
+| 松石绿 | `#1d634d` | `#46b593` |
+| 靛青 | `#294c7a` | `#76a1de` |
+| 琥珀 | `#945d14` | `#e2a54f` |
+| 玫瑰 / 李紫 | `#9e3b33` / `#6b3a5d` | `#e07a72` / `#c88bb5` |
+| DSL 墨色面板 | `#191816` | `#0d0d0c` |
+
+其他基础样式包括：
+
+- 字体阶梯：无衬线界面字体 `--font-sans`、中文衬线标题字体 `--font-serif`、等宽数据字体 `--font-mono`（`.mono` 同时启用 `tabular-nums`）。
+- 圆角与阴影令牌 `--radius-*`、`--shadow-card`、`--shadow-float`。
+- `body` 使用 32px 网格线性渐变模拟纸面纹理；`:focus-visible` 使用 `--border-focus` 描边；`::selection` 使用主色浅底。
+- `index.html` 首绘脚本与 `useAppearance` 保持 `wenxu-theme`、`dataset.theme`、`meta[name="theme-color"]` 三者同步。
+
+### 6.2 样式文件与加载方式
+
+| 文件 | 加载位置 | 内容 |
+| --- | --- | --- |
+| `styles.css` | `main.ts` 全局导入 | 设计令牌、基础重置、字体与焦点样式、工作台外壳（侧栏、顶栏、主内容区）、共享按钮/卡片/空态、原生对话框与 toast、响应式规则、减少动效/强制颜色、基础打印排版 |
+| `application.css` | `main.ts` 全局导入 | 表单控件、提示条、面板、分页、搜索框、登录注册页、设置页、工作台与广场、公开填写舞台、报表与交叉分析、治理表格等业务布局；同时包含报表 A4 打印专用规则 |
+| `editor.css` | 由 `DashboardView.vue`、`EditorView.vue`、`ReportsView.vue` 显式导入 | 编辑器顶栏与工作区、回收设置、口令控件、二维码海报、DAG 画布、DSL 控制台、试填预览与报表专属样式 |
+| `matrix.css` | 由 `SurveyFields.vue` 导入 | 矩阵单选/量表题样式；宽屏为表格式，窄屏（`<=680px` 或编辑器手机预览）切换为逐行折叠卡片 |
+
+### 6.3 响应式、无障碍与打印
+
+- 外壳主要断点为 `1600px`、`1190px`、`980px`、`760px`、`540px`：`1190px` 收窄侧栏并调整工具栏，`980px` 将概览指标改为两列，`760px` 隐藏桌面侧栏并启用移动菜单，`540px` 将问卷卡片改为单列并调整内边距；`application.css` 在 `540px` 以下将表单输入字号提升至 `16px`。
+- 其他模块使用 `900px`、`820px`、`720px`、`680px`、`1100px` 等断点适配编辑器、登录页、矩阵题与报表布局。
+- 无障碍相关实现包括：跳转到主内容的 `.skip-link`、`.sr-only` 文本、`role="alert"` / `role="status"`、`aria-label` / `aria-pressed` / `aria-expanded`、原生 `<dialog>` 焦点管理、键盘焦点样式。`@media (prefers-reduced-motion: reduce)` 禁用过渡和动画；`@media (forced-colors: active)` 为选中项和按钮补充可见轮廓。
+- 打印样式在 `styles.css` 中定义 `@page { size: A4 portrait; margin: 15mm 14mm; }`，强制使用浅色纸面色盘，隐藏侧栏、顶栏、公共顶栏、提示、工具栏等界面元素；`application.css` 进一步隐藏报表筛选和投屏控件，显示 `.print-masthead` 打印刊头，并对统计卡片、表格行、标题设置避免跨页截断的规则。报表打印细节见 [分发与报表前端](report-ui.md)。
+- 按钮体系区分 `.button`、`.button-primary`、`.button-danger`、`.text-button`、`.icon-button` 等；破坏性按钮默认使用弱文本色，悬停/聚焦时切换为玫瑰色浅底，主按钮使用朱砂填色。模态框页脚与编辑器顶栏使用粘性定位，便于操作入口持续可见。
+
+---
+
+## 7. 前端工程与测试
+
+### 7.1 工具链与配置
+
+`frontend/package.json` 声明：
+
+- 运行环境：`node: ^22.18.0 || >=24.12.0`，包管理器 `pnpm@12.9.1`。
+- 核心依赖：`vue` 3.5.47、`vue-router` 4.6.5、`pinia` 3.0.4、`element-plus` 2.14.9（仅 `SearchSelect.vue` 使用 Select/Option）、CodeMirror 6 系列（用于 `DslCodeEditor.vue`）。
+- 开发依赖：`vite` 8.4.2、`@vitejs/plugin-vue` 6.1.1、`typescript` 5.9.3、`vue-tsc` 3.4.1、`prettier` 3.10.2。
+
+`tsconfig.json` 开启 `strict`、`noUncheckedIndexedAccess`、`noUnusedLocals`、`noUnusedParameters`、`verbatimModuleSyntax`、`isolatedModules`、`allowImportingTsExtensions` 与 `noEmit`，模块解析为 `Bundler`，目标 `ES2022`，检查范围为 `src/**/*.ts`、`src/**/*.vue` 与 `vite.config.ts`。Prettier 配置为不使用分号、单引号、`printWidth: 100`、`htmlWhitespaceSensitivity: "ignore"`。
+
+`vite.config.ts` 配置：
+
+- 开发服务器与预览服务器固定监听 `localhost:5173`，开启 `strictPort`。
+- `/api` 代理到 `API_PROXY_TARGET`，缺省为 `http://127.0.0.1:3000`，`changeOrigin: false`，保留浏览器 `Origin`。
+- `frontend/.env.example` 声明 `API_PROXY_TARGET`，仅供 Vite 开发/预览服务器读取。
+- 构建目标为 `es2022`。
+
+### 7.2 脚本
+
+| 脚本 | 命令 | 作用 |
+| --- | --- | --- |
+| `dev` | `vite` | 启动开发服务器 |
+| `typecheck` | `vue-tsc --noEmit` | 类型检查 |
+| `build` | `vue-tsc --noEmit && vite build` | 类型检查并构建生产资源 |
+| `preview` | `vite preview` | 预览构建产物 |
+| `test:regression` | `node --test` | 使用 Node 内置测试运行器执行回归测试 |
+| `format` | `prettier --write ...` | 格式化指定源码、脚本与配置文件 |
+| `format:check` | `prettier --check ...` | 检查格式 |
+| `wasm:build` | `wasm-pack build ../logic-wasm --target bundler --release --no-opt && node scripts/copy-wasm.mjs` | 重建 WASM 并同步前端产物 |
+
+`scripts/copy-wasm.mjs` 从 `logic-wasm/pkg` 复制 `logic_wasm.js`、`logic_wasm_bg.js`、`logic_wasm_bg.wasm`、`logic_wasm.d.ts`、`logic_wasm_bg.wasm.d.ts` 到 `src/wasm/pkg/`，并对 `logic_wasm_bg.js` 做兼容性与类型注释改写后经 Prettier 格式化。WASM 包装层与重建契约见 [WASM 引擎边界](wasm.md)。
+
+### 7.3 测试结构
+
+回归测试位于 `frontend/tests/`，由 `node --test` 执行，均为 `.mjs` 文件，直接导入 `src/*.ts` 并使用 Node 原生 TypeScript 类型擦除，不启动 Vite 构建，也不挂载 Vue 单文件组件。
+
+| 目录 | 文件 | 覆盖内容 |
+| --- | --- | --- |
+| `tests/unit/` | 21 个模块 | `api`、`resource`、`stores`、`router`、`json`、`wasm-envelope`、`value-contract`、`numbers`、`format`、`logic-errors`、`answers`、`documents`、`condition-builder`、`editor-logic`、`flow-graph`、`flow-tools`、`logic-text-tools`、`survey-templates`、`pending-submission`、`uuid`、`qr` |
+| `tests/integration/` | 2 个模块 | `editor-workflow` 覆盖模板、拓扑插入、矩阵与规则复制、文本往返后实际填写的编纂闭环；`flow-inputs` 覆盖界面原文与引擎原生值、过渡数字输入及未决提交边界 |
+| `tests/contract/` | 3 个模块 | `flows`、`texts`、`input-contracts`，与 Rust 共读 `fixtures/survey-logic/` 中的同名夹具，校验流程、文本 DSL 与输入契约 |
+| `tests/helpers/` | 3 个模块 | `browser.mjs` 安装/恢复浏览器环境桩；`fixtures.mjs` 缓存并展开共享夹具；`documents.mjs` 提供固定 UUID 的问卷与题目构造器 |
+
+前端基础设施测试的重点包括：
+
+- `api.test.mjs`：请求头、CSRF 标记、预期账号与访问口令头、204、错误信封、401 会话事件、网络错误文案、30 秒截止、无效 JSON 与下载链路。
+- `stores.test.mjs`：认证恢复的并发复用与重试、登录/退出状态迁移、外观偏好读取/降级/同步、提示计时器重置。
+- `resource.test.mjs`：自动加载、刷新清空旧值、最新请求生效、过期响应/错误忽略与卸载作废。
+- `router.test.mjs`：`safeReturn` 开放重定向防护、路由表懒加载/唯一名称/权限元数据、守卫跳转、管理员拦截与标题更新。由于 Node 无法加载 `.vue` 文件，该测试用空组件替换视图，只验证路由元数据和守卫行为。
+- `wasm-envelope.test.mjs`：WASM 包装层成功/错误信封还原与 `FlowSession` 失败注入。
+
+`browser.mjs` 的 `installBrowserEnv(t, options)` 按需提供 `window`、`document`、`localStorage`、`matchMedia`、`location`、`history`、`fetch`、定时器与对象 URL 桩，支持 `timers: 'manual'`、`storageThrows`、`systemDark`、`pathname` 等选项，并通过 `t.after(restore)` 或显式 `restore()` 清理全局状态。测试中不使用 Vitest、Vue Test Utils、Playwright 或其他浏览器自动化依赖。
