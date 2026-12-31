@@ -6,12 +6,35 @@ use uuid::Uuid;
 
 use crate::{
     domain::{AnswerState, Choice, MatrixColumn, MatrixRow, Question, QuestionKind},
+    error::AppResult,
     stats_math::{
-        CrossTabSample, chi_square_p_value, compute_cross_tab, ln_gamma, numeric_summary,
-        pearson_chi_square_from_counts, regularized_gamma_q, validate_cross_tab_questions,
+        CrossTabPlan, CrossTabResult, CrossTabSample, chi_square_p_value, ln_gamma,
+        numeric_summary, pearson_chi_square_from_counts, regularized_gamma_q,
     },
     tests::support::error_json,
 };
+
+fn 交叉计算(
+    row_question: &Question,
+    row_sub_id: Option<Uuid>,
+    col_question: &Question,
+    col_sub_id: Option<Uuid>,
+    samples: &[CrossTabSample<'_>],
+) -> AppResult<CrossTabResult> {
+    let questions = if row_question.id == col_question.id {
+        vec![row_question.clone()]
+    } else {
+        vec![row_question.clone(), col_question.clone()]
+    };
+    CrossTabPlan::parse(
+        &questions,
+        row_question.id,
+        row_sub_id,
+        col_question.id,
+        col_sub_id,
+    )?
+    .compute(samples)
+}
 
 fn 选项(label: &str) -> Choice {
     Choice {
@@ -221,52 +244,52 @@ fn three_state_skipped_samples_are_excluded_and_preserve_identity() {
     let samples = vec![
         // 双题均已答（2 条）
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&va),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vx),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vb),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vy),
         },
         // 任一题适用未答（2 条）
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&va),
-            col_state: Some(AnswerState::Unanswered),
+            col_state: AnswerState::Unanswered,
             col_answer: None,
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Unanswered),
+            row_state: AnswerState::Unanswered,
             row_answer: None,
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vx),
         },
         // 任一题或两题规则跳过（3 条）
         CrossTabSample {
-            row_state: Some(AnswerState::Skipped),
+            row_state: AnswerState::Skipped,
             row_answer: None,
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vx),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vb),
-            col_state: Some(AnswerState::Skipped),
+            col_state: AnswerState::Skipped,
             col_answer: None,
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Skipped),
+            row_state: AnswerState::Skipped,
             row_answer: None,
-            col_state: Some(AnswerState::Skipped),
+            col_state: AnswerState::Skipped,
             col_answer: None,
         },
     ];
 
-    let res = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
+    let res = 交叉计算(&row_q, None, &col_q, None, &samples).expect("计算成功");
     let s = &res.sample_summary;
     assert_eq!(s.complete_count, 7);
     assert_eq!(s.excluded_skipped_count, 3);
@@ -285,13 +308,12 @@ fn three_state_skipped_samples_are_excluded_and_preserve_identity() {
 
     // 全部跳过样本 -> 空表且 chi_square 为 None
     let all_skipped = vec![CrossTabSample {
-        row_state: Some(AnswerState::Skipped),
+        row_state: AnswerState::Skipped,
         row_answer: None,
-        col_state: Some(AnswerState::Skipped),
+        col_state: AnswerState::Skipped,
         col_answer: None,
     }];
-    let empty_res =
-        compute_cross_tab(&row_q, None, &col_q, None, &all_skipped).expect("全跳过空表合法");
+    let empty_res = 交叉计算(&row_q, None, &col_q, None, &all_skipped).expect("全跳过空表合法");
     assert_eq!(empty_res.sample_summary.complete_count, 1);
     assert_eq!(empty_res.sample_summary.excluded_skipped_count, 1);
     assert_eq!(empty_res.sample_summary.joint_answered_count, 0);
@@ -334,20 +356,20 @@ fn multiple_choice_disables_chi_square_and_explains_reason() {
 
     let samples = vec![
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vr1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vc_both),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vr2),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&vc_one),
         },
     ];
 
-    let res = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
+    let res = 交叉计算(&row_q, None, &col_q, None, &samples).expect("计算成功");
     assert!(res.col_question.multiple);
     assert!(!res.row_question.multiple);
     assert!(res.chi_square.is_none(), "多选题不能输出卡方结果");
@@ -402,32 +424,32 @@ fn rating_and_number_column_questions_compute_grouped_numeric_summaries() {
     // 对照组评分: [1] -> mean = 1, median = 1, sample std_dev = None
     let rating_samples = vec![
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s2),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s3),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s3),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg2),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s1),
         },
     ];
     let rating_res =
-        compute_cross_tab(&row_q, None, &rating_q, None, &rating_samples).expect("评分交叉成功");
+        交叉计算(&row_q, None, &rating_q, None, &rating_samples).expect("评分交叉成功");
     assert_eq!(rating_res.columns.len(), 3);
     assert_eq!(rating_res.columns[0].key, "1");
     assert_eq!(rating_res.columns[0].label, "1 分");
@@ -460,32 +482,31 @@ fn rating_and_number_column_questions_compute_grouped_numeric_summaries() {
     let n40 = json!(40.0);
     let num_samples = vec![
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&n10),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&n20),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&n30),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&n40),
         },
     ];
-    let num_res =
-        compute_cross_tab(&row_q, None, &number_q, None, &num_samples).expect("数字列题交叉成功");
+    let num_res = 交叉计算(&row_q, None, &number_q, None, &num_samples).expect("数字列题交叉成功");
     assert!(num_res.columns.is_empty());
     assert!(num_res.column_totals.is_empty());
     assert!(num_res.rows[0].cells.is_empty());
@@ -637,14 +658,15 @@ async fn cross_tab_question_validation_enforces_type_and_span_boundaries() {
         rating_wide.clone(),
     ];
 
-    validate_cross_tab_questions(&questions, single.id, None, rating_ok.id, None)
+    CrossTabPlan::parse(&questions, single.id, None, rating_ok.id, None)
         .expect("单选 × 跨度 20 评分合法");
-    validate_cross_tab_questions(&questions, rating_ok.id, None, number.id, None)
+    CrossTabPlan::parse(&questions, rating_ok.id, None, number.id, None)
         .expect("跨度 20 评分 × 数字合法");
 
     // 缺失题目 -> 404
-    let missing = validate_cross_tab_questions(&questions, Uuid::new_v4(), None, single.id, None)
-        .expect_err("未知题目应 404");
+    let missing = CrossTabPlan::parse(&questions, Uuid::new_v4(), None, single.id, None)
+        .err()
+        .expect("未知题目应 404");
     assert_eq!(error_json(missing).await.0, StatusCode::NOT_FOUND);
 
     // 同一题自身交叉、行题为数字/文本/超跨度评分、列题为文本/超跨度评分 -> 422
@@ -656,8 +678,9 @@ async fn cross_tab_question_validation_enforces_type_and_span_boundaries() {
         ("超跨度评分作行题", rating_wide.id, single.id),
         ("超跨度评分作列题", single.id, rating_wide.id),
     ] {
-        let err = validate_cross_tab_questions(&questions, row_id, None, col_id, None)
-            .expect_err("非法组合必须 422");
+        let err = CrossTabPlan::parse(&questions, row_id, None, col_id, None)
+            .err()
+            .expect("非法组合必须 422");
         let (status, _, body) = error_json(err).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{desc}");
         assert_eq!(body["error"]["code"], "validation_failed", "{desc}");
@@ -685,16 +708,63 @@ async fn cross_tab_rejects_corrupted_stored_answer_without_leaking_value() {
     let good_row: Value = json!(option_a.id);
     let bad_col: Value = json!("敏感文本");
     let samples = vec![CrossTabSample {
-        row_state: Some(AnswerState::Answered),
+        row_state: AnswerState::Answered,
         row_answer: Some(&good_row),
-        col_state: Some(AnswerState::Answered),
+        col_state: AnswerState::Answered,
         col_answer: Some(&bad_col),
     }];
-    let err =
-        compute_cross_tab(&row_q, None, &col_q, None, &samples).expect_err("损坏答案必须报错");
+    let err = 交叉计算(&row_q, None, &col_q, None, &samples).expect_err("损坏答案必须报错");
     let (status, _, body) = error_json(err).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!body.to_string().contains("敏感文本"));
+
+    // 状态与答案矛盾同样必须报 500，不能静默归入未答
+    let good_num = json!(1.0);
+    for bad_sample in [
+        CrossTabSample {
+            row_state: AnswerState::Answered,
+            row_answer: None,
+            col_state: AnswerState::Answered,
+            col_answer: Some(&good_num),
+        },
+        CrossTabSample {
+            row_state: AnswerState::Skipped,
+            row_answer: Some(&good_row),
+            col_state: AnswerState::Answered,
+            col_answer: Some(&good_num),
+        },
+    ] {
+        let err = 交叉计算(&row_q, None, &col_q, None, &[bad_sample])
+            .expect_err("三态与答案矛盾必须报错");
+        assert_eq!(error_json(err).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // 多选题损坏的空数组或重复选项必须报 500
+    let multi_a = 选项("甲");
+    let multi_q = 题目(
+        "多选",
+        QuestionKind::MultipleChoice {
+            options: vec![multi_a.clone(), 选项("乙")],
+            min_choices: 1,
+            max_choices: 2,
+        },
+    );
+    for bad_multi in [json!([]), json!([multi_a.id, multi_a.id])] {
+        let err = 交叉计算(
+            &row_q,
+            None,
+            &multi_q,
+            None,
+            &[CrossTabSample {
+                row_state: AnswerState::Answered,
+                row_answer: Some(&good_row),
+                col_state: AnswerState::Answered,
+                col_answer: Some(&bad_multi),
+            }],
+        )
+        .expect_err("多选空数组或重复选项必须报错");
+        assert_eq!(error_json(err).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
 
 fn 矩阵夹具() -> (Question, Vec<MatrixRow>, Vec<MatrixColumn>) {
@@ -752,13 +822,13 @@ async fn matrix_single_cross_tab_validation_allows_distinct_subrows_and_rejects_
     let questions = vec![single.clone(), number.clone(), matrix.clone()];
 
     // 合法组合
-    validate_cross_tab_questions(&questions, single.id, None, matrix.id, Some(mrows[0].id))
+    CrossTabPlan::parse(&questions, single.id, None, matrix.id, Some(mrows[0].id))
         .expect("单选 × 矩阵子行合法");
-    validate_cross_tab_questions(&questions, matrix.id, Some(mrows[0].id), single.id, None)
+    CrossTabPlan::parse(&questions, matrix.id, Some(mrows[0].id), single.id, None)
         .expect("矩阵子行 × 单选合法");
-    validate_cross_tab_questions(&questions, matrix.id, Some(mrows[0].id), number.id, None)
+    CrossTabPlan::parse(&questions, matrix.id, Some(mrows[0].id), number.id, None)
         .expect("矩阵子行 × 数字题合法");
-    validate_cross_tab_questions(
+    CrossTabPlan::parse(
         &questions,
         matrix.id,
         Some(mrows[0].id),
@@ -807,8 +877,9 @@ async fn matrix_single_cross_tab_validation_allows_distinct_subrows_and_rejects_
             Some(mrows[0].id),
         ),
     ] {
-        let err = validate_cross_tab_questions(&questions, r_id, r_sub, c_id, c_sub)
-            .expect_err("非法矩阵交叉组合必须返回 422");
+        let err = CrossTabPlan::parse(&questions, r_id, r_sub, c_id, c_sub)
+            .err()
+            .expect("非法矩阵交叉组合必须返回 422");
         let (status, _, body) = error_json(err).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{desc}");
         assert_eq!(body["error"]["code"], "validation_failed", "{desc}");
@@ -847,46 +918,46 @@ fn matrix_single_subrow_cross_tab_computes_contingency_chi_square_and_likert_sco
     let mut samples = Vec::new();
     for _ in 0..3 {
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_both_high),
         });
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg2),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_both_low),
         });
     }
     samples.push(CrossTabSample {
-        row_state: Some(AnswerState::Answered),
+        row_state: AnswerState::Answered,
         row_answer: Some(&vg1),
-        col_state: Some(AnswerState::Answered),
+        col_state: AnswerState::Answered,
         col_answer: Some(&m_both_low),
     });
     samples.push(CrossTabSample {
-        row_state: Some(AnswerState::Answered),
+        row_state: AnswerState::Answered,
         row_answer: Some(&vg2),
-        col_state: Some(AnswerState::Answered),
+        col_state: AnswerState::Answered,
         col_answer: Some(&m_both_high),
     });
     // 可选矩阵只答了 r1 未答 r0 -> 对 r0 交叉分析须计入 unanswered_either_count
     samples.push(CrossTabSample {
-        row_state: Some(AnswerState::Answered),
+        row_state: AnswerState::Answered,
         row_answer: Some(&vg1),
-        col_state: Some(AnswerState::Answered),
+        col_state: AnswerState::Answered,
         col_answer: Some(&m_partial_only_r1),
     });
     // 规则跳过 -> 计入 excluded_skipped_count
     samples.push(CrossTabSample {
-        row_state: Some(AnswerState::Answered),
+        row_state: AnswerState::Answered,
         row_answer: Some(&vg2),
-        col_state: Some(AnswerState::Skipped),
+        col_state: AnswerState::Skipped,
         col_answer: None,
     });
 
-    let res = compute_cross_tab(&single, None, &matrix, Some(mrows[0].id), &samples)
+    let res = 交叉计算(&single, None, &matrix, Some(mrows[0].id), &samples)
         .expect("单选 × 矩阵子行计算成功");
     assert_eq!(res.col_question.kind, "matrix_single");
     assert_eq!(res.col_question.title, "课程评教矩阵 · 授课清晰");
@@ -918,25 +989,25 @@ fn matrix_single_subrow_cross_tab_computes_contingency_chi_square_and_likert_sco
     // 同矩阵不同子行之间交叉：r0 × r1
     let same_matrix_samples = vec![
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&m_both_high),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_both_high),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&m_both_low),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_both_low),
         },
         CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&m_partial_only_r1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_partial_only_r1),
         },
     ];
-    let self_res = compute_cross_tab(
+    let self_res = 交叉计算(
         &matrix,
         Some(mrows[0].id),
         &matrix,

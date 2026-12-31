@@ -252,7 +252,7 @@ async fn read_public_survey(
     id: Uuid,
 ) -> AppResult<PublicSurvey> {
     let now = repository::now_micros();
-    let (survey, version) = load_public_survey(state, id, now).await?;
+    let (survey, mode, version) = load_public_survey(state, id, now).await?;
     // 未到定时开放时间直接拒绝，避免提前抓包读取题目内容。
     ensure_open(survey.open_at, now)?;
     enforce_access_code_gate(
@@ -262,8 +262,7 @@ async fn read_public_survey(
         id,
         survey.access_code_hash.as_deref(),
     )?;
-    let mode = survey.mode.unwrap_or(FillingMode::Anonymous);
-    // anonymous 与尚未设置的模式完全不解释 Cookie；只有 login_once 才要求有效会话。
+    // anonymous 完全不解释 Cookie；只有 login_once 才要求有效会话。
     if mode == FillingMode::LoginOnce {
         let respondent_id = auth::authenticate(headers, &state.db).await?.id;
         ensure_not_submitted(&state.db, id, respondent_id).await?;
@@ -289,8 +288,7 @@ async fn read_public_survey(
 /// `open_at > now` 时正常返回 200，供前端以 `server_now` 校准倒计时。
 async fn read_public_survey_meta(state: &AppState, id: Uuid) -> AppResult<PublicSurveyMeta> {
     let now = repository::now_micros();
-    let (survey, version) = load_public_survey(state, id, now).await?;
-    let mode = survey.mode.unwrap_or(FillingMode::Anonymous);
+    let (survey, mode, version) = load_public_survey(state, id, now).await?;
     // 标题、说明与目的来自不可变的当前发布版本，不是仍可编辑的草稿。
     let document = version.prepared.document();
     Ok(PublicSurveyMeta {
@@ -328,7 +326,11 @@ async fn load_public_survey(
     state: &AppState,
     id: Uuid,
     now: DateTime<Utc>,
-) -> AppResult<(repository::SurveyMetaRow, Arc<repository::PublishedVersion>)> {
+) -> AppResult<(
+    repository::SurveyMetaRow,
+    FillingMode,
+    Arc<repository::PublishedVersion>,
+)> {
     // 元数据投影不包含 1 MiB 草稿；题面来自不可变的发布版本。
     let survey = survey::Entity::find_by_id(id)
         .select_only()
@@ -351,13 +353,16 @@ async fn load_public_survey(
         survey.taken_down,
         now,
     )?;
+    let mode = survey
+        .mode
+        .ok_or_else(|| AppError::internal("collecting survey has no mode"))?;
     let version_id = survey
         .current_version_id
         .ok_or_else(|| AppError::internal("collecting survey has no version"))?;
     let version = repository::load_version(&state.db, &state.versions, id, version_id)
         .await?
         .ok_or_else(|| AppError::internal("current version is missing"))?;
-    Ok((survey, version))
+    Ok((survey, mode, version))
 }
 
 async fn submit_response(

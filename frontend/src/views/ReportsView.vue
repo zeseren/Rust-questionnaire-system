@@ -201,11 +201,11 @@ const detailId = ref('')
 const detail = shallowRef<ResponseDetail | null>(null)
 const detailError = ref('')
 const detailBusy = ref(false)
-function formatRate(rate: number | null | undefined): string {
-  return rate == null ? '暂无' : `${(rate * 100).toFixed(1)}%`
+function formatRate(rate: number | null): string {
+  return rate === null ? '暂无' : `${(rate * 100).toFixed(1)}%`
 }
-function formatDuration(ms: number | null | undefined, empty = '暂无'): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return empty
+function formatDuration(ms: number | null, empty = '暂无'): string {
+  if (ms === null) return empty
   const seconds = ms / 1000
   if (seconds < 60) {
     return seconds < 10 ? `${seconds.toFixed(1)} 秒` : `${Math.round(seconds)} 秒`
@@ -222,7 +222,7 @@ function clearDurationFilter() {
   customDurationSeconds.value = ''
   apply()
 }
-function channelDisplay(channel: string | null | undefined): string {
+function channelDisplay(channel: string | null): string {
   if (!channel || channel === DIRECT_CHANNEL) return '直接访问'
   return channel
 }

@@ -64,17 +64,17 @@ const topMatrixMean = computed<number | null>(() => {
   if (props.question.type !== 'matrix_single') return null
   const means = props.question.rows
     .map((row) => row.mean)
-    .filter((value): value is number => value != null && Number.isFinite(value))
+    .filter((value): value is number => value !== null)
   if (means.length < 2) return null
   const max = Math.max(...means)
   const min = Math.min(...means)
   return max > min ? max : null
 })
-function formatScore(value: number | null | undefined): string {
-  return value == null || !Number.isFinite(value) ? '暂无数据' : value.toFixed(2)
+function formatScore(value: number | null): string {
+  return value === null ? '暂无数据' : value.toFixed(2)
 }
 function matrixMeanWidth(mean: number | null): string {
-  if (mean == null || !Number.isFinite(mean)) return '0%'
+  if (mean === null) return '0%'
   const { min, max } = matrixScale.value
   if (min < 0) {
     const span = max - min
@@ -84,13 +84,9 @@ function matrixMeanWidth(mean: number | null): string {
   const ceiling = Math.max(max, mean, 1)
   return `${Math.max(0, Math.min(100, (mean / ceiling) * 100))}%`
 }
-function matrixCell(row: MatrixRowStatistics, optionId: string): OptionFrequency | undefined {
-  return row.options.find((option) => option.option_id === optionId)
-}
-function matrixHeatLevel(option: OptionFrequency | undefined): number {
-  if (!option || option.count <= 0) return 0
-  const ratio = option.proportion ?? 0
-  if (ratio <= 0) return 0
+function matrixHeatLevel(option: OptionFrequency): number {
+  if (option.count <= 0 || option.proportion === null || option.proportion <= 0) return 0
+  const ratio = option.proportion
   if (ratio <= 0.15) return 1
   if (ratio <= 0.35) return 2
   if (ratio <= 0.55) return 3
@@ -297,18 +293,14 @@ function width(value: number | null) {
               <tr v-for="row in sortedMatrixRows" :key="row.row_id">
                 <th scope="row" class="crosstab-row-head">{{ row.label }}</th>
                 <td
-                  v-for="col in question.columns"
-                  :key="col.option_id"
+                  v-for="(option, colIndex) in row.options"
+                  :key="option.option_id"
                   class="crosstab-cell"
-                  :class="`is-heat-${matrixHeatLevel(matrixCell(row, col.option_id))}`"
-                  :title="`${row.label} · ${col.label}（${col.score} 分）：${matrixCell(row, col.option_id)?.count ?? 0} 份 · ${percent(matrixCell(row, col.option_id)?.proportion ?? null)}`"
+                  :class="`is-heat-${matrixHeatLevel(option)}`"
+                  :title="`${row.label} · ${option.label}（${question.columns[colIndex]!.score} 分）：${option.count} 份 · ${percent(option.proportion)}`"
                 >
-                  <span class="crosstab-cell-main mono">
-                    {{ percent(matrixCell(row, col.option_id)?.proportion ?? null) }}
-                  </span>
-                  <span class="crosstab-cell-sub mono">
-                    {{ matrixCell(row, col.option_id)?.count ?? 0 }} 份
-                  </span>
+                  <span class="crosstab-cell-main mono">{{ percent(option.proportion) }}</span>
+                  <span class="crosstab-cell-sub mono">{{ option.count }} 份</span>
                 </td>
                 <td class="crosstab-total-cell mono">{{ formatScore(row.mean) }}</td>
                 <td class="crosstab-total-cell mono">{{ row.answered_count }}</td>

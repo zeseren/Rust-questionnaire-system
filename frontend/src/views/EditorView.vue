@@ -62,8 +62,8 @@ import DraftPreview from '../components/DraftPreview.vue'
 import SurveyTemplatePicker from '../components/SurveyTemplatePicker.vue'
 import { createSurveyTemplate, surveyTemplates } from '../survey-templates'
 import type { SurveyTemplateId } from '../survey-templates'
-import { editorDisabledKey } from '../editor-context'
-import { documentDiagnostic, editorDraftKey, pipingCandidates } from '../editor-logic'
+import { editorDisabledKey, editorDraftKey } from '../editor-context'
+import { documentDiagnostic, pipingCandidates } from '../editor-logic'
 import type { PipingCandidate } from '../editor-logic'
 import '../editor.css'
 import { LogicError } from '../logic'
@@ -163,10 +163,9 @@ const openAtError = computed(() => {
     ? '定时开放时间必须早于截止时间。'
     : ''
 })
+const parsedMaxResponses = computed(() => parseMaxResponses(maxResponses.value))
 const maxResponsesError = computed(() =>
-  parseMaxResponses(maxResponses.value) === 'invalid'
-    ? '有效回收份数上限需为 1 至 1,000,000 之间的整数。'
-    : '',
+  parsedMaxResponses.value === 'invalid' ? '有效回收份数上限需为 1 至 1,000,000 之间的整数。' : '',
 )
 const accessCodeError = computed(() => {
   const trimmed = accessCodeInput.value.trim()
@@ -385,31 +384,27 @@ async function commit() {
     form.reportValidity()
     return
   }
-  const settingsError =
-    plazaCategoryError.value ||
-    openAtError.value ||
-    maxResponsesError.value ||
-    accessCodeError.value
-  if (settingsDirty.value && settingsError) {
-    workspace.value = 'settings'
-    error.value = settingsError
-    return
-  }
-  busy.value = true
-  error.value = ''
-  conflict.value = false
-  fieldError.value = null
   // 回收设置的入参在草稿保存前固定，避免步骤间互相覆盖。
   let collection: CollectionSettings | null = null
   if (settingsDirty.value) {
-    const parsedMax = parseMaxResponses(maxResponses.value)
-    if (parsedMax === 'invalid') {
-      busy.value = false
+    const parsedMax = parsedMaxResponses.value
+    const settingsError =
+      plazaCategoryError.value ||
+      openAtError.value ||
+      maxResponsesError.value ||
+      accessCodeError.value
+    if (settingsError || parsedMax === 'invalid') {
+      workspace.value = 'settings'
+      error.value = settingsError
       return
     }
     const patch = collectionPatch(current, parsedMax)
     if (Object.keys(patch).length) collection = patch
   }
+  busy.value = true
+  error.value = ''
+  conflict.value = false
+  fieldError.value = null
   let draftRevision = revision.value
   try {
     // 草稿 PUT 必须先用旧修订号检测其他窗口的编辑冲突；回收设置的响应不参与这一步。

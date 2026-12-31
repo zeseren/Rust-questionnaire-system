@@ -37,8 +37,8 @@ use crate::{
     http::{ApiPath, ApiQuery, Page, Pagination},
     repository,
     stats_math::{
-        CrossTabChiSquare, CrossTabColumn, CrossTabColumnTotal, CrossTabQuestionMeta, CrossTabRow,
-        CrossTabSample, CrossTabSampleSummary, compute_cross_tab, validate_cross_tab_questions,
+        CrossTabChiSquare, CrossTabColumn, CrossTabColumnTotal, CrossTabPlan, CrossTabQuestionMeta,
+        CrossTabRow, CrossTabSample, CrossTabSampleSummary,
     },
 };
 
@@ -455,10 +455,10 @@ async fn response_detail(
         .one(&state.db)
         .await?
         .ok_or_else(AppError::not_found)?;
-    // 版本不可变；按答卷绑定的版本加载题面，答案与三态直接使用提交时的持久化结果。
+    // 版本不可变且受 `(survey_id, version_id)` 外键约束；已查出的答卷必有对应版本。
     let version = repository::load_version(&state.db, &state.versions, id, row.version_id)
         .await?
-        .ok_or_else(AppError::not_found)?;
+        .ok_or_else(|| AppError::internal("response version is missing"))?;
     Ok(Json(ResponseDetail {
         receipt_id: row.id,
         version_id: version.id,
@@ -548,11 +548,11 @@ async fn question_responses(
     let total = responses.clone().count(&state.db).await?;
     let rows = responses
         .select_only()
-        .columns([
-            response::Column::Id,
-            response::Column::SubmittedAt,
-            response::Column::Answers,
-        ])
+        .columns([response::Column::Id, response::Column::SubmittedAt])
+        .column_as(
+            Expr::cust_with_values("\"responses\".\"answers\" -> $1", [question_key]),
+            "answer",
+        )
         .order_by_asc(response::Column::SubmittedAt)
         .order_by_asc(response::Column::Id)
         .offset(bounds.offset)
@@ -563,10 +563,7 @@ async fn question_responses(
     let items = rows
         .into_iter()
         .map(|row| -> AppResult<TextResponse> {
-            let Value::Object(mut answers) = row.answers else {
-                return Err(invalid_stored_answer());
-            };
-            let Some(Value::String(value)) = answers.remove(&question_key) else {
+            let Value::String(value) = row.answer else {
                 return Err(invalid_stored_answer());
             };
             Ok(TextResponse {
@@ -629,23 +626,34 @@ async fn statistics(
     } else {
         0
     };
-    let stored = filtered_responses(id, version_id, &range, &channel, None, min_duration_ms)
-        .select_only()
-        .columns(STORED_COLUMNS)
-        .order_by_asc(response::Column::SubmittedAt)
-        .order_by_asc(response::Column::Id)
-        .into_model::<StoredResponseRow>()
-        .all(&state.db)
-        .await?;
     let version_number = version.number;
     let document = version.prepared.document_arc();
-    // JSONB 解码与逐题汇总都在同一个阻塞任务内完成，避免两次线程切换。
-    let summary = tokio::task::spawn_blocking(move || {
-        let rows = decode_rows(stored)?;
-        summarize_report(&document, &rows)
-    })
-    .await
-    .map_err(|error| AppError::internal(error))??;
+    let with_states = document.logic.is_some();
+    let base_query = filtered_responses(id, version_id, &range, &channel, None, min_duration_ms)
+        .order_by_asc(response::Column::SubmittedAt)
+        .order_by_asc(response::Column::Id);
+    // 无规则版本不拉取也不解析 `question_states`；直接消费 JSONB 对象避免整行重建 BTreeMap。
+    let summary = if with_states {
+        let stored = base_query
+            .select_only()
+            .columns(STORED_COLUMNS)
+            .into_model::<StoredResponseRow>()
+            .all(&state.db)
+            .await?;
+        tokio::task::spawn_blocking(move || summarize_report(&document, &stored))
+            .await
+            .map_err(|error| AppError::internal(error))??
+    } else {
+        let stored = base_query
+            .select_only()
+            .columns(PLAIN_STORED_COLUMNS)
+            .into_model::<PlainStoredRow>()
+            .all(&state.db)
+            .await?;
+        tokio::task::spawn_blocking(move || summarize_report(&document, &stored))
+            .await
+            .map_err(|error| AppError::internal(error))??
+    };
     Ok(Json(StatisticsResponse {
         selection: range.selection(version_id, version_number),
         total_count: summary.total_count,
@@ -701,6 +709,7 @@ async fn export_csv(
         .ok_or_else(AppError::not_found)?;
     let document = version.prepared.document_arc();
     let version_number = version.number;
+    let with_states = document.logic.is_some();
     // 表头只编码一次，随后按 `(submitted_at, id)` 键集每 500 行读取一批；
     // 批次有界，既不会把整表答案一次性读入，也不会重复解析版本题面。
     // BOM 只在导出入口写入，让电子表格正确识别 UTF-8；内部编码函数不感知响应封装。
@@ -718,15 +727,32 @@ async fn export_csv(
             min_duration_ms,
             cursor,
             EXPORT_BATCH_ROWS,
+            with_states,
         )
         .await?;
-        let Some(last) = stored.last() else { break };
-        cursor = Some((last.submitted_at, last.id));
-        let batch_is_partial = (stored.len() as u64) < EXPORT_BATCH_ROWS;
+        let (batch_len, last_cursor) = match &stored {
+            ExportBatch::Plain(rows) => (
+                rows.len(),
+                rows.last().map(|row| (row.submitted_at, row.id)),
+            ),
+            ExportBatch::WithStates(rows) => (
+                rows.len(),
+                rows.last().map(|row| (row.submitted_at, row.id)),
+            ),
+        };
+        let Some(next_cursor) = last_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+        let batch_is_partial = (batch_len as u64) < EXPORT_BATCH_ROWS;
         let document = Arc::clone(&document);
-        let batch = tokio::task::spawn_blocking(move || {
-            let rows = decode_rows(stored)?;
-            encode_csv_rows(&document, version_id, version_number, &rows)
+        let batch = tokio::task::spawn_blocking(move || match &stored {
+            ExportBatch::Plain(rows) => {
+                encode_csv_rows(&document, version_id, version_number, rows)
+            }
+            ExportBatch::WithStates(rows) => {
+                encode_csv_rows(&document, version_id, version_number, rows)
+            }
         })
         .await
         .map_err(|error| AppError::internal(error))??;
@@ -860,58 +886,92 @@ async fn load_cross_tab(
     let version = repository::load_version(&state.db, &state.versions, survey_id, version_id)
         .await?
         .ok_or_else(AppError::not_found)?;
-    // 查答卷之前先校验两题归属、题型与矩阵子行，非法请求快速返回 404/422。
-    let _ = validate_cross_tab_questions(
+    // 查答卷之前一次性校验两题归属、题型与矩阵子行并构建执行计划，非法请求快速返回 404/422。
+    let plan = CrossTabPlan::parse(
         &version.prepared.document().questions,
         query.row_question_id,
         query.row_sub_id,
         query.col_question_id,
         query.col_sub_id,
     )?;
-    // 交叉分析只统计有效完成样本，只投影 answers 与 question_states 两列。
-    let stored = filtered_responses(
+    // 交叉分析只统计有效完成样本；无规则版本不查询 `question_states` 列。
+    let with_states = version.prepared.document().logic.is_some();
+    let base_query = filtered_responses(
         survey_id,
         version_id,
         &range,
         &channel,
         Some(Outcome::Complete),
         min_duration_ms,
-    )
-    .select_only()
-    .columns([response::Column::Answers, response::Column::QuestionStates])
-    .into_model::<CrossTabStoredRow>()
-    .all(&state.db)
-    .await?;
-    let document = version.prepared.document_arc();
-    let row_question_id = query.row_question_id;
-    let row_sub_id = query.row_sub_id;
-    let col_question_id = query.col_question_id;
-    let col_sub_id = query.col_sub_id;
+    );
+    enum CrossTabRows {
+        Plain(Vec<Value>),
+        WithStates(Vec<CrossTabStoredRow>),
+    }
+    let rows = if with_states {
+        CrossTabRows::WithStates(
+            base_query
+                .select_only()
+                .columns([response::Column::Answers, response::Column::QuestionStates])
+                .into_model::<CrossTabStoredRow>()
+                .all(&state.db)
+                .await?,
+        )
+    } else {
+        CrossTabRows::Plain(
+            base_query
+                .select_only()
+                .column(response::Column::Answers)
+                .into_tuple::<Value>()
+                .all(&state.db)
+                .await?,
+        )
+    };
     let computed = tokio::task::spawn_blocking(move || {
-        let (row_q, col_q) = validate_cross_tab_questions(
-            &document.questions,
-            row_question_id,
-            row_sub_id,
-            col_question_id,
-            col_sub_id,
-        )?;
-        let row_key = row_question_id.to_string();
-        let col_key = col_question_id.to_string();
-        let mut samples = Vec::with_capacity(stored.len());
-        for item in &stored {
-            let answers = item.answers.as_object().ok_or_else(invalid_stored_answer)?;
-            let states = item
-                .question_states
-                .as_object()
-                .ok_or_else(invalid_stored_answer)?;
-            samples.push(CrossTabSample {
-                row_state: parse_stored_answer_state(states, &row_key)?,
-                row_answer: answers.get(&row_key),
-                col_state: parse_stored_answer_state(states, &col_key)?,
-                col_answer: answers.get(&col_key),
-            });
+        let row_key = plan.row_key();
+        let col_key = plan.col_key();
+        match &rows {
+            CrossTabRows::Plain(stored) => {
+                let mut samples = Vec::with_capacity(stored.len());
+                for item in stored {
+                    let answers = item.as_object().ok_or_else(invalid_stored_answer)?;
+                    let row_answer = answers.get(row_key);
+                    let col_answer = answers.get(col_key);
+                    samples.push(CrossTabSample {
+                        row_state: if row_answer.is_some() {
+                            AnswerState::Answered
+                        } else {
+                            AnswerState::Unanswered
+                        },
+                        row_answer,
+                        col_state: if col_answer.is_some() {
+                            AnswerState::Answered
+                        } else {
+                            AnswerState::Unanswered
+                        },
+                        col_answer,
+                    });
+                }
+                plan.compute(&samples)
+            }
+            CrossTabRows::WithStates(stored) => {
+                let mut samples = Vec::with_capacity(stored.len());
+                for item in stored {
+                    let answers = item.answers.as_object().ok_or_else(invalid_stored_answer)?;
+                    let states = item
+                        .question_states
+                        .as_object()
+                        .ok_or_else(invalid_stored_answer)?;
+                    samples.push(CrossTabSample {
+                        row_state: parse_stored_answer_state(states, row_key)?,
+                        row_answer: answers.get(row_key),
+                        col_state: parse_stored_answer_state(states, col_key)?,
+                        col_answer: answers.get(col_key),
+                    });
+                }
+                plan.compute(&samples)
+            }
         }
-        compute_cross_tab(row_q, row_sub_id, col_q, col_sub_id, &samples)
     })
     .await
     .map_err(|error| AppError::internal(error))??;
@@ -933,17 +993,15 @@ async fn load_cross_tab(
 fn parse_stored_answer_state(
     states: &serde_json::Map<String, Value>,
     question_key: &str,
-) -> AppResult<Option<AnswerState>> {
-    let Some(value) = states.get(question_key) else {
-        return Ok(None);
-    };
-    let Some(text) = value.as_str() else {
-        return Err(invalid_stored_answer());
-    };
+) -> AppResult<AnswerState> {
+    let text = states
+        .get(question_key)
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_stored_answer)?;
     match text {
-        "answered" => Ok(Some(AnswerState::Answered)),
-        "unanswered" => Ok(Some(AnswerState::Unanswered)),
-        "skipped" => Ok(Some(AnswerState::Skipped)),
+        "answered" => Ok(AnswerState::Answered),
+        "unanswered" => Ok(AnswerState::Unanswered),
+        "skipped" => Ok(AnswerState::Skipped),
         _ => Err(invalid_stored_answer()),
     }
 }
@@ -1068,7 +1126,7 @@ struct ResponseContent {
 struct TextRow {
     id: Uuid,
     submitted_at: DateTime<Utc>,
-    answers: Value,
+    answer: Value,
 }
 
 /// 交叉分析专用的最小列投影：仅读取答案与三态两列。
@@ -1078,7 +1136,28 @@ struct CrossTabStoredRow {
     question_states: Value,
 }
 
-/// 导出与统计共用的持久化行投影；不携带填写者身份或幂等哈希。
+/// 无规则版本导出与统计共用的持久化行投影：不拉取 `question_states`，也不携带填写者身份或幂等哈希。
+#[derive(FromQueryResult)]
+struct PlainStoredRow {
+    id: Uuid,
+    submitted_at: DateTime<Utc>,
+    answers: Value,
+    outcome: Outcome,
+    channel: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+/// 与 `PlainStoredRow` 字段同序的列投影。
+const PLAIN_STORED_COLUMNS: [response::Column; 6] = [
+    response::Column::Id,
+    response::Column::SubmittedAt,
+    response::Column::Answers,
+    response::Column::Outcome,
+    response::Column::Channel,
+    response::Column::DurationMs,
+];
+
+/// 有规则版本导出与统计共用的持久化行投影；不携带填写者身份或幂等哈希。
 #[derive(FromQueryResult)]
 struct StoredResponseRow {
     id: Uuid,
@@ -1100,6 +1179,11 @@ const STORED_COLUMNS: [response::Column; 7] = [
     response::Column::Channel,
     response::Column::DurationMs,
 ];
+
+enum ExportBatch {
+    Plain(Vec<PlainStoredRow>),
+    WithStates(Vec<StoredResponseRow>),
+}
 
 fn filtered_responses(
     survey_id: Uuid,
@@ -1137,7 +1221,8 @@ fn filtered_responses(
     query
 }
 
-/// 键集分页读取导出行：时间与回执同时比较，避免同一微秒内的记录被跳过或重复。
+/// 键集分页读取导出行：时间与回执同时比较，避免同一微秒内的记录被跳过或重复；
+/// 无规则版本不查询 `question_states` 列。
 #[allow(clippy::too_many_arguments)]
 async fn fetch_export_batch(
     db: &impl ConnectionTrait,
@@ -1149,7 +1234,8 @@ async fn fetch_export_batch(
     min_duration_ms: Option<i64>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u64,
-) -> AppResult<Vec<StoredResponseRow>> {
+    with_states: bool,
+) -> AppResult<ExportBatch> {
     let mut query = filtered_responses(
         survey_id,
         version_id,
@@ -1157,9 +1243,7 @@ async fn fetch_export_batch(
         channel,
         outcome,
         min_duration_ms,
-    )
-    .select_only()
-    .columns(STORED_COLUMNS);
+    );
     if let Some((submitted_at, id)) = after {
         query = query.filter(
             Condition::any()
@@ -1171,16 +1255,124 @@ async fn fetch_export_batch(
                 ),
         );
     }
-    Ok(query
+    let query = query
         .order_by_asc(response::Column::SubmittedAt)
         .order_by_asc(response::Column::Id)
-        .limit(limit)
-        .into_model::<StoredResponseRow>()
-        .all(db)
-        .await?)
+        .limit(limit);
+    if with_states {
+        Ok(ExportBatch::WithStates(
+            query
+                .select_only()
+                .columns(STORED_COLUMNS)
+                .into_model::<StoredResponseRow>()
+                .all(db)
+                .await?,
+        ))
+    } else {
+        Ok(ExportBatch::Plain(
+            query
+                .select_only()
+                .columns(PLAIN_STORED_COLUMNS)
+                .into_model::<PlainStoredRow>()
+                .all(db)
+                .await?,
+        ))
+    }
 }
 
-/// 已解码的一条答卷：答案、持久化三态、流程终点、分发渠道与填答耗时。
+/// 报表统计与 CSV 导出共用的只读答卷视图：生产路径直接借用 JSONB 对象零分配访问，
+/// 单元测试通过 `SnapshotRow` 传入内存夹具。
+pub(crate) trait ReportRow {
+    fn receipt_id(&self) -> Uuid;
+    fn submitted_at(&self) -> DateTime<Utc>;
+    fn outcome(&self) -> Outcome;
+    fn channel(&self) -> Option<&str>;
+    fn duration_ms(&self) -> Option<i64>;
+    fn has_states(&self) -> bool;
+    fn answer(&self, question_id: Uuid, question_key: &str) -> AppResult<Option<&Value>>;
+    fn state(&self, question_id: Uuid, question_key: &str) -> AppResult<AnswerState>;
+}
+
+impl ReportRow for PlainStoredRow {
+    fn receipt_id(&self) -> Uuid {
+        self.id
+    }
+
+    fn submitted_at(&self) -> DateTime<Utc> {
+        self.submitted_at
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    fn duration_ms(&self) -> Option<i64> {
+        self.duration_ms
+    }
+
+    fn has_states(&self) -> bool {
+        false
+    }
+
+    fn answer(&self, _question_id: Uuid, question_key: &str) -> AppResult<Option<&Value>> {
+        let answers = self.answers.as_object().ok_or_else(invalid_stored_answer)?;
+        Ok(answers.get(question_key))
+    }
+
+    fn state(&self, question_id: Uuid, question_key: &str) -> AppResult<AnswerState> {
+        Ok(if self.answer(question_id, question_key)?.is_some() {
+            AnswerState::Answered
+        } else {
+            AnswerState::Unanswered
+        })
+    }
+}
+
+impl ReportRow for StoredResponseRow {
+    fn receipt_id(&self) -> Uuid {
+        self.id
+    }
+
+    fn submitted_at(&self) -> DateTime<Utc> {
+        self.submitted_at
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    fn duration_ms(&self) -> Option<i64> {
+        self.duration_ms
+    }
+
+    fn has_states(&self) -> bool {
+        true
+    }
+
+    fn answer(&self, _question_id: Uuid, question_key: &str) -> AppResult<Option<&Value>> {
+        let answers = self.answers.as_object().ok_or_else(invalid_stored_answer)?;
+        Ok(answers.get(question_key))
+    }
+
+    fn state(&self, _question_id: Uuid, question_key: &str) -> AppResult<AnswerState> {
+        let states = self
+            .question_states
+            .as_object()
+            .ok_or_else(invalid_stored_answer)?;
+        parse_stored_answer_state(states, question_key)
+    }
+}
+
+/// 单元测试专用的内存答卷夹具：携带显式答案与三态映射。
+#[cfg(test)]
 pub(crate) struct SnapshotRow {
     pub(crate) receipt_id: Uuid,
     pub(crate) submitted_at: DateTime<Utc>,
@@ -1191,20 +1383,42 @@ pub(crate) struct SnapshotRow {
     pub(crate) duration_ms: Option<i64>,
 }
 
-fn snapshot_row(stored: StoredResponseRow) -> AppResult<SnapshotRow> {
-    Ok(SnapshotRow {
-        receipt_id: stored.id,
-        submitted_at: stored.submitted_at,
-        answers: serde_json::from_value(stored.answers)?,
-        question_states: serde_json::from_value(stored.question_states)?,
-        outcome: stored.outcome,
-        channel: stored.channel,
-        duration_ms: stored.duration_ms,
-    })
-}
+#[cfg(test)]
+impl ReportRow for SnapshotRow {
+    fn receipt_id(&self) -> Uuid {
+        self.receipt_id
+    }
 
-fn decode_rows(stored: Vec<StoredResponseRow>) -> AppResult<Vec<SnapshotRow>> {
-    stored.into_iter().map(snapshot_row).collect()
+    fn submitted_at(&self) -> DateTime<Utc> {
+        self.submitted_at
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    fn duration_ms(&self) -> Option<i64> {
+        self.duration_ms
+    }
+
+    fn has_states(&self) -> bool {
+        true
+    }
+
+    fn answer(&self, question_id: Uuid, _question_key: &str) -> AppResult<Option<&Value>> {
+        Ok(self.answers.get(&question_id))
+    }
+
+    fn state(&self, question_id: Uuid, _question_key: &str) -> AppResult<AnswerState> {
+        self.question_states
+            .get(&question_id)
+            .copied()
+            .ok_or_else(invalid_stored_answer)
+    }
 }
 
 /// 统计响应的固定部分：总数、完成/甄别率、耗时摘要、分日双序列趋势、渠道聚合与逐题统计。
@@ -1220,25 +1434,25 @@ pub(crate) struct ReportStatistics {
     pub(crate) questions: Vec<QuestionStatistics>,
 }
 
-pub(crate) fn summarize_report(
+pub(crate) fn summarize_report<R: ReportRow>(
     document: &Document,
-    rows: &[SnapshotRow],
+    rows: &[R],
 ) -> AppResult<ReportStatistics> {
     let mut dates = BTreeMap::<NaiveDate, (u64, u64)>::new();
-    let mut channel_buckets = BTreeMap::<Option<String>, (u64, u64)>::new();
-    let mut complete: Vec<&SnapshotRow> = Vec::new();
+    let mut channel_buckets = BTreeMap::<Option<&str>, (u64, u64)>::new();
+    let mut complete: Vec<&R> = Vec::new();
     let mut screen_out_count = 0u64;
     for row in rows {
         // 趋势与渠道聚合均覆盖全部正式提交（含筛选结束），与 total_count 一致。
         let day = dates
             .entry(
-                row.submitted_at
+                row.submitted_at()
                     .with_timezone(&SHANGHAI_OFFSET)
                     .date_naive(),
             )
             .or_insert((0, 0));
-        let channel = channel_buckets.entry(row.channel.clone()).or_insert((0, 0));
-        match row.outcome {
+        let channel = channel_buckets.entry(row.channel()).or_insert((0, 0));
+        match row.outcome() {
             Outcome::Complete => {
                 day.0 += 1;
                 channel.0 += 1;
@@ -1265,7 +1479,7 @@ pub(crate) fn summarize_report(
         .into_iter()
         .map(
             |(channel, (complete_count, screen_out_count))| ChannelCount {
-                channel,
+                channel: channel.map(str::to_owned),
                 total_count: complete_count + screen_out_count,
                 complete_count,
                 screen_out_count,
@@ -1307,8 +1521,8 @@ pub(crate) fn summarize_report(
 }
 
 /// 汇总过滤后有效完成样本的填答耗时（仅统计非空 `duration_ms`）。
-pub(crate) fn summarize_duration(rows: &[&SnapshotRow]) -> DurationSummary {
-    let mut durations: Vec<i64> = rows.iter().filter_map(|row| row.duration_ms).collect();
+fn summarize_duration<R: ReportRow>(rows: &[&R]) -> DurationSummary {
+    let mut durations: Vec<i64> = rows.iter().filter_map(|row| row.duration_ms()).collect();
     let n = durations.len();
     if n == 0 {
         return DurationSummary {
@@ -1337,19 +1551,23 @@ pub(crate) fn summarize_duration(rows: &[&SnapshotRow]) -> DurationSummary {
 }
 
 /// 各题只统计 `outcome = complete` 的样本；筛选结束不计入任何题目分母。
-fn summarize_complete_question(
+fn summarize_complete_question<R: ReportRow>(
     question: &Question,
-    rows: &[&SnapshotRow],
+    rows: &[&R],
 ) -> AppResult<QuestionStatistics> {
     let mut answered_count = 0u64;
     let mut skipped_count = 0u64;
+    let mut id_buf = Uuid::encode_buffer();
+    let question_key: &str = question.id.hyphenated().encode_lower(&mut id_buf);
     let is_multiple = matches!(&question.kind, QuestionKind::MultipleChoice { .. });
     let is_textarea = matches!(&question.kind, QuestionKind::Textarea { .. });
     let statistics = match &question.kind {
         QuestionKind::SingleChoice { options } | QuestionKind::MultipleChoice { options, .. } => {
             let options = summarize_choices(
                 options,
+                is_multiple,
                 question.id,
+                question_key,
                 rows,
                 &mut answered_count,
                 &mut skipped_count,
@@ -1365,8 +1583,17 @@ fn summarize_complete_question(
         }
         QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
             // 正文通过文本答案分页接口读取；统计只保留计数与三态。
-            for row in rows {
-                let _ = observe_row(row, question.id, &mut answered_count, &mut skipped_count);
+            for &row in rows {
+                if let Some(value) = observe_row(
+                    row,
+                    question.id,
+                    question_key,
+                    &mut answered_count,
+                    &mut skipped_count,
+                )? && !value.is_string()
+                {
+                    return Err(invalid_stored_answer());
+                }
             }
             if is_textarea {
                 QuestionStatisticsData::Textarea {}
@@ -1378,10 +1605,14 @@ fn summarize_complete_question(
             let mut mean = 0.0;
             let mut min: Option<f64> = None;
             let mut max: Option<f64> = None;
-            for row in rows {
-                if let Some(value) =
-                    observe_row(row, question.id, &mut answered_count, &mut skipped_count)
-                {
+            for &row in rows {
+                if let Some(value) = observe_row(
+                    row,
+                    question.id,
+                    question_key,
+                    &mut answered_count,
+                    &mut skipped_count,
+                )? {
                     let value = value.as_f64().ok_or_else(invalid_stored_answer)?;
                     update_mean(&mut mean, value, answered_count);
                     min = Some(min.map_or(value, |previous| previous.min(value)));
@@ -1397,10 +1628,14 @@ fn summarize_complete_question(
         QuestionKind::Rating { min, max, .. } => {
             let mut distribution = BTreeMap::<i32, u64>::new();
             let mut sum = 0.0;
-            for row in rows {
-                if let Some(value) =
-                    observe_row(row, question.id, &mut answered_count, &mut skipped_count)
-                {
+            for &row in rows {
+                if let Some(value) = observe_row(
+                    row,
+                    question.id,
+                    question_key,
+                    &mut answered_count,
+                    &mut skipped_count,
+                )? {
                     // 写入前已校验整数与 i32 范围；规范化 JSON 可能保存为 0.0。
                     let value = value.as_f64().ok_or_else(invalid_stored_answer)?;
                     *distribution.entry(value as i32).or_default() += 1;
@@ -1424,6 +1659,7 @@ fn summarize_complete_question(
             matrix_rows,
             columns,
             question.id,
+            question_key,
             rows,
             &mut answered_count,
             &mut skipped_count,
@@ -1441,52 +1677,95 @@ fn summarize_complete_question(
     })
 }
 
-// 统计单行答题状态：规则跳过单独计数，命中答案则累加有效回答数并返回答案原文。
-fn observe_row<'a>(
-    row: &'a SnapshotRow,
+/// 统计单行答题状态：显式携带三态表时严格校验 `(state, answer)` 一致性，
+/// 无规则生产行直接以答案是否存在区分已答与未答。
+fn observe_row<'a, R: ReportRow>(
+    row: &'a R,
     question_id: Uuid,
+    question_key: &str,
     answered_count: &mut u64,
     skipped_count: &mut u64,
-) -> Option<&'a Value> {
-    if row.question_states.get(&question_id) == Some(&AnswerState::Skipped) {
-        *skipped_count += 1;
+) -> AppResult<Option<&'a Value>> {
+    let answer = row.answer(question_id, question_key)?;
+    if row.has_states() {
+        match (row.state(question_id, question_key)?, answer) {
+            (AnswerState::Skipped, None) => {
+                *skipped_count += 1;
+                Ok(None)
+            }
+            (AnswerState::Unanswered, None) => Ok(None),
+            (AnswerState::Answered, Some(value)) => {
+                *answered_count += 1;
+                Ok(Some(value))
+            }
+            _ => Err(invalid_stored_answer()),
+        }
+    } else if let Some(value) = answer {
+        *answered_count += 1;
+        Ok(Some(value))
+    } else {
+        Ok(None)
     }
-    let value = row.answers.get(&question_id)?;
-    *answered_count += 1;
-    Some(value)
 }
 
-fn summarize_choices(
+fn summarize_choices<R: ReportRow>(
     options: &[Choice],
+    multiple: bool,
     question_id: Uuid,
-    rows: &[&SnapshotRow],
+    question_key: &str,
+    rows: &[&R],
     answered_count: &mut u64,
     skipped_count: &mut u64,
 ) -> AppResult<Vec<OptionFrequency>> {
-    let mut counts = HashMap::<&str, u64>::with_capacity(options.len());
-    for row in rows {
-        let Some(value) = observe_row(row, question_id, answered_count, skipped_count) else {
+    let option_index: HashMap<String, usize> = options
+        .iter()
+        .enumerate()
+        .map(|(idx, option)| (option.id.to_string(), idx))
+        .collect();
+    let mut counts = vec![0u64; options.len()];
+    let mut seen = Vec::with_capacity(if multiple { options.len().min(8) } else { 0 });
+    for &row in rows {
+        let Some(value) = observe_row(
+            row,
+            question_id,
+            question_key,
+            answered_count,
+            skipped_count,
+        )?
+        else {
             continue;
         };
-        match value {
-            Value::String(option) => *counts.entry(option.as_str()).or_default() += 1,
-            Value::Array(options) => {
-                for option in options {
-                    *counts
-                        .entry(option.as_str().ok_or_else(invalid_stored_answer)?)
-                        .or_default() += 1;
-                }
+        if multiple {
+            let items = value.as_array().ok_or_else(invalid_stored_answer)?;
+            if items.is_empty() {
+                return Err(invalid_stored_answer());
             }
-            _ => return Err(invalid_stored_answer()),
+            seen.clear();
+            for item in items {
+                let option_id = item.as_str().ok_or_else(invalid_stored_answer)?;
+                let &idx = option_index
+                    .get(option_id)
+                    .ok_or_else(invalid_stored_answer)?;
+                if seen.contains(&idx) {
+                    return Err(invalid_stored_answer());
+                }
+                seen.push(idx);
+                counts[idx] += 1;
+            }
+        } else {
+            let option_id = value.as_str().ok_or_else(invalid_stored_answer)?;
+            let &idx = option_index
+                .get(option_id)
+                .ok_or_else(invalid_stored_answer)?;
+            counts[idx] += 1;
         }
     }
     let total_answered = *answered_count;
-    let mut id_buf = Uuid::encode_buffer();
     Ok(options
         .iter()
-        .map(|option| {
-            let id_str: &str = option.id.hyphenated().encode_lower(&mut id_buf);
-            let count = counts.get(id_str).copied().unwrap_or(0);
+        .enumerate()
+        .map(|(idx, option)| {
+            let count = counts[idx];
             OptionFrequency {
                 option_id: option.id,
                 label: option.label.clone(),
@@ -1498,11 +1777,12 @@ fn summarize_choices(
 }
 
 /// 矩阵单选 / 李克特量表题聚合：统计各子行已答/未答数、列频次占比、子行均分与总体均分。
-fn summarize_matrix_single(
+fn summarize_matrix_single<R: ReportRow>(
     matrix_rows: &[MatrixRow],
     columns: &[MatrixColumn],
     question_id: Uuid,
-    rows: &[&SnapshotRow],
+    question_key: &str,
+    rows: &[&R],
     answered_count: &mut u64,
     skipped_count: &mut u64,
 ) -> AppResult<QuestionStatisticsData> {
@@ -1518,8 +1798,15 @@ fn summarize_matrix_single(
         .collect();
     let mut counts = vec![vec![0u64; columns.len()]; matrix_rows.len()];
 
-    for row in rows {
-        let Some(value) = observe_row(row, question_id, answered_count, skipped_count) else {
+    for &row in rows {
+        let Some(value) = observe_row(
+            row,
+            question_id,
+            question_key,
+            answered_count,
+            skipped_count,
+        )?
+        else {
             continue;
         };
         let Value::Object(entries) = value else {
@@ -1542,50 +1829,48 @@ fn summarize_matrix_single(
     let applicable = rows.len() as u64 - *skipped_count;
     let mut row_mean_sum = 0.0_f64;
     let mut non_empty_rows = 0u64;
-    let row_stats: Vec<MatrixRowStatistics> = matrix_rows
-        .iter()
-        .enumerate()
-        .map(|(r_idx, matrix_row)| {
-            let row_counts = &counts[r_idx];
-            let row_answered: u64 = row_counts.iter().sum();
-            let row_unanswered = applicable.saturating_sub(row_answered);
-            let options: Vec<OptionFrequency> = columns
+    let mut row_stats = Vec::with_capacity(matrix_rows.len());
+    for (r_idx, matrix_row) in matrix_rows.iter().enumerate() {
+        let row_counts = &counts[r_idx];
+        let row_answered: u64 = row_counts.iter().sum();
+        let row_unanswered = applicable
+            .checked_sub(row_answered)
+            .ok_or_else(invalid_stored_answer)?;
+        let options: Vec<OptionFrequency> = columns
+            .iter()
+            .enumerate()
+            .map(|(c_idx, col)| {
+                let count = row_counts[c_idx];
+                OptionFrequency {
+                    option_id: col.id,
+                    label: col.label.clone(),
+                    count,
+                    proportion: (row_answered > 0).then_some(count as f64 / row_answered as f64),
+                }
+            })
+            .collect();
+        let mean = if row_answered > 0 {
+            let score_sum: i128 = row_counts
                 .iter()
                 .enumerate()
-                .map(|(c_idx, col)| {
-                    let count = row_counts[c_idx];
-                    OptionFrequency {
-                        option_id: col.id,
-                        label: col.label.clone(),
-                        count,
-                        proportion: (row_answered > 0)
-                            .then_some(count as f64 / row_answered as f64),
-                    }
-                })
-                .collect();
-            let mean = if row_answered > 0 {
-                let score_sum: i128 = row_counts
-                    .iter()
-                    .enumerate()
-                    .map(|(c_idx, &count)| i128::from(columns[c_idx].score) * i128::from(count))
-                    .sum();
-                let value = score_sum as f64 / row_answered as f64;
-                row_mean_sum += value;
-                non_empty_rows += 1;
-                Some(value)
-            } else {
-                None
-            };
-            MatrixRowStatistics {
-                row_id: matrix_row.id,
-                label: matrix_row.label.clone(),
-                answered_count: row_answered,
-                unanswered_count: row_unanswered,
-                options,
-                mean,
-            }
-        })
-        .collect();
+                .map(|(c_idx, &count)| i128::from(columns[c_idx].score) * i128::from(count))
+                .sum();
+            let value = score_sum as f64 / row_answered as f64;
+            row_mean_sum += value;
+            non_empty_rows += 1;
+            Some(value)
+        } else {
+            None
+        };
+        row_stats.push(MatrixRowStatistics {
+            row_id: matrix_row.id,
+            label: matrix_row.label.clone(),
+            answered_count: row_answered,
+            unanswered_count: row_unanswered,
+            options,
+            mean,
+        });
+    }
     let overall_mean = (non_empty_rows > 0).then_some(row_mean_sum / non_empty_rows as f64);
 
     Ok(QuestionStatisticsData::MatrixSingle {
@@ -1694,43 +1979,46 @@ pub(crate) fn encode_csv_header(document: &Document) -> AppResult<Vec<u8>> {
 }
 
 /// 一批答卷的 CSV 记录（不含表头）；调用方按批拼接。
-pub(crate) fn encode_csv_rows(
+pub(crate) fn encode_csv_rows<R: ReportRow>(
     document: &Document,
     version_id: Uuid,
     version_number: i32,
-    rows: &[SnapshotRow],
+    rows: &[R],
 ) -> AppResult<Vec<u8>> {
     let mut writer = csv_writer();
     let version_id = version_id.to_string();
     let version_number = version_number.to_string();
     let with_states = document.logic.is_some();
     let mut id_buf = Uuid::encode_buffer();
+    let mut question_key_buf = Uuid::encode_buffer();
     let mut duration_buf = String::with_capacity(16);
     let mut json_buf: Vec<u8> = Vec::with_capacity(128);
     for row in rows {
         write_cell(
             &mut writer,
-            row.receipt_id.hyphenated().encode_lower(&mut id_buf),
+            row.receipt_id().hyphenated().encode_lower(&mut id_buf),
         )?;
-        write_cell(&mut writer, outcome_text(row.outcome))?;
-        write_cell(&mut writer, row.channel.as_deref().unwrap_or(""))?;
+        write_cell(&mut writer, outcome_text(row.outcome()))?;
+        write_cell(&mut writer, row.channel().unwrap_or(""))?;
         duration_buf.clear();
-        if let Some(ms) = row.duration_ms {
+        if let Some(ms) = row.duration_ms() {
             write!(&mut duration_buf, "{ms}").map_err(|error| AppError::internal(error))?;
         }
         write_cell(&mut writer, &duration_buf)?;
         write_cell(&mut writer, &version_id)?;
         write_cell(&mut writer, &version_number)?;
         let timestamp = row
-            .submitted_at
+            .submitted_at()
             .with_timezone(&SHANGHAI_OFFSET)
             .to_rfc3339_opts(SecondsFormat::AutoSi, false);
         write_cell(&mut writer, &timestamp)?;
         for question in &document.questions {
+            let question_key: &str = question.id.hyphenated().encode_lower(&mut question_key_buf);
+            let answer = row.answer(question.id, question_key)?;
             match &question.kind {
                 QuestionKind::MatrixSingle {
                     rows: matrix_rows, ..
-                } => match row.answers.get(&question.id) {
+                } => match answer {
                     None => {
                         for _ in matrix_rows {
                             write_cell(&mut writer, "")?;
@@ -1749,7 +2037,7 @@ pub(crate) fn encode_csv_rows(
                     }
                     Some(_) => return Err(invalid_stored_answer()),
                 },
-                _ => match row.answers.get(&question.id) {
+                _ => match answer {
                     None => write_cell(&mut writer, "")?,
                     Some(Value::String(value)) => write_cell(&mut writer, value)?,
                     // 多选保持 JSON 数组，不用逗号连接，以免丢失集合与 CSV 字段边界。
@@ -1763,11 +2051,7 @@ pub(crate) fn encode_csv_rows(
                 },
             }
             if with_states {
-                let state = row
-                    .question_states
-                    .get(&question.id)
-                    .copied()
-                    .ok_or_else(invalid_stored_answer)?;
+                let state = row.state(question.id, question_key)?;
                 write_cell(&mut writer, state_text(state))?;
             }
         }

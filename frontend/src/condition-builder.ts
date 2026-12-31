@@ -144,41 +144,31 @@ function isRecord(raw: unknown): raw is Record<string, unknown> {
 function record(raw: unknown): Record<string, unknown> {
   return isRecord(raw) ? raw : {}
 }
-function keys(node: Record<string, unknown>, names: readonly string[]) {
-  return names.every((key) => key in node)
-}
 function readCondition(raw: unknown): SimpleCondition | null {
   const node = record(raw)
-  if (node.op === 'not' && keys(node, ['op', 'expression'])) {
+  if (node.op === 'not') {
     const child = readCondition(node.expression)
     if (child?.operator === 'answered') return { ...child, operator: 'not_answered' }
     if (child?.operator === 'selected') return { ...child, operator: 'not_selected' }
     if (child?.operator === 'row_answered') return { ...child, operator: 'row_not_answered' }
     if (child?.operator === 'row_selected') return { ...child, operator: 'row_not_selected' }
   }
-  if (
-    node.op === 'answered' &&
-    keys(node, ['op', 'question_id']) &&
-    typeof node.question_id === 'string'
-  )
+  if (node.op === 'answered' && typeof node.question_id === 'string')
     return { questionId: node.question_id, operator: 'answered', value: '' }
   if (
     node.op === 'selected' &&
-    keys(node, ['op', 'question_id', 'option_id']) &&
     typeof node.question_id === 'string' &&
     typeof node.option_id === 'string'
   )
     return { questionId: node.question_id, operator: 'selected', value: node.option_id }
   if (
     node.op === 'row_answered' &&
-    keys(node, ['op', 'question_id', 'row_id']) &&
     typeof node.question_id === 'string' &&
     typeof node.row_id === 'string'
   )
     return { questionId: node.question_id, rowId: node.row_id, operator: 'row_answered', value: '' }
   if (
     node.op === 'row_selected' &&
-    keys(node, ['op', 'question_id', 'row_id', 'option_id']) &&
     typeof node.question_id === 'string' &&
     typeof node.row_id === 'string' &&
     typeof node.option_id === 'string'
@@ -193,16 +183,13 @@ function readCondition(raw: unknown): SimpleCondition | null {
     right = record(node.right)
   if (
     node.op === 'compare' &&
-    keys(node, ['op', 'comparison', 'left', 'right']) &&
     typeof node.comparison === 'string' &&
     isComparisonOperator(node.comparison)
   ) {
     if (
       left.op === 'answer' &&
-      keys(left, ['op', 'question_id']) &&
       typeof left.question_id === 'string' &&
       (right.op === 'number' || right.op === 'text') &&
-      keys(right, ['op', 'value']) &&
       typeof right.value === 'string'
     )
       return {
@@ -213,11 +200,9 @@ function readCondition(raw: unknown): SimpleCondition | null {
       }
     if (
       left.op === 'row_score' &&
-      keys(left, ['op', 'question_id', 'row_id']) &&
       typeof left.question_id === 'string' &&
       typeof left.row_id === 'string' &&
       right.op === 'number' &&
-      keys(right, ['op', 'value']) &&
       typeof right.value === 'string'
     )
       return {
@@ -229,10 +214,8 @@ function readCondition(raw: unknown): SimpleCondition | null {
       }
     if (
       left.op === 'matrix_score' &&
-      keys(left, ['op', 'question_id']) &&
       typeof left.question_id === 'string' &&
       right.op === 'number' &&
-      keys(right, ['op', 'value']) &&
       typeof right.value === 'string'
     )
       return {
@@ -247,13 +230,9 @@ function readCondition(raw: unknown): SimpleCondition | null {
 
 export function readConditionGroup(raw: unknown): ConditionGroup | null {
   const node = record(raw)
-  if (node.op === 'boolean' && keys(node, ['op', 'value']) && typeof node.value === 'boolean')
+  if (node.op === 'boolean' && typeof node.value === 'boolean')
     return { mode: node.value ? 'always' : 'never', conditions: [] }
-  if (
-    (node.op === 'all' || node.op === 'any') &&
-    keys(node, ['op', 'expressions']) &&
-    Array.isArray(node.expressions)
-  ) {
+  if ((node.op === 'all' || node.op === 'any') && Array.isArray(node.expressions)) {
     const conditions = node.expressions.map(readCondition)
     if (conditions.every((condition) => condition !== null)) return { mode: node.op, conditions }
     return null

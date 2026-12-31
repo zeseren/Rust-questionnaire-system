@@ -224,8 +224,6 @@ pub(crate) fn build_plaza_queries(
            AND s.status = 'collecting' \
            AND s.taken_down = false \
            AND u.disabled = false \
-           AND s.category IS NOT NULL \
-           AND s.mode IS NOT NULL \
            AND (s.deadline IS NULL OR s.deadline > $1) \
            AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)",
     );
@@ -239,7 +237,7 @@ pub(crate) fn build_plaza_queries(
     }
     if let Some(keyword) = keyword {
         where_sql.push_str(&format!(
-            " AND strpos(lower(COALESCE(v.document ->> 'title', '')), lower(${next_param})) > 0"
+            " AND strpos(lower(v.document ->> 'title'), lower(${next_param})) > 0"
         ));
         base_values.push(keyword.to_owned().into());
         next_param += 1;
@@ -254,9 +252,9 @@ pub(crate) fn build_plaza_queries(
     let list_sql = format!(
         "SELECT \
             s.id AS id, \
-            COALESCE(v.document ->> 'title', '') AS title, \
-            left(COALESCE(v.document ->> 'description', ''), 160) AS description_excerpt, \
-            COALESCE(jsonb_array_length(v.document -> 'questions'), 0)::int AS question_count, \
+            v.document ->> 'title' AS title, \
+            left(v.document ->> 'description', 160) AS description_excerpt, \
+            jsonb_array_length(v.document -> 'questions')::int AS question_count, \
             s.category AS category, \
             s.mode AS mode, \
             s.open_at AS open_at, \

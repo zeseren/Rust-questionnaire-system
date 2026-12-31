@@ -203,7 +203,7 @@
 - 其他方法的写请求必须同时满足：
   - `Origin` 请求头精确等于 `Config.public_origin`；
   - `X-CSRF-Protection` 请求头等于 `1`。
-  
+
   不满足时返回 `403 csrf_rejected`，消息为“写请求必须来自配置的同源站点并携带 X-CSRF-Protection: 1”。CSRF 失败发生在限流之前，不消耗限流配额。
 - `POST /api/auth/login` 与 `POST /api/auth/register` 消耗认证限流桶，桶键为盲化客户端 IP，上限取 `AUTH_REQUESTS_PER_MINUTE`。
 - `POST /api/public/surveys/{id}/responses` 消耗公开提交限流桶，桶键为（盲化客户端 IP，问卷 ID），上限取 `SUBMISSIONS_PER_MINUTE`。

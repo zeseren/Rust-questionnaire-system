@@ -205,41 +205,58 @@ impl Renderer<'_> {
     }
 
     fn format_matrix_row_answer(&self, value: Option<&Value>, row_id: Uuid) -> Option<String> {
-        let map = value.and_then(Value::as_object)?;
+        let map = value?
+            .as_object()
+            .expect("projection.answers 已由 normalize_answer 规范化，矩阵答案必为 JSON 对象");
         let mut buf = Uuid::encode_buffer();
         let row_key = row_id.hyphenated().encode_lower(&mut buf);
         let column_id = map
-            .get(row_key)
-            .and_then(Value::as_str)
-            .and_then(crate::identity::parse)?;
+            .get(row_key)?
+            .as_str()
+            .and_then(crate::identity::parse)
+            .expect("projection.answers 已由 normalize_answer 规范化，矩阵列值必为合法 UUID");
         Some(self.label(column_id).to_owned())
     }
 
     fn format_question_answer(&self, question: &Question, value: Option<&Value>) -> Option<String> {
-        let value = value.filter(|v| !v.is_null())?;
+        let value = value?;
         match &question.kind {
             QuestionKind::SingleChoice { .. } => {
-                let option_id = value.as_str().and_then(crate::identity::parse)?;
+                let option_id = value.as_str().and_then(crate::identity::parse).expect(
+                    "projection.answers 已由 normalize_answer 规范化，单选答案必为合法 UUID",
+                );
                 Some(self.label(option_id).to_owned())
             }
             QuestionKind::MultipleChoice { .. } => {
-                let items = value.as_array()?;
+                let items = value
+                    .as_array()
+                    .expect("projection.answers 已由 normalize_answer 规范化，多选答案必为数组");
+                assert!(
+                    !items.is_empty(),
+                    "projection.answers 已由 normalize_answer 规范化，多选答案必非空"
+                );
                 let ids: Vec<Uuid> = items
                     .iter()
-                    .filter_map(|item| item.as_str().and_then(crate::identity::parse))
+                    .map(|item| {
+                        item.as_str().and_then(crate::identity::parse).expect(
+                            "projection.answers 已由 normalize_answer 规范化，多选项必为合法 UUID",
+                        )
+                    })
                     .collect();
-                if ids.is_empty() {
-                    return None;
-                }
                 Some(self.join_choice_labels(&ids))
             }
-            QuestionKind::Number { .. } | QuestionKind::Rating { .. } => value
-                .as_f64()
-                .filter(|number| number.is_finite())
-                .map(format_number),
-            QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
-                value.as_str().map(str::to_owned)
+            QuestionKind::Number { .. } | QuestionKind::Rating { .. } => {
+                let number = value.as_f64().filter(|number| number.is_finite()).expect(
+                    "projection.answers 已由 normalize_answer 规范化，数值答案必为有限数字",
+                );
+                Some(format_number(number))
             }
+            QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => Some(
+                value
+                    .as_str()
+                    .expect("projection.answers 已由 normalize_answer 规范化，文本答案必为字符串")
+                    .to_owned(),
+            ),
             QuestionKind::MatrixSingle { .. } => {
                 unreachable!("编译期已禁止直接对矩阵整题插值，只允许插值矩阵子行")
             }
@@ -307,7 +324,7 @@ pub(crate) fn compile_piping(
         return Ok(CompiledPiping::default());
     }
 
-    let aliases = resolve_document_aliases(logic, questions)?;
+    let aliases = resolve_document_aliases(logic, questions);
     let positions: BTreeMap<Uuid, usize> = questions
         .iter()
         .enumerate()

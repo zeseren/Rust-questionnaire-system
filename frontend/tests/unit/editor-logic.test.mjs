@@ -1,12 +1,7 @@
 //! 编辑期诊断：结构前置检查先于编译器，编译错误仍映射到可聚焦的编辑器目标。
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  documentDiagnostic,
-  flowErrorNodeIds,
-  logicDiagnostic,
-  pipingCandidates,
-} from '../../src/editor-logic.ts'
+import { documentDiagnostic, flowErrorNodeIds, pipingCandidates } from '../../src/editor-logic.ts'
 import { surveyDocument, textQuestion } from '../helpers/documents.mjs'
 import { readFlowDocument } from '../helpers/fixtures.mjs'
 
@@ -31,11 +26,15 @@ const focusOf = (diagnostic) => {
 // 无流程规则与合法流程都不产生诊断
 test('rule-free and valid flows produce no diagnostics', () => {
   assert.equal(
-    logicDiagnostic({ dsl_version: 1, semantics_version: 1, variables: [], rules: [] }, []),
+    documentDiagnostic(
+      surveyDocument([], {
+        logic: { dsl_version: 1, semantics_version: 1, variables: [], rules: [] },
+      }),
+    ),
     null,
   )
   const valid = document()
-  assert.equal(logicDiagnostic(valid.logic, valid.questions), null)
+  assert.equal(documentDiagnostic(valid), null)
 })
 
 // 结构错误返回题目归属、节点或整体流程的精确目标
@@ -113,7 +112,7 @@ test('structural errors report precise targets for question ownership, nodes, or
   for (const item of cases) {
     const current = document()
     const expected = item.mutate(current)
-    const diagnostic = logicDiagnostic(current.logic, current.questions)
+    const diagnostic = documentDiagnostic(current)
     assert.deepEqual(focusOf(diagnostic), expected, item.name)
     assert.ok(
       typeof diagnostic.message === 'string' && diagnostic.message.length > 0,
@@ -130,7 +129,7 @@ test('compile errors map paths to variables, rules, nodes, questions, or the edi
     op: 'answer',
     question_id: '00000000-0000-4000-8000-000000009999',
   }
-  assert.deepEqual(focusOf(logicDiagnostic(variable.logic, variable.questions)), {
+  assert.deepEqual(focusOf(documentDiagnostic(variable)), {
     target: `logic-variable-${variableId}`,
     path: '$.logic.variables[0].expression',
   })
@@ -140,14 +139,14 @@ test('compile errors map paths to variables, rules, nodes, questions, or the edi
     op: 'answer',
     question_id: rule.questions[1].id,
   }
-  assert.deepEqual(focusOf(logicDiagnostic(rule.logic, rule.questions)), {
+  assert.deepEqual(focusOf(documentDiagnostic(rule)), {
     target: 'logic-rule-0',
     path: '$.logic.rules[0].validate',
   })
 
   const node = document()
   node.logic.flow.nodes[1].branches[0].when.option_id = '00000000-0000-4000-8000-000000009999'
-  assert.deepEqual(focusOf(logicDiagnostic(node.logic, node.questions)), {
+  assert.deepEqual(focusOf(documentDiagnostic(node)), {
     target: `logic-node-${node.logic.flow.nodes[1].id}`,
     path: '$.logic.flow.nodes[1].branches[0].when',
   })
@@ -155,14 +154,14 @@ test('compile errors map paths to variables, rules, nodes, questions, or the edi
   const question = document()
   question.questions[1].id = question.questions[0].id
   question.logic.flow.nodes[2].question_ids = [question.questions[0].id]
-  assert.deepEqual(focusOf(logicDiagnostic(question.logic, question.questions)), {
+  assert.deepEqual(focusOf(documentDiagnostic(question)), {
     target: `question-${question.questions[0].id}`,
     path: '$.questions',
   })
 
   const fallback = document()
   fallback.logic.dsl_version = 2
-  assert.deepEqual(focusOf(logicDiagnostic(fallback.logic, fallback.questions)), {
+  assert.deepEqual(focusOf(documentDiagnostic(fallback)), {
     target: 'logic-editor',
     path: '$',
   })
@@ -173,7 +172,7 @@ test('non-domain exceptions are rethrown unchanged', () => {
   /** @type {import('../../src/types.ts').DocumentLogic & { self?: unknown }} */
   const logic = { dsl_version: 1, semantics_version: 1, variables: [], rules: [] }
   logic.self = logic
-  assert.throws(() => logicDiagnostic(logic, []), TypeError)
+  assert.throws(() => documentDiagnostic(surveyDocument([], { logic })), TypeError)
 })
 
 // Piping 编译错误生成精准中文诊断与跳转定位（含无 logic 普通问卷与分支合流场景）

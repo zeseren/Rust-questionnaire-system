@@ -12,13 +12,16 @@ use pest::{
     iterators::{Pair, Pairs},
     pratt_parser::{Assoc, Op, PrattParser},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
 
 use crate::domain::{Question, QuestionKind};
 use crate::flow::{FlowBranch, FlowDefinition, FlowNode, FlowOutcome};
-use crate::logic::{LogicError, LogicErrorCode, LogicValueType, check_budget, error};
+use crate::logic::{
+    Arithmetic, Comparison, Expression, LogicError, LogicErrorCode, LogicValueType, check_budget,
+    error,
+};
 use crate::logic_document::{ComputedVariable, DocumentLogic, QuestionRule};
 
 #[derive(pest_derive::Parser)]
@@ -1434,14 +1437,14 @@ pub(crate) enum ResolvedAlias {
 pub(crate) fn resolve_document_aliases(
     logic: Option<&DocumentLogic>,
     questions: &[Question],
-) -> Result<BTreeMap<String, ResolvedAlias>, LogicError> {
+) -> BTreeMap<String, ResolvedAlias> {
     let mut resolved = BTreeMap::new();
     match logic {
         Some(logic) => {
             let targets = binding_targets(logic, questions);
-            let aliases = assign_aliases(logic, &targets)?;
+            let mut aliases = assign_aliases(logic, &targets);
             for target in &targets {
-                let name = aliases[&target.id].clone();
+                let name = aliases.remove(&target.id).expect("目标身份已分配别名");
                 let entry = match target.kind {
                     TargetKind::Question => ResolvedAlias::Question(target.id),
                     TargetKind::Option => ResolvedAlias::Option(target.id),
@@ -1493,14 +1496,14 @@ pub(crate) fn resolve_document_aliases(
             }
         }
     }
-    Ok(resolved)
+    resolved
 }
 
 /// 分派最终别名：自定义别名优先，默认名与自定义别名冲突时追加后缀。
-fn assign_aliases(
-    logic: &DocumentLogic,
-    targets: &[BindingTarget],
-) -> Result<BTreeMap<Uuid, String>, LogicError> {
+///
+/// 调用方均已完成 `DocumentLogic::compile` 或 `CompilationContext::new` 全卷身份去重，
+/// 目标身份必互不重复。
+fn assign_aliases(logic: &DocumentLogic, targets: &[BindingTarget]) -> BTreeMap<Uuid, String> {
     // 只预占仍存在实体的自定义别名；已删除实体的别名不参与。
     let custom: BTreeSet<&str> = targets
         .iter()
@@ -1512,32 +1515,15 @@ fn assign_aliases(
             Some(alias) => alias.clone(),
             None => unique_alias(target.default.name(), |name| custom.contains(name)),
         };
-        // 题目与选项身份相撞时不能静默覆盖已有别名，否则文本会丢失一条绑定。
-        if aliases.insert(target.id, alias).is_some() {
-            return Err(error(LogicErrorCode::InvalidReference, "$", None));
-        }
+        assert!(
+            aliases.insert(target.id, alias).is_none(),
+            "编译期已保证全卷实体身份唯一"
+        );
     }
-    Ok(aliases)
+    aliases
 }
 
-/// 二元运算符由 (op, 名称) 反查符号；`all` / `any` 由表达式分支单独处理。
-fn binary_symbol(op: &str, name: &str) -> Option<&'static str> {
-    match (op, name) {
-        ("compare", "eq") => Some("=="),
-        ("compare", "ne") => Some("!="),
-        ("compare", "lt") => Some("<"),
-        ("compare", "le") => Some("<="),
-        ("compare", "gt") => Some(">"),
-        ("compare", "ge") => Some(">="),
-        ("arithmetic", "add") => Some("+"),
-        ("arithmetic", "subtract") => Some("-"),
-        ("arithmetic", "multiply") => Some("*"),
-        ("arithmetic", "divide") => Some("/"),
-        _ => None,
-    }
-}
-
-/// 文本序列化器：别名与单缓冲区按 TS `formatLogicText` 的顺序填充。
+/// 文本序列化器：别名与单缓冲区按既定格式顺序填充，依赖 `DocumentLogic::compile` 已确立的不变量。
 struct Formatter {
     aliases: BTreeMap<Uuid, String>,
     output: String,
@@ -1555,16 +1541,14 @@ impl Formatter {
         Self { aliases, output }
     }
 
-    fn bind(&mut self, category: &str, id: Uuid) -> Result<(), LogicError> {
-        // 预分派阶段已拒绝身份相撞；此处只按最终别名写出绑定。
-        let alias = alias(&self.aliases, id)?;
+    fn bind(&mut self, category: &str, id: Uuid) {
+        let alias = &self.aliases[&id];
         self.output.push('\n');
         write!(self.output, "bind {category} {alias} = \"{id}\";").expect("写入 String 不会失败");
-        Ok(())
     }
 
-    fn write_variable(&mut self, variable: &ComputedVariable) -> Result<(), LogicError> {
-        let alias = alias(&self.aliases, variable.id)?;
+    fn write_variable(&mut self, variable: &ComputedVariable) {
+        let alias = &self.aliases[&variable.id];
         self.output.push('\n');
         write!(
             self.output,
@@ -1572,27 +1556,20 @@ impl Formatter {
             variable.value_type.as_str()
         )
         .expect("写入 String 不会失败");
-        write_expression(&self.aliases, &mut self.output, &variable.expression)?;
+        write_expression(&self.aliases, &mut self.output, &variable.expression);
         self.output.push(';');
-        Ok(())
     }
 
-    fn write_rule(
-        &mut self,
-        keyword: &str,
-        question_id: Uuid,
-        raw: &Value,
-    ) -> Result<(), LogicError> {
-        let alias = alias(&self.aliases, question_id)?;
+    fn write_rule(&mut self, keyword: &str, question_id: Uuid, raw: &Value) {
+        let alias = &self.aliases[&question_id];
         self.output.push('\n');
         write!(self.output, "{keyword} {alias} = ").expect("写入 String 不会失败");
-        write_expression(&self.aliases, &mut self.output, raw)?;
+        write_expression(&self.aliases, &mut self.output, raw);
         self.output.push(';');
-        Ok(())
     }
 
-    fn write_flow(&mut self, flow: &FlowDefinition) -> Result<(), LogicError> {
-        let entry = alias(&self.aliases, flow.entry)?;
+    fn write_flow(&mut self, flow: &FlowDefinition) {
+        let entry = &self.aliases[&flow.entry];
         self.output.push('\n');
         write!(self.output, "entry {entry};").expect("写入 String 不会失败");
         for node in &flow.nodes {
@@ -1603,14 +1580,14 @@ impl Formatter {
                     question_ids,
                     next,
                 } => {
-                    let node = alias(&self.aliases, *id)?;
-                    let next = alias(&self.aliases, *next)?;
+                    let node = &self.aliases[id];
+                    let next = &self.aliases[next];
                     write!(self.output, "page {node} [").expect("写入 String 不会失败");
                     for (index, question_id) in question_ids.iter().enumerate() {
                         if index > 0 {
                             self.output.push_str(", ");
                         }
-                        self.output.push_str(alias(&self.aliases, *question_id)?);
+                        self.output.push_str(&self.aliases[question_id]);
                     }
                     write!(self.output, "] -> {next};").expect("写入 String 不会失败");
                 }
@@ -1619,15 +1596,15 @@ impl Formatter {
                     outcome,
                     message,
                 } => {
-                    let node = alias(&self.aliases, *id)?;
+                    let node = &self.aliases[id];
                     let outcome = match outcome {
                         FlowOutcome::Complete => "complete",
                         FlowOutcome::ScreenOut => "screen_out",
                     };
                     match message {
                         Some(text) => {
-                            let quoted = serde_json::to_string(text)
-                                .map_err(|_| error(LogicErrorCode::InvalidSyntax, "$", None))?;
+                            let quoted =
+                                serde_json::to_string(text).expect("字符串 JSON 转义不会失败");
                             write!(self.output, "end {node} = {outcome} {quoted};")
                                 .expect("写入 String 不会失败");
                         }
@@ -1642,219 +1619,322 @@ impl Formatter {
                     branches,
                     otherwise,
                 } => {
-                    let node = alias(&self.aliases, *id)?;
+                    let node = &self.aliases[id];
                     write!(self.output, "branch {node} {{").expect("写入 String 不会失败");
                     for branch in branches {
                         self.output.push_str("\n  when ");
-                        write_expression(&self.aliases, &mut self.output, &branch.when)?;
+                        write_expression(&self.aliases, &mut self.output, &branch.when);
                         self.output.push_str(" -> ");
-                        self.output.push_str(alias(&self.aliases, branch.target)?);
+                        self.output.push_str(&self.aliases[&branch.target]);
                         self.output.push(';');
                     }
                     self.output.push_str("\n  else -> ");
-                    self.output.push_str(alias(&self.aliases, *otherwise)?);
+                    self.output.push_str(&self.aliases[otherwise]);
                     self.output.push_str(";\n}");
                 }
             }
         }
-        Ok(())
     }
 }
 
-/// 查找已绑定别名；未知绑定返回 `invalid_reference`。
-fn alias(aliases: &BTreeMap<Uuid, String>, id: Uuid) -> Result<&str, LogicError> {
-    aliases
-        .get(&id)
-        .map(String::as_str)
-        .ok_or_else(|| error(LogicErrorCode::InvalidReference, "$", None))
+/// 将已通过编译校验的身份字符串解析为对应别名。
+fn ref_alias<'a>(aliases: &'a BTreeMap<Uuid, String>, raw: &str) -> &'a str {
+    let id = crate::identity::parse(raw).expect("已通过 compile 校验的身份引用必须是合法 UUID");
+    &aliases[&id]
 }
 
-/// 解析引用值并转换为别名；与 TS 端 `ref` 闭包语义一致。
-fn reference<'a>(aliases: &'a BTreeMap<Uuid, String>, id: &Value) -> Result<&'a str, LogicError> {
-    id.as_str()
-        .and_then(crate::identity::parse)
-        .ok_or_else(|| error(LogicErrorCode::InvalidReference, "$", None))
-        .and_then(|id| alias(aliases, id))
+/// 按类型化 AST 递归写出表达式；调用前已通过 `DocumentLogic::compile` 完整校验。
+fn write_expression(aliases: &BTreeMap<Uuid, String>, output: &mut String, raw: &Value) {
+    let expression =
+        Expression::deserialize(raw).expect("表达式已通过 DocumentLogic::compile 校验");
+    write_typed_expression(aliases, output, &expression);
 }
 
-/// 递归写入表达式节点；未知结构返回 `invalid_syntax`，运算符按 TS `binary` 表反查。
-fn write_expression(
+fn write_typed_expression(
     aliases: &BTreeMap<Uuid, String>,
     output: &mut String,
-    raw: &Value,
-) -> Result<(), LogicError> {
-    let invalid_syntax = || error(LogicErrorCode::InvalidSyntax, "$", None);
-    let Some(fields) = raw.as_object() else {
-        return Err(invalid_syntax());
-    };
-    let field = |name: &str| fields.get(name).ok_or_else(invalid_syntax);
-    let text = |name: &str| field(name)?.as_str().ok_or_else(invalid_syntax);
-    let op = text("op")?;
-    match op {
-        "boolean" => match field("value")? {
-            Value::Bool(true) => output.push_str("true"),
-            Value::Bool(false) => output.push_str("false"),
-            _ => return Err(invalid_syntax()),
-        },
-        "number" => {
-            let quoted = serde_json::to_string(text("value")?).map_err(|_| invalid_syntax())?;
+    expression: &Expression,
+) {
+    match expression {
+        Expression::Boolean { value } => {
+            output.push_str(if *value { "true" } else { "false" });
+        }
+        Expression::Number { value } => {
+            let quoted = serde_json::to_string(value).expect("字符串 JSON 转义不会失败");
             write!(output, "number({quoted})").expect("写入 String 不会失败");
         }
-        "text" => {
-            let quoted = serde_json::to_string(text("value")?).map_err(|_| invalid_syntax())?;
+        Expression::Text { value } => {
+            let quoted = serde_json::to_string(value).expect("字符串 JSON 转义不会失败");
             output.push_str(&quoted);
         }
-        "answer" | "answered" | "matrix_score" => {
-            let question = reference(aliases, field("question_id")?)?;
-            write!(output, "{op}({question})").expect("写入 String 不会失败");
-        }
-        "row_answered" | "row_answer" | "row_score" => {
-            let question = reference(aliases, field("question_id")?)?;
-            let row = reference(aliases, field("row_id")?)?;
-            write!(output, "{op}({question}, {row})").expect("写入 String 不会失败");
-        }
-        "row_selected" => {
-            let question = reference(aliases, field("question_id")?)?;
-            let row = reference(aliases, field("row_id")?)?;
-            let option = reference(aliases, field("option_id")?)?;
-            write!(output, "row_selected({question}, {row}, {option})")
+        Expression::Answer { question_id } => {
+            write!(output, "answer({})", ref_alias(aliases, question_id))
                 .expect("写入 String 不会失败");
         }
-        "variable" => {
-            output.push_str(reference(aliases, field("variable_id")?)?);
+        Expression::Answered { question_id } => {
+            write!(output, "answered({})", ref_alias(aliases, question_id))
+                .expect("写入 String 不会失败");
         }
-        "option" => {
-            output.push_str(reference(aliases, field("option_id")?)?);
+        Expression::MatrixScore { question_id } => {
+            write!(output, "matrix_score({})", ref_alias(aliases, question_id))
+                .expect("写入 String 不会失败");
         }
-        "selected" => {
-            let question = reference(aliases, field("question_id")?)?;
-            let option = reference(aliases, field("option_id")?)?;
-            write!(output, "selected({question}, {option})").expect("写入 String 不会失败");
+        Expression::RowAnswered {
+            question_id,
+            row_id,
+        } => {
+            write!(
+                output,
+                "row_answered({}, {})",
+                ref_alias(aliases, question_id),
+                ref_alias(aliases, row_id)
+            )
+            .expect("写入 String 不会失败");
         }
-        "contains_any" | "contains_all" => {
-            let option_ids = field("option_ids")?.as_array().ok_or_else(invalid_syntax)?;
-            let question = reference(aliases, field("question_id")?)?;
-            write!(output, "{op}({question}, [").expect("写入 String 不会失败");
-            for (index, option_id) in option_ids.iter().enumerate() {
-                if index > 0 {
-                    output.push_str(", ");
-                }
-                output.push_str(reference(aliases, option_id)?);
-            }
-            output.push_str("])");
+        Expression::RowAnswer {
+            question_id,
+            row_id,
+        } => {
+            write!(
+                output,
+                "row_answer({}, {})",
+                ref_alias(aliases, question_id),
+                ref_alias(aliases, row_id)
+            )
+            .expect("写入 String 不会失败");
         }
-        "not" => {
+        Expression::RowScore {
+            question_id,
+            row_id,
+        } => {
+            write!(
+                output,
+                "row_score({}, {})",
+                ref_alias(aliases, question_id),
+                ref_alias(aliases, row_id)
+            )
+            .expect("写入 String 不会失败");
+        }
+        Expression::RowSelected {
+            question_id,
+            row_id,
+            option_id,
+        } => {
+            write!(
+                output,
+                "row_selected({}, {}, {})",
+                ref_alias(aliases, question_id),
+                ref_alias(aliases, row_id),
+                ref_alias(aliases, option_id)
+            )
+            .expect("写入 String 不会失败");
+        }
+        Expression::Variable { variable_id } => {
+            output.push_str(ref_alias(aliases, variable_id));
+        }
+        Expression::Option { option_id } => {
+            output.push_str(ref_alias(aliases, option_id));
+        }
+        Expression::Selected {
+            question_id,
+            option_id,
+        } => {
+            write!(
+                output,
+                "selected({}, {})",
+                ref_alias(aliases, question_id),
+                ref_alias(aliases, option_id)
+            )
+            .expect("写入 String 不会失败");
+        }
+        Expression::ContainsAny {
+            question_id,
+            option_ids,
+        } => write_option_set(aliases, output, "contains_any", question_id, option_ids),
+        Expression::ContainsAll {
+            question_id,
+            option_ids,
+        } => write_option_set(aliases, output, "contains_all", question_id, option_ids),
+        Expression::Not { expression } => {
             output.push_str("!(");
-            write_expression(aliases, output, field("expression")?)?;
+            write_typed_expression(aliases, output, expression);
             output.push(')');
         }
-        "all" | "any" => {
-            let expressions = field("expressions")?
-                .as_array()
-                .ok_or_else(invalid_syntax)?;
-            output.push_str(op);
-            output.push('(');
-            for (index, child) in expressions.iter().enumerate() {
-                if index > 0 {
-                    output.push_str(", ");
-                }
-                write_expression(aliases, output, child)?;
-            }
-            output.push(')');
+        Expression::All { expressions } => {
+            write_logical_group(aliases, output, "all", expressions);
         }
-        "coalesce" => {
+        Expression::Any { expressions } => {
+            write_logical_group(aliases, output, "any", expressions);
+        }
+        Expression::Coalesce { value, fallback } => {
             output.push_str("coalesce(");
-            write_expression(aliases, output, field("value")?)?;
+            write_typed_expression(aliases, output, value);
             output.push_str(", ");
-            write_expression(aliases, output, field("fallback")?)?;
+            write_typed_expression(aliases, output, fallback);
             output.push(')');
         }
-        "length" => {
+        Expression::Length { value } => {
             output.push_str("length(");
-            write_expression(aliases, output, field("value")?)?;
+            write_typed_expression(aliases, output, value);
             output.push(')');
         }
-        "if" => {
+        Expression::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
             output.push_str("if ");
-            write_expression(aliases, output, field("condition")?)?;
+            write_typed_expression(aliases, output, condition);
             output.push_str(" then ");
-            write_expression(aliases, output, field("then_branch")?)?;
+            write_typed_expression(aliases, output, then_branch);
             output.push_str(" else ");
-            write_expression(aliases, output, field("else_branch")?)?;
+            write_typed_expression(aliases, output, else_branch);
             output.push_str(" end");
         }
-        "negate" => {
+        Expression::Negate { value } => {
             output.push_str("-(");
-            write_expression(aliases, output, field("value")?)?;
+            write_typed_expression(aliases, output, value);
             output.push(')');
         }
-        "contains" | "starts_with" => {
-            output.push_str(op);
-            output.push('(');
-            write_expression(aliases, output, field("text")?)?;
+        Expression::Contains { text, substring } => {
+            output.push_str("contains(");
+            write_typed_expression(aliases, output, text);
             output.push_str(", ");
-            let target = if op == "contains" {
-                field("substring")?
-            } else {
-                field("prefix")?
-            };
-            write_expression(aliases, output, target)?;
+            write_typed_expression(aliases, output, substring);
             output.push(')');
         }
-        "matches" => {
-            let quoted = serde_json::to_string(text("pattern")?).map_err(|_| invalid_syntax())?;
+        Expression::StartsWith { text, prefix } => {
+            output.push_str("starts_with(");
+            write_typed_expression(aliases, output, text);
+            output.push_str(", ");
+            write_typed_expression(aliases, output, prefix);
+            output.push(')');
+        }
+        Expression::Matches { text, pattern } => {
+            let quoted = serde_json::to_string(pattern).expect("字符串 JSON 转义不会失败");
             output.push_str("matches(");
-            write_expression(aliases, output, field("text")?)?;
+            write_typed_expression(aliases, output, text);
             write!(output, ", {quoted})").expect("写入 String 不会失败");
         }
-        "round" | "floor" | "ceil" => {
-            let digits = field("digits")?.as_u64().ok_or_else(invalid_syntax)?;
-            write!(output, "{op}(").expect("写入 String 不会失败");
-            write_expression(aliases, output, field("value")?)?;
-            if digits > 0 {
-                write!(output, ", {digits}").expect("写入 String 不会失败");
-            }
+        Expression::Round { value, digits } => {
+            write_rounding(aliases, output, "round", value, digits);
+        }
+        Expression::Floor { value, digits } => {
+            write_rounding(aliases, output, "floor", value, digits);
+        }
+        Expression::Ceil { value, digits } => {
+            write_rounding(aliases, output, "ceil", value, digits);
+        }
+        Expression::Compare {
+            comparison,
+            left,
+            right,
+        } => {
+            let operator = match comparison {
+                Comparison::Eq => "==",
+                Comparison::Ne => "!=",
+                Comparison::Lt => "<",
+                Comparison::Le => "<=",
+                Comparison::Gt => ">",
+                Comparison::Ge => ">=",
+            };
+            output.push('(');
+            write_typed_expression(aliases, output, left);
+            write!(output, " {operator} ").expect("写入 String 不会失败");
+            write_typed_expression(aliases, output, right);
             output.push(')');
         }
-        _ => {
-            // 二元运算符按 (op, comparison/operator) 反查符号，无法反查即拒绝。
-            let name = if op == "compare" {
-                text("comparison")?
-            } else {
-                text("operator")?
+        Expression::Arithmetic {
+            operator,
+            left,
+            right,
+        } => {
+            let symbol = match operator {
+                Arithmetic::Add => "+",
+                Arithmetic::Subtract => "-",
+                Arithmetic::Multiply => "*",
+                Arithmetic::Divide => "/",
             };
-            let operator = binary_symbol(op, name).ok_or_else(invalid_syntax)?;
             output.push('(');
-            write_expression(aliases, output, field("left")?)?;
-            output.push(' ');
-            output.push_str(operator);
-            output.push(' ');
-            write_expression(aliases, output, field("right")?)?;
+            write_typed_expression(aliases, output, left);
+            write!(output, " {symbol} ").expect("写入 String 不会失败");
+            write_typed_expression(aliases, output, right);
             output.push(')');
         }
     }
-    Ok(())
+}
+
+fn write_option_set(
+    aliases: &BTreeMap<Uuid, String>,
+    output: &mut String,
+    op: &str,
+    question_id: &str,
+    option_ids: &[String],
+) {
+    write!(output, "{op}({}, [", ref_alias(aliases, question_id)).expect("写入 String 不会失败");
+    for (index, option_id) in option_ids.iter().enumerate() {
+        if index > 0 {
+            output.push_str(", ");
+        }
+        output.push_str(ref_alias(aliases, option_id));
+    }
+    output.push_str("])");
+}
+
+fn write_logical_group(
+    aliases: &BTreeMap<Uuid, String>,
+    output: &mut String,
+    op: &str,
+    expressions: &[Expression],
+) {
+    output.push_str(op);
+    output.push('(');
+    for (index, child) in expressions.iter().enumerate() {
+        if index > 0 {
+            output.push_str(", ");
+        }
+        write_typed_expression(aliases, output, child);
+    }
+    output.push(')');
+}
+
+fn write_rounding(
+    aliases: &BTreeMap<Uuid, String>,
+    output: &mut String,
+    op: &str,
+    value: &Expression,
+    digits: &Number,
+) {
+    let digits = digits
+        .as_u64()
+        .expect("已通过 compile 校验的取整位数必为非负整数");
+    write!(output, "{op}(").expect("写入 String 不会失败");
+    write_typed_expression(aliases, output, value);
+    if digits > 0 {
+        write!(output, ", {digits}").expect("写入 String 不会失败");
+    }
+    output.push(')');
 }
 
 /// 生成确定性的可读别名，绑定仍由 UUID 定义；常量原文与表达式分组保持不变。
 ///
 /// # Errors
-/// 编译预检失败、引用未绑定或表达式结构无法反查运算符时返回带 `$` 路径的领域错误。
+/// 编译预检失败或格式化结果超过文本字节上限时返回领域错误。
 pub fn format_logic_text(
     logic: &DocumentLogic,
     questions: &[Question],
 ) -> Result<String, LogicError> {
     logic.compile(questions)?;
     let targets = binding_targets(logic, questions);
-    let aliases = assign_aliases(logic, &targets)?;
+    let aliases = assign_aliases(logic, &targets);
     let mut formatter = Formatter::new(&logic.dsl_version, &logic.semantics_version, aliases);
     for target in &targets {
-        formatter.bind(target.kind.category(), target.id)?;
+        formatter.bind(target.kind.category(), target.id);
     }
     // 绑定与定义之间、以及输出末尾各保留一个空行，对应原实现的 `lines.join("\n")`。
     formatter.output.push('\n');
     for variable in &logic.variables {
-        formatter.write_variable(variable)?;
+        formatter.write_variable(variable);
     }
     for rule in &logic.rules {
         for (raw, keyword) in [
@@ -1863,12 +1943,12 @@ pub fn format_logic_text(
             (&rule.validate, "validate"),
         ] {
             if let Some(raw) = raw {
-                formatter.write_rule(keyword, rule.question_id, raw)?;
+                formatter.write_rule(keyword, rule.question_id, raw);
             }
         }
     }
     if let Some(flow) = &logic.flow {
-        formatter.write_flow(flow)?;
+        formatter.write_flow(flow);
     }
     formatter.output.push('\n');
     // 解析预检与格式化共用同一上限，保证生成的文本一定能被解析。

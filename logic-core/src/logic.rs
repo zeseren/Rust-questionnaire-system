@@ -194,7 +194,7 @@ struct Program {
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Expression {
+pub(crate) enum Expression {
     Boolean {
         value: bool,
     },
@@ -324,7 +324,7 @@ enum Expression {
 
 #[derive(Clone, Copy, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Comparison {
+pub(crate) enum Comparison {
     Eq,
     Ne,
     Lt,
@@ -335,7 +335,7 @@ enum Comparison {
 
 #[derive(Clone, Copy, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Arithmetic {
+pub(crate) enum Arithmetic {
     Add,
     Subtract,
     Multiply,
@@ -461,7 +461,7 @@ impl CompiledExpression {
     /// # Errors
     /// 引用答案类型错误、除零或非有限结果时返回结构化错误。
     pub fn evaluate(&self, answers: &BTreeMap<Uuid, Value>) -> Result<LogicValue, LogicError> {
-        self.evaluate_with_variables(answers, &BTreeMap::new())
+        self.evaluate_resolving(answers, &mut |_| unreachable!("独立表达式不含变量依赖"))
     }
 
     pub(crate) fn evaluate_with_variables(
@@ -469,14 +469,7 @@ impl CompiledExpression {
         answers: &BTreeMap<Uuid, Value>,
         variables: &BTreeMap<Uuid, LogicValue>,
     ) -> Result<LogicValue, LogicError> {
-        // 只在此处检查变量是否齐备；求值只在短路路径上按需解析变量。
-        if self
-            .variable_dependencies
-            .iter()
-            .any(|id| !variables.contains_key(id))
-        {
-            return Err(error(LogicErrorCode::InvalidReference, "$.variables", None));
-        }
+        // 仅由 CompiledDocumentLogic::evaluate 按拓扑序调用，依赖变量必已就绪。
         self.evaluate_resolving(answers, &mut |id| Ok(variables[&id].clone()))
     }
 
@@ -543,13 +536,13 @@ pub fn compile_expression(
     check_raw_budget(raw.get("expression"), 1, &mut 0)?;
     let program =
         Program::deserialize(raw).map_err(|_| error(LogicErrorCode::InvalidSyntax, "$", None))?;
-    CompilationContext::new(
+    let (context, _) = CompilationContext::new(
         &program.dsl_version,
         &program.semantics_version,
         questions,
-        &BTreeMap::new(),
-    )?
-    .compile_parsed(program.expression)
+        [],
+    )?;
+    context.compile_parsed(program.expression)
 }
 
 /// 同一文档只构建一次绑定；表达式共享只读表，不复制题目与选项集合。
@@ -579,8 +572,8 @@ impl CompilationContext {
         dsl_version: &Number,
         semantics_version: &Number,
         questions: &[Question],
-        variables: &BTreeMap<Uuid, LogicValueType>,
-    ) -> Result<Self, LogicError> {
+        variables: impl IntoIterator<Item = (Uuid, LogicValueType)>,
+    ) -> Result<(Self, BTreeSet<Uuid>), LogicError> {
         validate_versions(dsl_version, semantics_version)?;
         if questions.len() > MAX_QUESTIONS {
             return Err(error(LogicErrorCode::LimitExceeded, "$.questions", None));
@@ -686,22 +679,29 @@ impl CompilationContext {
             }
         }
         for (id, value_type) in variables {
-            if id.is_nil() || !occupied.insert(*id) {
-                return Err(error(LogicErrorCode::InvalidReference, "$.variables", None));
+            if id.is_nil() || !occupied.insert(id) {
+                return Err(error(
+                    LogicErrorCode::InvalidReference,
+                    "$.logic.variables",
+                    None,
+                ));
             }
             bindings.insert(
-                *id,
+                id,
                 BindingKind::Scalar {
-                    value_type: *value_type,
+                    value_type,
                     options: Vec::new(),
                     variable: true,
                 },
             );
         }
-        Ok(Self {
-            bindings: Arc::new(bindings),
-            option_owners: Arc::new(option_owners),
-        })
+        Ok((
+            Self {
+                bindings: Arc::new(bindings),
+                option_owners: Arc::new(option_owners),
+            },
+            occupied,
+        ))
     }
 
     pub(crate) fn compile(&self, raw: &Value) -> Result<CompiledExpression, LogicError> {
@@ -1420,7 +1420,6 @@ impl Node {
 
     fn evaluate(&self, context: &mut EvalContext<'_>) -> Result<LogicValue, LogicError> {
         use LogicValue::{Boolean, Missing, Number};
-        let mismatch = || error(LogicErrorCode::TypeMismatch, &self.path, None);
         match &self.kind {
             NodeKind::Literal(value) => Ok(value.clone()),
             NodeKind::Answer(id) => context.read_scalar(*id),
@@ -1434,7 +1433,7 @@ impl Node {
                 } else {
                     expected.iter().any(|id| options.contains(id))
                 })),
-                _ => Err(mismatch()),
+                _ => unreachable!("编译期已校验操作数类型"),
             },
             NodeKind::RowAnswered(id, row) => Ok(Boolean(
                 context
@@ -1470,7 +1469,7 @@ impl Node {
             NodeKind::Not(expr) => match expr.evaluate(context)? {
                 Boolean(value) => Ok(Boolean(!value)),
                 Missing => Ok(Missing),
-                _ => Err(mismatch()),
+                _ => unreachable!("编译期已校验操作数类型"),
             },
             NodeKind::Logical(expressions, all) => {
                 let mut missing = false;
@@ -1479,7 +1478,7 @@ impl Node {
                         Boolean(value) if value != *all => return Ok(Boolean(value)),
                         Boolean(_) => {}
                         Missing => missing = true,
-                        _ => return Err(mismatch()),
+                        _ => unreachable!("编译期已校验操作数类型"),
                     }
                 }
                 Ok(if missing { Missing } else { Boolean(*all) })
@@ -1493,7 +1492,7 @@ impl Node {
                     (Boolean(a), Boolean(b)) => a.cmp(b),
                     (LogicValue::Text(a), LogicValue::Text(b)) => a.cmp(b),
                     (LogicValue::Choice(a), LogicValue::Choice(b)) => a.cmp(b),
-                    _ => return Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 };
                 Ok(Boolean(match comparison {
                     Comparison::Eq => order.is_eq(),
@@ -1513,7 +1512,7 @@ impl Node {
                     Missing => return Ok(Missing),
                     LogicValue::Text(text) => text.chars().count(),
                     LogicValue::Choices(options) => options.len(),
-                    _ => return Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 };
                 let count = u32::try_from(count)
                     .map_err(|_| error(LogicErrorCode::LimitExceeded, &self.path, None))?;
@@ -1525,19 +1524,13 @@ impl Node {
                     Missing => Ok(Missing),
                     Boolean(true) => then_branch.evaluate(context),
                     Boolean(false) => else_branch.evaluate(context),
-                    _ => Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 }
             }
             NodeKind::Negate(value) => match value.evaluate(context)? {
                 Missing => Ok(Missing),
-                Number(value) => {
-                    let value = -value;
-                    if !value.is_finite() {
-                        return Err(error(LogicErrorCode::ArithmeticError, &self.path, None));
-                    }
-                    Ok(Number(canonical_zero(value)))
-                }
-                _ => Err(mismatch()),
+                Number(value) => Ok(Number(canonical_zero(-value))),
+                _ => unreachable!("编译期已校验操作数类型"),
             },
             NodeKind::Contains(text, substring) => {
                 match (text.evaluate(context)?, substring.evaluate(context)?) {
@@ -1545,7 +1538,7 @@ impl Node {
                     (LogicValue::Text(text), LogicValue::Text(substring)) => {
                         Ok(Boolean(text.contains(&substring)))
                     }
-                    _ => Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 }
             }
             NodeKind::StartsWith(text, prefix) => {
@@ -1554,13 +1547,13 @@ impl Node {
                     (LogicValue::Text(text), LogicValue::Text(prefix)) => {
                         Ok(Boolean(text.starts_with(&prefix)))
                     }
-                    _ => Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 }
             }
             NodeKind::Matches(text, regex) => match text.evaluate(context)? {
                 Missing => Ok(Missing),
                 LogicValue::Text(text) => Ok(Boolean(regex.is_match(&text))),
-                _ => Err(mismatch()),
+                _ => unreachable!("编译期已校验操作数类型"),
             },
             NodeKind::Rounding(operator, value, factor) => match value.evaluate(context)? {
                 Missing => Ok(Missing),
@@ -1580,7 +1573,7 @@ impl Node {
                     };
                     Ok(Number(canonical_zero(rounded / factor)))
                 }
-                _ => Err(mismatch()),
+                _ => unreachable!("编译期已校验操作数类型"),
             },
             NodeKind::Arithmetic(operator, left, right) => {
                 let left = left.evaluate(context)?;
@@ -1588,7 +1581,7 @@ impl Node {
                 let (a, b) = match (left, right) {
                     (Missing, _) | (_, Missing) => return Ok(Missing),
                     (Number(a), Number(b)) => (a, b),
-                    _ => return Err(mismatch()),
+                    _ => unreachable!("编译期已校验操作数类型"),
                 };
                 let value = match operator {
                     Arithmetic::Add => a + b,

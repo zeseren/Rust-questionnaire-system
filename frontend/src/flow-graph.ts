@@ -100,14 +100,21 @@ interface RawEdge {
   readonly isBackward: boolean
 }
 
-interface LayerItem {
-  readonly key: string
-  readonly isDummy: boolean
-  readonly nodeId?: string
-  readonly edgeId?: string
-  readonly layer: number
-  readonly canonicalRank: number
-}
+type LayerItem =
+  | {
+      readonly key: string
+      readonly isDummy: false
+      readonly nodeId: string
+      readonly layer: number
+      readonly canonicalRank: number
+    }
+  | {
+      readonly key: string
+      readonly isDummy: true
+      readonly edgeId: string
+      readonly layer: number
+      readonly canonicalRank: number
+    }
 
 const NODE_WIDTH_LR = 208
 const NODE_HEIGHT_LR = 82
@@ -182,8 +189,7 @@ function extractEdges(flow: FlowDefinition, nodeIndex: ReadonlyMap<string, numbe
   const edges: RawEdge[] = []
   let seq = 0
   for (const node of flow.nodes) {
-    const fromIdx = nodeIndex.get(node.id)
-    if (fromIdx === undefined) continue
+    const fromIdx = nodeIndex.get(node.id)!
     if (node.type === 'page') {
       const toIdx = nodeIndex.get(node.next)
       if (toIdx !== undefined) {
@@ -249,10 +255,10 @@ function assignLayers(
     else outgoing.set(edge.from, [edge])
   }
   for (const node of nodes) {
-    const uLayer = layerMap.get(node.id) ?? 0
+    const uLayer = layerMap.get(node.id)!
     for (const edge of outgoing.get(node.id) ?? []) {
       const nextLayer = uLayer + 1
-      if (nextLayer > (layerMap.get(edge.to) ?? 0)) {
+      if (nextLayer > layerMap.get(edge.to)!) {
         layerMap.set(edge.to, nextLayer)
       }
     }
@@ -280,8 +286,8 @@ function orderLayersWithDummies(
 
   // 真实节点先按原拓扑顺序入层。
   for (const node of nodes) {
-    const layer = layerMap.get(node.id) ?? 0
-    const idx = nodeIndex.get(node.id) ?? 0
+    const layer = layerMap.get(node.id)!
+    const idx = nodeIndex.get(node.id)!
     layers[layer]!.push({
       key: node.id,
       isDummy: false,
@@ -311,9 +317,9 @@ function orderLayersWithDummies(
   }
 
   for (const edge of forwardEdges) {
-    const uLayer = layerMap.get(edge.from) ?? 0
-    const vLayer = layerMap.get(edge.to) ?? 0
-    const uRank = (nodeIndex.get(edge.from) ?? 0) * 1000 + edge.edgeOrder + 1
+    const uLayer = layerMap.get(edge.from)!
+    const vLayer = layerMap.get(edge.to)!
+    const uRank = nodeIndex.get(edge.from)! * 1000 + edge.edgeOrder + 1
     const chain: string[] = [edge.from]
     if (vLayer - uLayer > 1) {
       for (let layer = uLayer + 1; layer < vLayer; layer++) {
@@ -349,7 +355,8 @@ function orderLayersWithDummies(
     const currentPos = positionOf(current)
     const scored = current.map((item) => {
       const neighbors = neighborLookup.get(item.key)
-      let barycenter = currentPos.get(item.key) ?? 0
+      const prevOrder = currentPos.get(item.key)!
+      let barycenter = prevOrder
       if (neighbors && neighbors.length > 0) {
         let sum = 0
         let count = 0
@@ -362,7 +369,7 @@ function orderLayersWithDummies(
         }
         if (count > 0) barycenter = sum / count
       }
-      return { item, barycenter, prevOrder: currentPos.get(item.key) ?? 0 }
+      return { item, barycenter, prevOrder }
     })
     scored.sort((a, b) => {
       if (Math.abs(a.barycenter - b.barycenter) > 1e-6) return a.barycenter - b.barycenter
@@ -601,8 +608,8 @@ function deriveStatuses(
       }
       continue
     }
-    const fromStatus = nodeStatus.get(edge.from) ?? 'default'
-    const toStatus = nodeStatus.get(edge.to) ?? 'default'
+    const fromStatus = nodeStatus.get(edge.from)!
+    const toStatus = nodeStatus.get(edge.to)!
     if (
       fromStatus === 'skipped' ||
       toStatus === 'skipped' ||
@@ -688,7 +695,7 @@ export function buildFlowGraphLayout(
   layers.forEach((layer, layerIdx) => {
     const primaryStart =
       (direction === 'LR' ? PADDING_X : PADDING_Y) + layerIdx * (nodePrimary + layerGap)
-    const span = layerSpans[layerIdx] ?? 0
+    const span = layerSpans[layerIdx]!
     let cursor = (direction === 'LR' ? PADDING_Y : PADDING_X) + (maxSpan - span) / 2
 
     layer.forEach((item, order) => {
@@ -698,7 +705,7 @@ export function buildFlowGraphLayout(
           layer: layerIdx,
           cross: roundCoord(cursor + slotCross / 2),
         })
-      } else if (item.nodeId) {
+      } else {
         const box =
           direction === 'LR'
             ? {
@@ -766,8 +773,8 @@ export function buildFlowGraphLayout(
   const layoutEdges: FlowGraphEdge[] = allEdges.map((edge) => {
     const fromBox = nodeBox.get(edge.from)!
     const toBox = nodeBox.get(edge.to)!
-    const siblings = outgoingByNode.get(edge.from) ?? [edge]
-    const siblingIndex = Math.max(0, siblings.indexOf(edge))
+    const siblings = outgoingByNode.get(edge.from)!
+    const siblingIndex = siblings.indexOf(edge)
     const portRatio =
       siblings.length <= 1 ? 0.5 : 0.28 + (0.44 * siblingIndex) / (siblings.length - 1)
 
@@ -833,11 +840,10 @@ export function buildFlowGraphLayout(
             y: roundCoord(toBox.y),
           }
 
-    const chain = edgeChain.get(edge.id) ?? [edge.from, edge.to]
+    const chain = edgeChain.get(edge.id)!
     const middlePoints: FlowGraphPoint[] = []
     for (let i = 1; i < chain.length - 1; i++) {
-      const lane = dummyLane.get(chain[i]!)
-      if (!lane) continue
+      const lane = dummyLane.get(chain[i]!)!
       const primaryStart =
         (direction === 'LR' ? PADDING_X : PADDING_Y) + lane.layer * (nodePrimary + layerGap)
       const gapOffset = layerGap * WAYPOINT_GAP_RATIO
@@ -894,12 +900,12 @@ export function applyFlowGraphStatus(
     ...layout,
     nodes: layout.nodes.map((node) => ({
       ...node,
-      status: nodeStatus.get(node.id) ?? 'default',
+      status: nodeStatus.get(node.id)!,
       active: options.activeNodeId === node.id,
     })),
     edges: layout.edges.map((edge) => ({
       ...edge,
-      status: edgeStatus.get(edge.id) ?? 'default',
+      status: edgeStatus.get(edge.id)!,
     })),
   }
 }

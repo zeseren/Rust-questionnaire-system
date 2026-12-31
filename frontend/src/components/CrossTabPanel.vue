@@ -8,14 +8,7 @@ import { api, download, message, query } from '../api'
 import { questionNames } from '../format'
 import { useResource } from '../resource'
 import { useNotice } from '../stores'
-import type {
-  CrossTabCell,
-  CrossTabColumnTotal,
-  CrossTabResponse,
-  CrossTabRow,
-  QuestionStatistics,
-  ReportSelection,
-} from '../types'
+import type { CrossTabCell, CrossTabResponse, QuestionStatistics, ReportSelection } from '../types'
 import ErrorNotice from './ErrorNotice.vue'
 import Icon from './Icon.vue'
 import LoadingState from './LoadingState.vue'
@@ -211,16 +204,15 @@ function questionOptionLabel(question: QuestionStatistics): string {
   return `${prefix}${question.title}（${questionNames[question.type]}）`
 }
 
-function formatPercent(value: number | null | undefined): string {
-  return value == null || !Number.isFinite(value) ? '—' : `${(value * 100).toFixed(1)}%`
+function formatPercent(value: number | null): string {
+  return value === null ? '—' : `${(value * 100).toFixed(1)}%`
 }
 
-function formatNumber(value: number | null | undefined, digits = 2): string {
-  return value == null || !Number.isFinite(value) ? '—' : value.toFixed(digits)
+function formatNumber(value: number | null, digits = 2): string {
+  return value === null ? '—' : value.toFixed(digits)
 }
 
 function formatPValue(p: number): string {
-  if (!Number.isFinite(p)) return '—'
   if (p < 0.0001) return '< 0.0001'
   return p.toFixed(4)
 }
@@ -237,7 +229,7 @@ function significanceOf(p: number): {
 }
 
 function cramersLabel(v: number | null): string {
-  if (v == null || !Number.isFinite(v)) return '暂不可计算'
+  if (v === null) return '暂不可计算'
   if (v < 0.1) return '极弱关联'
   if (v < 0.3) return '弱关联'
   if (v < 0.5) return '中等关联'
@@ -269,38 +261,20 @@ const maxCellCount = computed(() => {
   return Math.max(1, max)
 })
 
-const columnTotalMap = computed(() => {
-  const map = new Map<string, CrossTabColumnTotal>()
-  for (const total of data.value?.column_totals ?? []) {
-    map.set(total.col_key, total)
-  }
-  return map
-})
-
-function rowCellMap(row: CrossTabRow): Map<string, CrossTabCell> {
-  const map = new Map<string, CrossTabCell>()
-  for (const cell of row.cells) {
-    map.set(cell.col_key, cell)
-  }
-  return map
-}
-
-function cellPrimary(cell: CrossTabCell | undefined): string {
-  if (!cell) return '—'
+function cellPrimary(cell: CrossTabCell): string {
   if (metricMode.value === 'row') return formatPercent(cell.row_proportion)
   if (metricMode.value === 'col') return formatPercent(cell.col_proportion)
   if (metricMode.value === 'total') return formatPercent(cell.total_proportion)
   return String(cell.count)
 }
 
-function cellSecondary(cell: CrossTabCell | undefined): string {
-  if (!cell) return ''
+function cellSecondary(cell: CrossTabCell): string {
   if (metricMode.value === 'count') return `行 ${formatPercent(cell.row_proportion)}`
   return `${cell.count} 份`
 }
 
-function cellHeatLevel(cell: CrossTabCell | undefined): number {
-  if (!cell || cell.count <= 0) return 0
+function cellHeatLevel(cell: CrossTabCell): number {
+  if (cell.count <= 0) return 0
   let ratio = 0
   if (metricMode.value === 'row') ratio = cell.row_proportion ?? 0
   else if (metricMode.value === 'col') ratio = cell.col_proportion ?? 0
@@ -314,8 +288,7 @@ function cellHeatLevel(cell: CrossTabCell | undefined): number {
   return 5
 }
 
-function cellTooltip(rowLabel: string, colLabel: string, cell: CrossTabCell | undefined): string {
-  if (!cell) return `${rowLabel} × ${colLabel}：暂无数据`
+function cellTooltip(rowLabel: string, colLabel: string, cell: CrossTabCell): string {
   const parts = [
     `${rowLabel} × ${colLabel}`,
     `频次 ${cell.count} 份`,
@@ -347,8 +320,8 @@ const ratingScaleMax = computed(() => {
 
 const meanScale = computed(() => {
   const means = (data.value?.rows ?? [])
-    .map((row) => row.numeric_summary?.mean)
-    .filter((value): value is number => value != null && Number.isFinite(value))
+    .map((row) => row.numeric_summary?.mean ?? null)
+    .filter((value): value is number => value !== null)
   if (!means.length) return { min: 0, max: 1, highest: null as number | null, hasNegative: false }
   const minVal = Math.min(...means)
   const maxVal = Math.max(...means)
@@ -360,8 +333,8 @@ const meanScale = computed(() => {
   return { min: 0, max: ceiling, highest, hasNegative: false }
 })
 
-function meanBarWidth(mean: number | null | undefined): string {
-  if (mean == null || !Number.isFinite(mean)) return '0%'
+function meanBarWidth(mean: number | null): string {
+  if (mean === null) return '0%'
   const { min, max, hasNegative } = meanScale.value
   if (hasNegative) {
     const span = max - min
@@ -645,18 +618,14 @@ defineExpose({ refresh: crossTab.refresh })
                 <tr v-for="row in data.rows" :key="row.key">
                   <th scope="row" class="crosstab-row-head">{{ row.label }}</th>
                   <td
-                    v-for="col in data.columns"
-                    :key="col.key"
+                    v-for="(cell, colIndex) in row.cells"
+                    :key="cell.col_key"
                     class="crosstab-cell"
-                    :class="`is-heat-${cellHeatLevel(rowCellMap(row).get(col.key))}`"
-                    :title="cellTooltip(row.label, col.label, rowCellMap(row).get(col.key))"
+                    :class="`is-heat-${cellHeatLevel(cell)}`"
+                    :title="cellTooltip(row.label, data.columns[colIndex]!.label, cell)"
                   >
-                    <span class="crosstab-cell-main mono">
-                      {{ cellPrimary(rowCellMap(row).get(col.key)) }}
-                    </span>
-                    <span class="crosstab-cell-sub mono">
-                      {{ cellSecondary(rowCellMap(row).get(col.key)) }}
-                    </span>
+                    <span class="crosstab-cell-main mono">{{ cellPrimary(cell) }}</span>
+                    <span class="crosstab-cell-sub mono">{{ cellSecondary(cell) }}</span>
                   </td>
                   <td class="crosstab-total-cell mono">{{ row.row_answered_count }}</td>
                 </tr>
@@ -664,12 +633,14 @@ defineExpose({ refresh: crossTab.refresh })
               <tfoot>
                 <tr>
                   <th scope="row" class="crosstab-row-head">列合计</th>
-                  <td v-for="col in data.columns" :key="col.key" class="crosstab-foot-cell">
-                    <span class="crosstab-cell-main mono">
-                      {{ columnTotalMap.get(col.key)?.count ?? 0 }}
-                    </span>
+                  <td
+                    v-for="total in data.column_totals"
+                    :key="total.col_key"
+                    class="crosstab-foot-cell"
+                  >
+                    <span class="crosstab-cell-main mono">{{ total.count }}</span>
                     <span class="crosstab-cell-sub mono">
-                      {{ formatPercent(columnTotalMap.get(col.key)?.proportion) }}
+                      {{ formatPercent(total.proportion) }}
                     </span>
                   </td>
                   <td class="crosstab-total-cell mono">
@@ -725,13 +696,13 @@ defineExpose({ refresh: crossTab.refresh })
                     'is-top':
                       meanScale.highest != null && row.numeric_summary?.mean === meanScale.highest,
                   }"
-                  :style="{ width: meanBarWidth(row.numeric_summary?.mean) }"
+                  :style="{ width: meanBarWidth(row.numeric_summary?.mean ?? null) }"
                 ></div>
               </div>
               <div class="crosstab-mean-meta mono hint">
                 <span>n = {{ row.numeric_summary?.count ?? 0 }}</span>
-                <span>SD = {{ formatNumber(row.numeric_summary?.std_dev) }}</span>
-                <span>中位数 = {{ formatNumber(row.numeric_summary?.median) }}</span>
+                <span>SD = {{ formatNumber(row.numeric_summary?.std_dev ?? null) }}</span>
+                <span>中位数 = {{ formatNumber(row.numeric_summary?.median ?? null) }}</span>
                 <span>
                   区间 =
                   {{

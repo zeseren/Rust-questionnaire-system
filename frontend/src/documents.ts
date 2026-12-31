@@ -201,8 +201,7 @@ export function syncFlowOrder(document: SurveyDocument): void {
       assigned.add(id)
       return true
     })
-  const last = pages[pages.length - 1]
-  if (!last) return
+  const last = pages[pages.length - 1]!
   for (const question of document.questions)
     if (!assigned.has(question.id)) last.question_ids.push(question.id)
 
@@ -214,12 +213,12 @@ export function syncFlowOrder(document: SurveyDocument): void {
       if (counts[index] !== 0) continue
       const donor = counts.findIndex((count, position) => position !== index && count > 1)
       if (donor < 0) continue
-      counts[donor] = (counts[donor] ?? 0) - 1
+      counts[donor] = counts[donor]! - 1
       counts[index] = 1
     }
   let cursor = 0
   pages.forEach((page, index) => {
-    const count = counts[index] ?? 0
+    const count = counts[index]!
     page.question_ids = ids.slice(cursor, cursor + count)
     cursor += count
   })
@@ -288,7 +287,7 @@ function duplicateQuestionRule(document: SurveyDocument, source: Question, dupli
       })
     }
     for (const expression of [copied.visible_if, copied.required_if, copied.validate])
-      rewrite(expression, questions, options, rows, new Map())
+      rewrite(expression, questions, options, rows)
     logic.rules.push(copied)
   }
   syncFlowOrder(document)
@@ -304,7 +303,6 @@ function rewrite(
   questions: Map<string, string>,
   options: Map<string, string>,
   rows: Map<string, string>,
-  variables: Map<string, string>,
 ) {
   if (!isRecord(raw)) return
   const expression = raw
@@ -312,7 +310,6 @@ function rewrite(
     ['question_id', questions],
     ['option_id', options],
     ['row_id', rows],
-    ['variable_id', variables],
   ] as const) {
     const value = expression[key]
     if (typeof value === 'string' && ids.has(value)) expression[key] = ids.get(value)
@@ -324,12 +321,11 @@ function rewrite(
     )
   }
   for (const [key, value] of Object.entries(expression)) {
-    if (key === 'question_id' || key === 'option_id' || key === 'row_id' || key === 'variable_id')
-      continue
+    if (key === 'question_id' || key === 'option_id' || key === 'row_id') continue
     if (key === 'option_ids') continue
     if (Array.isArray(value)) {
       const items: readonly unknown[] = value
-      for (const item of items) rewrite(item, questions, options, rows, variables)
-    } else if (isRecord(value)) rewrite(value, questions, options, rows, variables)
+      for (const item of items) rewrite(item, questions, options, rows)
+    } else if (isRecord(value)) rewrite(value, questions, options, rows)
   }
 }

@@ -173,7 +173,8 @@ export function replayEvents(
       if (event.type === 'change') form.change(event.question_id, event.value)
       else if (event.type === 'next') form.next()
       else form.previous()
-    } catch {
+    } catch (reason) {
+      if (!(reason instanceof LogicError)) throw reason
       break
     }
     events.push(event)

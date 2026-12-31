@@ -27,7 +27,7 @@ use crate::{
         encode_csv_header, encode_csv_rows, formula_safe, parse_min_duration_ms,
         resolve_version_id, summarize_report, update_mean,
     },
-    stats_math::{CrossTabSample, compute_cross_tab},
+    stats_math::{CrossTabPlan, CrossTabSample},
     tests::support::{error_json, send_raw_http, test_state},
 };
 
@@ -607,10 +607,28 @@ fn three_state_counts_satisfy_applicable_plus_skipped_equals_complete() {
 /// 损坏的已存答案返回内部错误且不回显内容
 #[tokio::test]
 async fn corrupted_stored_answer_returns_internal_error_without_echoing_content() {
-    let (单选, ..) = 单选题目();
+    let (单选, 甲, _) = 单选题目();
+    let 多选甲 = 选项("甲");
+    let 多选 = 题目(
+        Uuid::new_v4(),
+        "多选",
+        QuestionKind::MultipleChoice {
+            options: vec![多选甲.clone(), 选项("乙")],
+            min_choices: 1,
+            max_choices: 2,
+        },
+    );
     let 数字 = 数字题目("数字");
     let 时间 = 时刻("2026-10-20T00:00:00Z");
-    for (题, 值) in [(单选, json!(42)), (数字, json!("秘密数值"))] {
+    for (题, 值) in [
+        (单选.clone(), json!(42)),
+        (单选.clone(), json!([甲.id])),
+        (单选.clone(), json!(Uuid::new_v4())),
+        (多选.clone(), json!(多选甲.id)),
+        (多选.clone(), json!([])),
+        (多选, json!([多选甲.id, 多选甲.id])),
+        (数字, json!("秘密数值")),
+    ] {
         let rows = vec![单题行(
             时间,
             题.id,
@@ -627,6 +645,23 @@ async fn corrupted_stored_answer_returns_internal_error_without_echoing_content(
             !响应文本.contains("秘密数值"),
             "错误响应不能回显已存答案：{响应文本}"
         );
+    }
+
+    // 三态表缺失或与答案存在性矛盾必须报 500，不能静默吞错
+    for bad_row in [
+        完成行(
+            Uuid::new_v4(),
+            时间,
+            答案(&[(单选.id, json!(甲.id))]),
+            状态(&[]),
+        ),
+        单题行(时间, 单选.id, Some(json!(甲.id)), AnswerState::Skipped),
+        单题行(时间, 单选.id, None, AnswerState::Answered),
+    ] {
+        let error = summarize_question(&单选, &[bad_row])
+            .err()
+            .expect("三态缺失或矛盾必须报错");
+        assert_eq!(error_json(error).await.0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 
@@ -1024,7 +1059,7 @@ async fn channel_and_outcome_filters_parse_correctly() {
 fn statistics_compute_funnel_rates_daily_split_and_channel_breakdown() {
     let (题, 甲, _) = 单选题目();
     let 文档 = 单题文档(题.clone());
-    let 空统计 = summarize_report(&文档, &[]).expect("空样本统计成功");
+    let 空统计 = summarize_report::<SnapshotRow>(&文档, &[]).expect("空样本统计成功");
     assert_eq!(空统计.completion_rate, None);
     assert_eq!(空统计.screen_out_rate, None);
     assert!(空统计.channels.is_empty());
@@ -1258,7 +1293,7 @@ fn duration_summary_counts_complete_non_null_durations_and_exports_csv_column() 
     let 文档 = 单题文档(题.clone());
     let 时间 = 时刻("2026-10-20T00:00:00Z");
 
-    let 空 = summarize_report(&文档, &[]).expect("空统计成功");
+    let 空 = summarize_report::<SnapshotRow>(&文档, &[]).expect("空统计成功");
     assert_eq!(
         空.duration_summary,
         DurationSummary {
@@ -1358,26 +1393,35 @@ fn cross_tab_csv_export_encodes_all_sections_and_protects_formula_cells() {
     let mut samples = Vec::new();
     for _ in 0..10 {
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg1),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s2),
         });
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vg2),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&s1),
         });
     }
     samples.push(CrossTabSample {
-        row_state: Some(AnswerState::Skipped),
+        row_state: AnswerState::Skipped,
         row_answer: None,
-        col_state: Some(AnswerState::Answered),
+        col_state: AnswerState::Answered,
         col_answer: Some(&s1),
     });
 
-    let computed = compute_cross_tab(&row_q, None, &col_q, None, &samples).expect("计算成功");
+    let computed = CrossTabPlan::parse(
+        &[row_q.clone(), col_q.clone()],
+        row_q.id,
+        None,
+        col_q.id,
+        None,
+    )
+    .expect("计划解析成功")
+    .compute(&samples)
+    .expect("计算成功");
     let range = TimeRange::parse(&过滤(None, None)).expect("空时间合法");
     let resp = CrossTabResponse {
         selection: range.selection(Uuid::now_v7(), 2),
@@ -1681,20 +1725,28 @@ async fn cross_tab_query_extracts_matrix_sub_ids_and_exports_matrix_csv() {
     let mut samples = Vec::new();
     for _ in 0..8 {
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&va),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_high),
         });
         samples.push(CrossTabSample {
-            row_state: Some(AnswerState::Answered),
+            row_state: AnswerState::Answered,
             row_answer: Some(&vb),
-            col_state: Some(AnswerState::Answered),
+            col_state: AnswerState::Answered,
             col_answer: Some(&m_low),
         });
     }
-    let computed = compute_cross_tab(&单选, None, &矩阵, Some(mrows[0].id), &samples)
-        .expect("矩阵交叉计算成功");
+    let computed = CrossTabPlan::parse(
+        &[单选.clone(), 矩阵.clone()],
+        单选.id,
+        None,
+        矩阵.id,
+        Some(mrows[0].id),
+    )
+    .expect("矩阵计划解析成功")
+    .compute(&samples)
+    .expect("矩阵交叉计算成功");
     let range = TimeRange::parse(&过滤(None, None)).expect("空时间合法");
     let resp = CrossTabResponse {
         selection: range.selection(Uuid::now_v7(), 1),

@@ -174,8 +174,7 @@ const remainingResponses = computed(() =>
   survey.value ? survey.value.remaining_responses : (meta.value?.remaining_responses ?? null),
 )
 const quotaTight = computed(() => {
-  if (maxResponses.value == null || maxResponses.value <= 0 || remainingResponses.value == null)
-    return false
+  if (maxResponses.value == null || remainingResponses.value == null) return false
   return remainingResponses.value <= 10 || remainingResponses.value / maxResponses.value <= 0.2
 })
 const terminalStatus = computed(() => {
@@ -648,10 +647,7 @@ async function submit(flowAnswers?: Answer[]) {
           version_id: survey.value.version_id,
           // UUIDv7 同样满足后端对幂等秘密的版本校验。
           idempotency_key: newId(),
-          answers: flowAnswers.map((answer) => ({
-            ...answer,
-            value: Array.isArray(answer.value) ? [...answer.value] : answer.value,
-          })),
+          answers: flowAnswers,
           ...(initialChannel ? { channel: initialChannel } : {}),
           duration_ms: durationMs,
         },
@@ -666,7 +662,6 @@ async function submit(flowAnswers?: Answer[]) {
       return
     }
   }
-  if (!frozen) return
   accountMismatch.value = false
   // 请求发出前先冻结载荷：请求途中关闭页面也能用原幂等键与原渠道载荷重试。
   writePending(frozen)
@@ -812,10 +807,7 @@ onBeforeUnmount(() => {
         <span class="success-mark is-screen-out"><Icon name="info" /></span>
         <h1>本次填写已结束</h1>
         <p class="plain-text subtle mt">
-          {{
-            receipt.message ||
-            '根据你的回答，这份问卷进入了筛选结束分支。回执已记录，但这份回答不会计入答卷统计。'
-          }}
+          {{ receipt.message }}
         </p>
         <code class="receipt">回执编号：{{ receipt.receipt_id }}</code>
         <p class="hint mt">回执已记录，本回答不会计入各题统计。</p>
@@ -916,10 +908,7 @@ onBeforeUnmount(() => {
             份名额，建议尽快完成提交。
           </span>
         </div>
-        <p
-          v-else-if="maxResponses != null && maxResponses > 0 && remainingResponses != null"
-          class="hint mt"
-        >
+        <p v-else-if="maxResponses != null && remainingResponses != null" class="hint mt">
           有效回收上限：{{ maxResponses }} 份（当前剩余 {{ remainingResponses }} 份）
         </p>
         <p class="hint mt">{{ meta.privacy.mode_notice }}</p>

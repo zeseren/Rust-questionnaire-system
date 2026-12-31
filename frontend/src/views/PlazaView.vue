@@ -158,7 +158,7 @@ function quotaInfo(item: PlazaItem): {
   usedPercent: number
   tight: boolean
 } | null {
-  if (item.max_responses == null || item.max_responses <= 0) return null
+  if (item.max_responses === null) return null
   const remaining =
     item.remaining_responses ?? Math.max(0, item.max_responses - item.complete_count)
   const usedPercent = Math.min(100, Math.max(0, (item.complete_count / item.max_responses) * 100))

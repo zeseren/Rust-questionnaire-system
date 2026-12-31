@@ -160,7 +160,7 @@ const fieldErrors = computed<Record<string, string>>(() => {
       continue
     }
     if (!attempted.value && !touched.value.has(q.id)) continue
-    const detail = current?.error_messages?.[q.id]
+    const detail = current?.error_messages[q.id]
     const code = current?.errors[q.id]
     const text = detail || (code && new LogicError(code, '$.answers', q.id).message)
     if (text) result[q.id] = text
@@ -245,9 +245,7 @@ function submissionAnswers(): Answer[] | undefined {
   } finally {
     // 普通问卷的临时 next 不属于草稿导航：交卷或失败后都退回可编辑页。
     if (plain.value) {
-      try {
-        inputs.previous()
-      } catch {}
+      inputs.previous()
       refresh()
     }
   }

@@ -3,7 +3,7 @@
 <!-- [主提交通道在哪] 题目卡片内不设主按钮；保存与发布统一由编辑器顶部固定栏承担，卡片内「设置规则」为次级操作。 -->
 <!-- 题型配置按契约编辑，服务器负责草稿容量和发布规则的最终校验。 -->
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   MATRIX_SCALE_PRESETS,
   MAX_MATRIX_COLUMNS,
@@ -15,13 +15,14 @@ import {
   newQuestion,
   type MatrixScalePreset,
 } from '../documents'
-import { editorDraftKey, type PipingCandidate } from '../editor-logic'
+import { useEditorDraft } from '../editor-context'
+import type { PipingCandidate } from '../editor-logic'
 import { questionNames } from '../format'
 import { newId } from '../uuid'
-import type { Choice, MatrixColumn, MatrixRow, Question, SurveyDocument } from '../types'
+import type { Choice, MatrixColumn, MatrixRow, Question } from '../types'
 import Icon from './Icon.vue'
 const question = defineModel<Question>({ required: true })
-const draft = inject<Ref<SurveyDocument | null>>(editorDraftKey)
+const getDraft = useEditorDraft()
 const props = defineProps<{
   index: number
   total: number
@@ -151,16 +152,13 @@ function changeType(event: Event) {
   }
   drafts.value = {}
   columnScoreDrafts.value = {}
-  if (draft?.value)
-    editWithPiping(draft.value, () => {
-      question.value = next
-    })
-  else question.value = next
+  editWithPiping(getDraft(), () => {
+    question.value = next
+  })
 }
 function removeOption(index: number) {
   const item = question.value
-  if (draft?.value && 'options' in item)
-    editWithPiping(draft.value, () => item.options.splice(index, 1))
+  if ('options' in item) editWithPiping(getDraft(), () => item.options.splice(index, 1))
 }
 function addOption() {
   if ('options' in question.value) question.value.options.push({ id: newId(), label: '' })
@@ -175,21 +173,17 @@ function moveMatrixRow(index: number, direction: number) {
   if (item.type !== 'matrix_single') return
   const next = index + direction
   if (index < 0 || index >= item.rows.length || next < 0 || next >= item.rows.length) return
-  const swap = () => {
+  editWithPiping(getDraft(), () => {
     const [moved] = item.rows.splice(index, 1)
     if (moved) item.rows.splice(next, 0, moved)
-  }
-  if (draft?.value) editWithPiping(draft.value, swap)
-  else swap()
+  })
 }
 function removeMatrixRow(index: number) {
   const item = question.value
   if (item.type !== 'matrix_single' || item.rows.length <= 1) return
-  const drop = () => {
+  editWithPiping(getDraft(), () => {
     item.rows.splice(index, 1)
-  }
-  if (draft?.value) editWithPiping(draft.value, drop)
-  else drop()
+  })
 }
 function addMatrixColumn() {
   const item = question.value

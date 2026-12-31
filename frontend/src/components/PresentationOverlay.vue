@@ -85,11 +85,11 @@ const qrPath = computed(() =>
 )
 
 const remainingQuota = computed(() => {
-  if (props.maxResponses == null || props.maxResponses <= 0) return null
+  if (props.maxResponses == null) return null
   return Math.max(0, props.maxResponses - props.statistics.complete_count)
 })
 const quotaPercent = computed(() => {
-  if (props.maxResponses == null || props.maxResponses <= 0) return 0
+  if (props.maxResponses == null) return 0
   return Math.min(100, Math.max(0, (props.statistics.complete_count / props.maxResponses) * 100))
 })
 
@@ -119,16 +119,16 @@ const sortedMatrixRows = computed(() => {
   })
 })
 
-function formatRate(value: number | null | undefined): string {
-  return value == null || !Number.isFinite(value) ? '暂无' : `${(value * 100).toFixed(1)}%`
+function formatRate(value: number | null): string {
+  return value === null ? '暂无' : `${(value * 100).toFixed(1)}%`
 }
 
 function barWidth(proportion: number | null): string {
-  return proportion == null ? '0%' : `${Math.max(0, Math.min(100, proportion * 100))}%`
+  return proportion === null ? '0%' : `${Math.max(0, Math.min(100, proportion * 100))}%`
 }
 
 function matrixMeanWidth(mean: number | null): string {
-  if (mean == null || !Number.isFinite(mean)) return '0%'
+  if (mean === null) return '0%'
   const { min, max } = matrixBounds.value
   if (min < 0) {
     const span = max - min

@@ -114,124 +114,419 @@ pub(crate) struct CrossTabResult {
 /// 一条有效完成答卷在行题与列题上的观测值。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CrossTabSample<'a> {
-    pub(crate) row_state: Option<AnswerState>,
+    pub(crate) row_state: AnswerState,
     pub(crate) row_answer: Option<&'a Value>,
-    pub(crate) col_state: Option<AnswerState>,
+    pub(crate) col_state: AnswerState,
     pub(crate) col_answer: Option<&'a Value>,
 }
 
-/// 校验行题与列题是否属于发布版本、满足题型与矩阵子行边界，并禁止同一题或同一矩阵子行自身交叉。
-pub(crate) fn validate_cross_tab_questions(
-    questions: &[Question],
-    row_question_id: Uuid,
-    row_sub_id: Option<Uuid>,
-    col_question_id: Uuid,
-    col_sub_id: Option<Uuid>,
-) -> AppResult<(&Question, &Question)> {
-    let row = questions
-        .iter()
-        .find(|q| q.id == row_question_id)
-        .ok_or_else(AppError::not_found)?;
-    let col = questions
-        .iter()
-        .find(|q| q.id == col_question_id)
-        .ok_or_else(AppError::not_found)?;
-    match &row.kind {
-        QuestionKind::SingleChoice { .. } | QuestionKind::MultipleChoice { .. } => {
-            if row_sub_id.is_some() {
-                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-            }
-        }
-        QuestionKind::Rating { min, max, .. } => {
-            if row_sub_id.is_some() {
-                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-            }
-            if i64::from(*max) - i64::from(*min) > MAX_RATING_CROSS_TAB_SPAN {
-                return Err(AppError::validation("分组行题的评分跨度不能超过 20"));
-            }
-        }
-        QuestionKind::MatrixSingle { rows, .. } => {
-            let sub_id = row_sub_id
-                .ok_or_else(|| AppError::validation("分组行题为矩阵题时必须指定具体子行"))?;
-            if !rows.iter().any(|r| r.id == sub_id) {
-                return Err(AppError::validation("指定的分组行题矩阵子行不存在"));
-            }
-        }
-        QuestionKind::Number { .. } | QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
-            return Err(AppError::validation(
-                "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
-            ));
-        }
-    }
-    match &col.kind {
-        QuestionKind::SingleChoice { .. }
-        | QuestionKind::MultipleChoice { .. }
-        | QuestionKind::Number { .. } => {
-            if col_sub_id.is_some() {
-                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-            }
-        }
-        QuestionKind::Rating { min, max, .. } => {
-            if col_sub_id.is_some() {
-                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-            }
-            if i64::from(*max) - i64::from(*min) > MAX_RATING_CROSS_TAB_SPAN {
-                return Err(AppError::validation("统计列题的评分跨度不能超过 20"));
-            }
-        }
-        QuestionKind::MatrixSingle { rows, .. } => {
-            let sub_id = col_sub_id
-                .ok_or_else(|| AppError::validation("统计列题为矩阵题时必须指定具体子行"))?;
-            if !rows.iter().any(|r| r.id == sub_id) {
-                return Err(AppError::validation("指定的统计列题矩阵子行不存在"));
-            }
-        }
-        QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
-            return Err(AppError::validation(
-                "统计列题仅支持单选题、多选题、矩阵量表子行、跨度不超过 20 的评分题或数字题",
-            ));
-        }
-    }
-    if row_question_id == col_question_id {
-        if matches!(&row.kind, QuestionKind::MatrixSingle { .. }) {
-            if row_sub_id == col_sub_id {
-                return Err(AppError::validation(
-                    "同一矩阵题不能对同一个子行自身进行交叉分析",
-                ));
-            }
-        } else {
-            return Err(AppError::validation("行题与列题不能为同一道题"));
-        }
-    }
-    Ok((row, col))
+#[derive(Clone, Copy)]
+enum AxisRole {
+    Row,
+    Col,
 }
 
-fn question_meta(question: &Question, sub_id: Option<Uuid>) -> CrossTabQuestionMeta {
-    let (kind, multiple) = match &question.kind {
-        QuestionKind::SingleChoice { .. } => ("single_choice", false),
-        QuestionKind::MultipleChoice { .. } => ("multiple_choice", true),
-        QuestionKind::Text { .. } => ("text", false),
-        QuestionKind::Textarea { .. } => ("textarea", false),
-        QuestionKind::Number { .. } => ("number", false),
-        QuestionKind::Rating { .. } => ("rating", false),
-        QuestionKind::MatrixSingle { .. } => ("matrix_single", false),
-    };
-    let title = match (&question.kind, sub_id) {
-        (QuestionKind::MatrixSingle { rows, .. }, Some(sub_id)) => {
-            if let Some(sub_row) = rows.iter().find(|r| r.id == sub_id) {
-                format!("{} · {}", question.title, sub_row.label)
+/// 已通过边界校验并预建索引的双题交叉分析执行计划。
+///
+/// 查库前通过 [`Self::parse`] 一次性校验行/列题归属、题型、评分跨度、矩阵子行与自交叉限制，
+/// 并产出可直接移入阻塞线程执行计算的轴索引与元信息，避免查库前后重复校验。
+pub(crate) struct CrossTabPlan {
+    row_key: String,
+    col_key: String,
+    row_question: CrossTabQuestionMeta,
+    col_question: CrossTabQuestionMeta,
+    row_axis: AxisSpec,
+    col_axis: AxisSpec,
+}
+
+impl CrossTabPlan {
+    /// 校验行题与列题是否属于发布版本、满足题型与矩阵子行边界，并构建交叉分析执行计划。
+    pub(crate) fn parse(
+        questions: &[Question],
+        row_question_id: Uuid,
+        row_sub_id: Option<Uuid>,
+        col_question_id: Uuid,
+        col_sub_id: Option<Uuid>,
+    ) -> AppResult<Self> {
+        let row = questions
+            .iter()
+            .find(|q| q.id == row_question_id)
+            .ok_or_else(AppError::not_found)?;
+        let col = questions
+            .iter()
+            .find(|q| q.id == col_question_id)
+            .ok_or_else(AppError::not_found)?;
+        let (row_axis, row_question) = parse_axis(row, row_sub_id, AxisRole::Row)?;
+        let (col_axis, col_question) = parse_axis(col, col_sub_id, AxisRole::Col)?;
+        if row_question_id == col_question_id {
+            if matches!(&row.kind, QuestionKind::MatrixSingle { .. }) {
+                if row_sub_id == col_sub_id {
+                    return Err(AppError::validation(
+                        "同一矩阵题不能对同一个子行自身进行交叉分析",
+                    ));
+                }
             } else {
-                question.title.clone()
+                return Err(AppError::validation("行题与列题不能为同一道题"));
             }
         }
-        _ => question.title.clone(),
-    };
-    CrossTabQuestionMeta {
-        question_id: question.id,
-        title,
-        kind,
-        multiple,
+        Ok(Self {
+            row_key: row_question_id.to_string(),
+            col_key: col_question_id.to_string(),
+            row_question,
+            col_question,
+            row_axis,
+            col_axis,
+        })
     }
+
+    pub(crate) fn row_key(&self) -> &str {
+        &self.row_key
+    }
+
+    pub(crate) fn col_key(&self) -> &str {
+        &self.col_key
+    }
+
+    /// 对有效完成样本执行双题交叉列联聚合、分组数值统计与 Pearson 卡方独立性检验。
+    pub(crate) fn compute(&self, samples: &[CrossTabSample<'_>]) -> AppResult<CrossTabResult> {
+        let num_rows = self.row_axis.buckets().len();
+        let num_cols = self.col_axis.buckets().len();
+        let track_numeric = self.col_axis.is_numeric_capable();
+        let track_cells = num_cols > 0;
+
+        let mut row_totals = vec![0u64; num_rows];
+        let mut col_totals = vec![0u64; num_cols];
+        let mut matrix = if track_cells {
+            vec![vec![0u64; num_cols]; num_rows]
+        } else {
+            Vec::new()
+        };
+        let mut row_numbers: Vec<Vec<f64>> = if track_numeric {
+            vec![Vec::new(); num_rows]
+        } else {
+            Vec::new()
+        };
+
+        let complete_count = samples.len() as u64;
+        let mut excluded_skipped_count = 0u64;
+        let mut unanswered_either_count = 0u64;
+        let mut joint_answered_count = 0u64;
+
+        let mut row_indices = Vec::with_capacity(4);
+        let mut col_indices = Vec::with_capacity(4);
+
+        for sample in samples {
+            // 严格校验持久化三态与答案存在性的一致性，杜绝静默吞错。
+            let row_obs = check_sample_axis(sample.row_state, sample.row_answer)?;
+            let col_obs = check_sample_axis(sample.col_state, sample.col_answer)?;
+            // 严格三态口径：任一题被规则跳过则直接剔除，不进入未答计数或任何分母。
+            let (row_val, col_val) = match (row_obs, col_obs) {
+                (AxisObservation::Skipped, _) | (_, AxisObservation::Skipped) => {
+                    excluded_skipped_count += 1;
+                    continue;
+                }
+                (AxisObservation::Unanswered, _) | (_, AxisObservation::Unanswered) => {
+                    unanswered_either_count += 1;
+                    continue;
+                }
+                (AxisObservation::Answered(row_val), AxisObservation::Answered(col_val)) => {
+                    (row_val, col_val)
+                }
+            };
+
+            let row_ext = self.row_axis.extract(row_val, &mut row_indices)?;
+            let col_ext = self.col_axis.extract(col_val, &mut col_indices)?;
+            let (AxisExtract::Answered(_), AxisExtract::Answered(col_num)) = (row_ext, col_ext)
+            else {
+                // 矩阵题整体已答但当前子行未作答（合法可选子行场景）。
+                unanswered_either_count += 1;
+                continue;
+            };
+
+            joint_answered_count += 1;
+            for &r in &row_indices {
+                row_totals[r] += 1;
+                if let Some(num) = col_num {
+                    row_numbers[r].push(num);
+                }
+            }
+            if track_cells {
+                for &c in &col_indices {
+                    col_totals[c] += 1;
+                }
+                for &r in &row_indices {
+                    for &c in &col_indices {
+                        matrix[r][c] += 1;
+                    }
+                }
+            }
+        }
+
+        let both_applicable_count = complete_count - excluded_skipped_count;
+        debug_assert_eq!(
+            both_applicable_count,
+            unanswered_either_count + joint_answered_count
+        );
+
+        let mutually_exclusive =
+            track_cells && !self.row_axis.is_multiple() && !self.col_axis.is_multiple();
+
+        let (chi_square, chi_square_note) = if self.row_axis.is_multiple()
+            || self.col_axis.is_multiple()
+        {
+            (
+                None,
+                Some("包含多选题（选项不互斥），不适用 Pearson 卡方独立性检验".to_owned()),
+            )
+        } else if !track_cells {
+            (
+                None,
+                Some(
+                    "列题为数字题，不适用 Pearson 卡方独立性检验；已按行分组计算均值、样本标准差与中位数"
+                        .to_owned(),
+                ),
+            )
+        } else if joint_answered_count == 0 {
+            (
+                None,
+                Some("当前筛选条件下无同时作答两题的有效样本，无法计算卡方检验".to_owned()),
+            )
+        } else {
+            match pearson_chi_square_from_counts(&matrix) {
+                Ok(chi) => (Some(chi), None),
+                Err(note) => (None, Some(note)),
+            }
+        };
+
+        let col_buckets = self.col_axis.buckets();
+        let rows = self
+            .row_axis
+            .buckets()
+            .iter()
+            .enumerate()
+            .map(|(r, bucket)| {
+                let row_count = row_totals[r];
+                let cells = if track_cells {
+                    col_buckets
+                        .iter()
+                        .enumerate()
+                        .map(|(c, col_bucket)| {
+                            let count = matrix[r][c];
+                            let col_count = col_totals[c];
+                            let expected_count = if mutually_exclusive && joint_answered_count > 0 {
+                                Some(
+                                    (row_count as f64 * col_count as f64)
+                                        / joint_answered_count as f64,
+                                )
+                            } else {
+                                None
+                            };
+                            CrossTabCell {
+                                col_key: col_bucket.key.clone(),
+                                count,
+                                row_proportion: (row_count > 0)
+                                    .then_some(count as f64 / row_count as f64),
+                                col_proportion: (col_count > 0)
+                                    .then_some(count as f64 / col_count as f64),
+                                total_proportion: (joint_answered_count > 0)
+                                    .then_some(count as f64 / joint_answered_count as f64),
+                                expected_count,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let summary = if track_numeric {
+                    Some(numeric_summary(&mut row_numbers[r]))
+                } else {
+                    None
+                };
+                CrossTabRow {
+                    key: bucket.key.clone(),
+                    label: bucket.label.clone(),
+                    row_answered_count: row_count,
+                    cells,
+                    numeric_summary: summary,
+                }
+            })
+            .collect();
+
+        let column_totals = col_buckets
+            .iter()
+            .enumerate()
+            .map(|(c, col_bucket)| {
+                let count = col_totals[c];
+                CrossTabColumnTotal {
+                    col_key: col_bucket.key.clone(),
+                    count,
+                    proportion: (joint_answered_count > 0)
+                        .then_some(count as f64 / joint_answered_count as f64),
+                }
+            })
+            .collect();
+
+        Ok(CrossTabResult {
+            sample_summary: CrossTabSampleSummary {
+                complete_count,
+                excluded_skipped_count,
+                both_applicable_count,
+                unanswered_either_count,
+                joint_answered_count,
+            },
+            row_question: self.row_question.clone(),
+            col_question: self.col_question.clone(),
+            columns: col_buckets.to_vec(),
+            rows,
+            column_totals,
+            chi_square,
+            chi_square_note,
+        })
+    }
+}
+
+fn parse_axis(
+    question: &Question,
+    sub_id: Option<Uuid>,
+    role: AxisRole,
+) -> AppResult<(AxisSpec, CrossTabQuestionMeta)> {
+    match &question.kind {
+        QuestionKind::SingleChoice { options } => {
+            if sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
+            Ok((
+                AxisSpec::from_choices(options, false),
+                CrossTabQuestionMeta {
+                    question_id: question.id,
+                    title: question.title.clone(),
+                    kind: "single_choice",
+                    multiple: false,
+                },
+            ))
+        }
+        QuestionKind::MultipleChoice { options, .. } => {
+            if sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
+            Ok((
+                AxisSpec::from_choices(options, true),
+                CrossTabQuestionMeta {
+                    question_id: question.id,
+                    title: question.title.clone(),
+                    kind: "multiple_choice",
+                    multiple: true,
+                },
+            ))
+        }
+        QuestionKind::Rating { min, max, .. } => {
+            if sub_id.is_some() {
+                return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+            }
+            let span = i64::from(*max) - i64::from(*min);
+            if !(0..=MAX_RATING_CROSS_TAB_SPAN).contains(&span) {
+                let message = match role {
+                    AxisRole::Row => "分组行题的评分跨度不能超过 20",
+                    AxisRole::Col => "统计列题的评分跨度不能超过 20",
+                };
+                return Err(AppError::validation(message));
+            }
+            let buckets = (*min..=*max)
+                .map(|score| CrossTabColumn {
+                    key: score.to_string(),
+                    label: format!("{score} 分"),
+                })
+                .collect();
+            Ok((
+                AxisSpec::Rating {
+                    buckets,
+                    min: *min,
+                    max: *max,
+                },
+                CrossTabQuestionMeta {
+                    question_id: question.id,
+                    title: question.title.clone(),
+                    kind: "rating",
+                    multiple: false,
+                },
+            ))
+        }
+        QuestionKind::MatrixSingle { rows, columns } => {
+            let sub_id = sub_id.ok_or_else(|| {
+                AppError::validation(match role {
+                    AxisRole::Row => "分组行题为矩阵题时必须指定具体子行",
+                    AxisRole::Col => "统计列题为矩阵题时必须指定具体子行",
+                })
+            })?;
+            let sub_row = rows.iter().find(|row| row.id == sub_id).ok_or_else(|| {
+                AppError::validation(match role {
+                    AxisRole::Row => "指定的分组行题矩阵子行不存在",
+                    AxisRole::Col => "指定的统计列题矩阵子行不存在",
+                })
+            })?;
+            Ok((
+                AxisSpec::from_matrix_row(sub_row, columns),
+                CrossTabQuestionMeta {
+                    question_id: question.id,
+                    title: format!("{} · {}", question.title, sub_row.label),
+                    kind: "matrix_single",
+                    multiple: false,
+                },
+            ))
+        }
+        QuestionKind::Number { .. } => match role {
+            AxisRole::Row => Err(AppError::validation(
+                "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
+            )),
+            AxisRole::Col => {
+                if sub_id.is_some() {
+                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
+                }
+                Ok((
+                    AxisSpec::NumericOnly,
+                    CrossTabQuestionMeta {
+                        question_id: question.id,
+                        title: question.title.clone(),
+                        kind: "number",
+                        multiple: false,
+                    },
+                ))
+            }
+        },
+        QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => match role {
+            AxisRole::Row => Err(AppError::validation(
+                "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
+            )),
+            AxisRole::Col => Err(AppError::validation(
+                "统计列题仅支持单选题、多选题、矩阵量表子行、跨度不超过 20 的评分题或数字题",
+            )),
+        },
+    }
+}
+
+enum AxisObservation<'a> {
+    Skipped,
+    Unanswered,
+    Answered(&'a Value),
+}
+
+/// 校验单题持久化三态与答案存在性的一致性：仅允许 `(Skipped, None)`、`(Unanswered, None)`、`(Answered, Some(_))`。
+fn check_sample_axis<'a>(
+    state: AnswerState,
+    answer: Option<&'a Value>,
+) -> AppResult<AxisObservation<'a>> {
+    match (state, answer) {
+        (AnswerState::Skipped, None) => Ok(AxisObservation::Skipped),
+        (AnswerState::Unanswered, None) => Ok(AxisObservation::Unanswered),
+        (AnswerState::Answered, Some(value)) => Ok(AxisObservation::Answered(value)),
+        _ => Err(invalid_stored_answer()),
+    }
+}
+
+/// 样本在单个交叉轴上的提取结果：区分正常命中与矩阵题当前子行未作答。
+enum AxisExtract {
+    Answered(Option<f64>),
+    UnansweredSubRow,
 }
 
 /// 离散分类轴索引：把选项 UUID、矩阵量表列或评分分值映射到连续的桶下标 `0..buckets.len()`。
@@ -256,55 +551,6 @@ enum AxisSpec {
 }
 
 impl AxisSpec {
-    fn from_question(question: &Question, sub_id: Option<Uuid>) -> AppResult<Self> {
-        match &question.kind {
-            QuestionKind::SingleChoice { options } => {
-                if sub_id.is_some() {
-                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-                }
-                Ok(Self::from_choices(options, false))
-            }
-            QuestionKind::MultipleChoice { options, .. } => {
-                if sub_id.is_some() {
-                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-                }
-                Ok(Self::from_choices(options, true))
-            }
-            QuestionKind::MatrixSingle { rows, columns } => {
-                Self::from_matrix_row(rows, columns, sub_id)
-            }
-            QuestionKind::Rating { min, max, .. } => {
-                if sub_id.is_some() {
-                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-                }
-                let span = i64::from(*max) - i64::from(*min);
-                if !(0..=MAX_RATING_CROSS_TAB_SPAN).contains(&span) {
-                    return Err(AppError::validation("评分题跨度超出交叉分析允许范围"));
-                }
-                let buckets = (*min..=*max)
-                    .map(|score| CrossTabColumn {
-                        key: score.to_string(),
-                        label: format!("{score} 分"),
-                    })
-                    .collect();
-                Ok(Self::Rating {
-                    buckets,
-                    min: *min,
-                    max: *max,
-                })
-            }
-            QuestionKind::Number { .. } => {
-                if sub_id.is_some() {
-                    return Err(AppError::validation("非矩阵题不能指定子行 ID"));
-                }
-                Ok(Self::NumericOnly)
-            }
-            QuestionKind::Text { .. } | QuestionKind::Textarea { .. } => {
-                Err(AppError::validation("文本题不支持交叉列联分析"))
-            }
-        }
-    }
-
     fn from_choices(options: &[Choice], multiple: bool) -> Self {
         let mut buckets = Vec::with_capacity(options.len());
         let mut index = HashMap::with_capacity(options.len());
@@ -323,15 +569,7 @@ impl AxisSpec {
         }
     }
 
-    fn from_matrix_row(
-        rows: &[MatrixRow],
-        columns: &[MatrixColumn],
-        sub_id: Option<Uuid>,
-    ) -> AppResult<Self> {
-        let sub_id = sub_id.ok_or_else(|| AppError::validation("矩阵题交叉分析需指定具体子行"))?;
-        if !rows.iter().any(|row| row.id == sub_id) {
-            return Err(AppError::validation("指定的矩阵子行不存在"));
-        }
+    fn from_matrix_row(sub_row: &MatrixRow, columns: &[MatrixColumn]) -> Self {
         let mut buckets = Vec::with_capacity(columns.len());
         let mut index = HashMap::with_capacity(columns.len());
         let mut scores = Vec::with_capacity(columns.len());
@@ -344,12 +582,12 @@ impl AxisSpec {
             });
             scores.push(col.score);
         }
-        Ok(Self::MatrixRow {
-            row_key: sub_id.to_string(),
+        Self::MatrixRow {
+            row_key: sub_row.id.to_string(),
             buckets,
             index,
             scores,
-        })
+        }
     }
 
     fn buckets(&self) -> &[CrossTabColumn] {
@@ -373,7 +611,7 @@ impl AxisSpec {
     }
 
     /// 提取样本在该轴上命中的离散桶下标与可选数值（数字/评分/矩阵量表列题同时返回数值）。
-    fn extract(&self, value: &Value, indices_out: &mut Vec<usize>) -> AppResult<Option<f64>> {
+    fn extract(&self, value: &Value, indices_out: &mut Vec<usize>) -> AppResult<AxisExtract> {
         indices_out.clear();
         match self {
             Self::Choice {
@@ -384,7 +622,7 @@ impl AxisSpec {
                 let id = value.as_str().ok_or_else(invalid_stored_answer)?;
                 let &bucket = index.get(id).ok_or_else(invalid_stored_answer)?;
                 indices_out.push(bucket);
-                Ok(None)
+                Ok(AxisExtract::Answered(None))
             }
             Self::Choice {
                 index,
@@ -392,14 +630,18 @@ impl AxisSpec {
                 ..
             } => {
                 let arr = value.as_array().ok_or_else(invalid_stored_answer)?;
+                if arr.is_empty() {
+                    return Err(invalid_stored_answer());
+                }
                 for item in arr {
                     let id = item.as_str().ok_or_else(invalid_stored_answer)?;
                     let &bucket = index.get(id).ok_or_else(invalid_stored_answer)?;
-                    if !indices_out.contains(&bucket) {
-                        indices_out.push(bucket);
+                    if indices_out.contains(&bucket) {
+                        return Err(invalid_stored_answer());
                     }
+                    indices_out.push(bucket);
                 }
-                Ok(None)
+                Ok(AxisExtract::Answered(None))
             }
             Self::MatrixRow {
                 row_key,
@@ -409,12 +651,12 @@ impl AxisSpec {
             } => {
                 let map = value.as_object().ok_or_else(invalid_stored_answer)?;
                 let Some(selected) = map.get(row_key) else {
-                    return Ok(None);
+                    return Ok(AxisExtract::UnansweredSubRow);
                 };
                 let col_id = selected.as_str().ok_or_else(invalid_stored_answer)?;
                 let &bucket = index.get(col_id).ok_or_else(invalid_stored_answer)?;
                 indices_out.push(bucket);
-                Ok(Some(f64::from(scores[bucket])))
+                Ok(AxisExtract::Answered(Some(f64::from(scores[bucket]))))
             }
             Self::Rating { min, max, .. } => {
                 let raw = value.as_f64().ok_or_else(invalid_stored_answer)?;
@@ -426,14 +668,14 @@ impl AxisSpec {
                     return Err(invalid_stored_answer());
                 }
                 indices_out.push((score - i64::from(*min)) as usize);
-                Ok(Some(raw))
+                Ok(AxisExtract::Answered(Some(raw)))
             }
             Self::NumericOnly => {
                 let raw = value.as_f64().ok_or_else(invalid_stored_answer)?;
                 if !raw.is_finite() {
                     return Err(invalid_stored_answer());
                 }
-                Ok(Some(raw))
+                Ok(AxisExtract::Answered(Some(raw)))
             }
         }
     }
@@ -441,212 +683,6 @@ impl AxisSpec {
 
 fn invalid_stored_answer() -> AppError {
     AppError::internal("已保存答案与发布题型不一致")
-}
-
-/// 对有效完成样本执行双题交叉列联聚合、分组数值统计与 Pearson 卡方独立性检验。
-pub(crate) fn compute_cross_tab(
-    row_question: &Question,
-    row_sub_id: Option<Uuid>,
-    col_question: &Question,
-    col_sub_id: Option<Uuid>,
-    samples: &[CrossTabSample<'_>],
-) -> AppResult<CrossTabResult> {
-    let row_axis = AxisSpec::from_question(row_question, row_sub_id)?;
-    let col_axis = AxisSpec::from_question(col_question, col_sub_id)?;
-    if matches!(row_axis, AxisSpec::NumericOnly) {
-        return Err(AppError::validation(
-            "分组行题仅支持单选题、多选题、矩阵量表子行或跨度不超过 20 的评分题",
-        ));
-    }
-
-    let num_rows = row_axis.buckets().len();
-    let num_cols = col_axis.buckets().len();
-    let track_numeric = col_axis.is_numeric_capable();
-    let track_cells = num_cols > 0;
-
-    let mut row_totals = vec![0u64; num_rows];
-    let mut col_totals = vec![0u64; num_cols];
-    let mut matrix = if track_cells {
-        vec![vec![0u64; num_cols]; num_rows]
-    } else {
-        Vec::new()
-    };
-    let mut row_numbers: Vec<Vec<f64>> = if track_numeric {
-        vec![Vec::new(); num_rows]
-    } else {
-        Vec::new()
-    };
-
-    let complete_count = samples.len() as u64;
-    let mut excluded_skipped_count = 0u64;
-    let mut unanswered_either_count = 0u64;
-    let mut joint_answered_count = 0u64;
-
-    let mut row_indices = Vec::with_capacity(4);
-    let mut col_indices = Vec::with_capacity(4);
-
-    for sample in samples {
-        // 严格三态口径：任一题被规则跳过则直接剔除，不进入未答计数或任何分母。
-        if sample.row_state == Some(AnswerState::Skipped)
-            || sample.col_state == Some(AnswerState::Skipped)
-        {
-            excluded_skipped_count += 1;
-            continue;
-        }
-        if sample.row_state == Some(AnswerState::Unanswered)
-            || sample.col_state == Some(AnswerState::Unanswered)
-        {
-            unanswered_either_count += 1;
-            continue;
-        }
-        let (Some(row_val), Some(col_val)) = (sample.row_answer, sample.col_answer) else {
-            unanswered_either_count += 1;
-            continue;
-        };
-
-        row_axis.extract(row_val, &mut row_indices)?;
-        let col_num = col_axis.extract(col_val, &mut col_indices)?;
-
-        // 防御性处理：若多选题出现空数组，视为未答而非有效作答。
-        if row_indices.is_empty() || (track_cells && col_indices.is_empty()) {
-            unanswered_either_count += 1;
-            continue;
-        }
-
-        joint_answered_count += 1;
-        for &r in &row_indices {
-            row_totals[r] += 1;
-            if let Some(num) = col_num {
-                row_numbers[r].push(num);
-            }
-        }
-        if track_cells {
-            for &c in &col_indices {
-                col_totals[c] += 1;
-            }
-            for &r in &row_indices {
-                for &c in &col_indices {
-                    matrix[r][c] += 1;
-                }
-            }
-        }
-    }
-
-    let both_applicable_count = complete_count - excluded_skipped_count;
-    debug_assert_eq!(
-        both_applicable_count,
-        unanswered_either_count + joint_answered_count
-    );
-
-    let mutually_exclusive = track_cells && !row_axis.is_multiple() && !col_axis.is_multiple();
-
-    let (chi_square, chi_square_note) = if row_axis.is_multiple() || col_axis.is_multiple() {
-        (
-            None,
-            Some("包含多选题（选项不互斥），不适用 Pearson 卡方独立性检验".to_owned()),
-        )
-    } else if !track_cells {
-        (
-            None,
-            Some(
-                "列题为数字题，不适用 Pearson 卡方独立性检验；已按行分组计算均值、样本标准差与中位数"
-                    .to_owned(),
-            ),
-        )
-    } else if joint_answered_count == 0 {
-        (
-            None,
-            Some("当前筛选条件下无同时作答两题的有效样本，无法计算卡方检验".to_owned()),
-        )
-    } else {
-        match pearson_chi_square_from_counts(&matrix) {
-            Ok(chi) => (Some(chi), None),
-            Err(note) => (None, Some(note)),
-        }
-    };
-
-    let col_buckets = col_axis.buckets();
-    let rows = row_axis
-        .buckets()
-        .iter()
-        .enumerate()
-        .map(|(r, bucket)| {
-            let row_count = row_totals[r];
-            let cells = if track_cells {
-                col_buckets
-                    .iter()
-                    .enumerate()
-                    .map(|(c, col_bucket)| {
-                        let count = matrix[r][c];
-                        let col_count = col_totals[c];
-                        let expected_count = if mutually_exclusive && joint_answered_count > 0 {
-                            Some(
-                                (row_count as f64 * col_count as f64) / joint_answered_count as f64,
-                            )
-                        } else {
-                            None
-                        };
-                        CrossTabCell {
-                            col_key: col_bucket.key.clone(),
-                            count,
-                            row_proportion: (row_count > 0)
-                                .then_some(count as f64 / row_count as f64),
-                            col_proportion: (col_count > 0)
-                                .then_some(count as f64 / col_count as f64),
-                            total_proportion: (joint_answered_count > 0)
-                                .then_some(count as f64 / joint_answered_count as f64),
-                            expected_count,
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let summary = if track_numeric {
-                Some(numeric_summary(&mut row_numbers[r]))
-            } else {
-                None
-            };
-            CrossTabRow {
-                key: bucket.key.clone(),
-                label: bucket.label.clone(),
-                row_answered_count: row_count,
-                cells,
-                numeric_summary: summary,
-            }
-        })
-        .collect();
-
-    let column_totals = col_buckets
-        .iter()
-        .enumerate()
-        .map(|(c, col_bucket)| {
-            let count = col_totals[c];
-            CrossTabColumnTotal {
-                col_key: col_bucket.key.clone(),
-                count,
-                proportion: (joint_answered_count > 0)
-                    .then_some(count as f64 / joint_answered_count as f64),
-            }
-        })
-        .collect();
-
-    Ok(CrossTabResult {
-        sample_summary: CrossTabSampleSummary {
-            complete_count,
-            excluded_skipped_count,
-            both_applicable_count,
-            unanswered_either_count,
-            joint_answered_count,
-        },
-        row_question: question_meta(row_question, row_sub_id),
-        col_question: question_meta(col_question, col_sub_id),
-        columns: col_buckets.to_vec(),
-        rows,
-        column_totals,
-        chi_square,
-        chi_square_note,
-    })
 }
 
 /// 计算单组有限浮点样本的均值、样本标准差（分母 `n - 1`）、中位数与最值。

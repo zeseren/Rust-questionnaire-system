@@ -849,7 +849,7 @@ impl CompiledPlan {
                     outcome, message, ..
                 },
             )) => (index, *outcome, message.as_deref()),
-            _ => return Err(error(LogicErrorCode::UnknownCondition, "$.route", None)),
+            _ => unreachable!("route_error 为空时投影路径必以结束节点收尾"),
         };
         Ok(CheckedProjection {
             visible,
@@ -1001,13 +1001,8 @@ impl CompiledPlan {
         let value = match question.normalize_answer(inputs.get(&id)) {
             Ok(value) => value,
             Err(failure) => {
-                let code = result
-                    .errors
-                    .entry(id)
-                    .or_insert(LogicErrorCode::InvalidAnswer);
-                if *code == LogicErrorCode::InvalidAnswer {
-                    result.error_messages.insert(id, failure.message);
-                }
+                result.errors.insert(id, LogicErrorCode::InvalidAnswer);
+                result.error_messages.insert(id, failure.message);
                 return;
             }
         };
@@ -1159,7 +1154,10 @@ impl FlowSession {
     }
 
     fn current(&self) -> usize {
-        self.history.last().copied().unwrap_or(0)
+        self.history
+            .last()
+            .copied()
+            .expect("会话历史始终至少包含入口页")
     }
 
     /// 应用事件；不合法事件不修改状态，改答会保留输入错误供修正。
@@ -1217,14 +1215,12 @@ impl FlowSession {
                         return Err(failure);
                     }
                 }
-                let Some(position) = self
+                let position = self
                     .projection
                     .path
                     .iter()
                     .position(|index| *index == current)
-                else {
-                    return Err(invalid());
-                };
+                    .expect("当前节点必定位于有效投影路径中");
                 let next = self
                     .projection
                     .path
@@ -1235,17 +1231,15 @@ impl FlowSession {
                             .iter()
                             .any(|id| self.projection.visible.contains(id)),
                         Node::End { .. } => true,
-                        Node::Branch { .. } => false,
+                        Node::Branch { .. } => unreachable!("分支节点不进入访问路径"),
                     })
                     .copied();
                 let Some(next) = next else {
-                    return Err(error(
-                        self.projection
-                            .route_error
-                            .unwrap_or(LogicErrorCode::UnknownCondition),
-                        "$.route",
-                        None,
-                    ));
+                    let code = self
+                        .projection
+                        .route_error
+                        .expect("路径未抵达后续页面或终点时必存在路由错误");
+                    return Err(error(code, "$.route", None));
                 };
                 if let Some(failure) = &self.projection.piping_error {
                     let blocked = match &self.evaluator.plan.flow.nodes[next] {

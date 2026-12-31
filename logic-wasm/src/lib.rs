@@ -11,12 +11,12 @@
 //! - 信封本身也由 `serde_json::to_string` 产生；只有「入参不是合法 JSON / 不是
 //!   预期 DTO」这一层错误是本 crate 自己的 `invalid_syntax` 诊断。
 
-use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
 use questionnaire_logic::domain::{
-    Document, DocumentLogic, Question, format_logic_text as core_format_logic_text,
-    inspect_logic_text as core_inspect_logic_text, parse_logic_text as core_parse_logic_text,
+    Document, DocumentLogic, LogicError, LogicTextError, Question,
+    format_logic_text as core_format_logic_text, inspect_logic_text as core_inspect_logic_text,
+    parse_logic_text as core_parse_logic_text,
 };
 #[cfg(target_arch = "wasm32")]
 use questionnaire_logic::domain::{FlowEvent, FlowSession as CoreFlowSession};
@@ -25,18 +25,35 @@ use questionnaire_logic::identity::Uuid;
 /// 边界自身的诊断（非领域错误）：入参反序列化失败等。
 ///
 /// message 用 String 而非 &'static str：serde 的文本不属于领域错误表。
-fn boundary_error(message: impl Into<String>) -> Value {
-    json!({
-        "code": "invalid_syntax",
-        "path": "$",
-        "question_id": Value::Null,
-        "message": message.into(),
-    })
+#[derive(serde::Serialize)]
+struct BoundaryError {
+    code: &'static str,
+    path: &'static str,
+    question_id: Option<Uuid>,
+    message: String,
+}
+
+fn boundary_error(message: impl Into<String>) -> BoundaryError {
+    BoundaryError {
+        code: "invalid_syntax",
+        path: "$",
+        question_id: None,
+        message: message.into(),
+    }
+}
+
+/// 边界错误与领域错误的联合体；`untagged` 使其直接按原结构单遍序列化为错误对象。
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum WasmError {
+    Boundary(BoundaryError),
+    Logic(LogicError),
+    Text(LogicTextError),
 }
 
 /// 反序列化入参：语法/IO 失败与数据类型契约失败使用不同文案，均走 error 信封，
 /// 但不携带题目/位置。
-fn decode<'de, T: serde::Deserialize<'de>>(raw: &'de str, what: &str) -> Result<T, Value> {
+fn decode<'de, T: serde::Deserialize<'de>>(raw: &'de str, what: &str) -> Result<T, BoundaryError> {
     serde_json::from_str(raw).map_err(|error| {
         let message = match error.classify() {
             serde_json::error::Category::Syntax
@@ -48,18 +65,14 @@ fn decode<'de, T: serde::Deserialize<'de>>(raw: &'de str, what: &str) -> Result<
     })
 }
 
-/// 领域错误统一序列化为信封错误对象；错误对象本身只含基础类型，序列化不会失败。
-fn domain_error(error: impl serde::Serialize) -> Value {
-    serde_json::to_value(&error).expect("领域错误只含基础类型，序列化不应失败")
-}
-
 /// 解析文本 DSL；失败信封额外携带 `line` / `column`。
 #[wasm_bindgen]
 #[must_use]
 pub fn parse_logic_text(source: &str, questions_json: &str) -> String {
-    let result = (|| {
-        let questions: Vec<Question> = decode(questions_json, "questions_json")?;
-        core_parse_logic_text(source, &questions).map_err(domain_error)
+    let result: Result<DocumentLogic, WasmError> = (|| {
+        let questions: Vec<Question> =
+            decode(questions_json, "questions_json").map_err(WasmError::Boundary)?;
+        core_parse_logic_text(source, &questions).map_err(WasmError::Text)
     })();
     envelope_generic(result)
 }
@@ -88,21 +101,21 @@ pub fn rewrite_piping_aliases(source: &str, changes_json: &str) -> String {
 #[wasm_bindgen]
 #[must_use]
 pub fn inspect_logic_text(source: &str, questions_json: &str) -> String {
-    let result = (|| {
-        let questions: Vec<Question> = decode(questions_json, "questions_json")?;
-        Ok(core_inspect_logic_text(source, &questions))
-    })();
-    envelope_generic(result)
+    envelope_generic(
+        decode::<Vec<Question>>(questions_json, "questions_json")
+            .map(|questions| core_inspect_logic_text(source, &questions)),
+    )
 }
 
 /// 把规则 JSON 格式化回文本 DSL。
 #[wasm_bindgen]
 #[must_use]
 pub fn format_logic_text(logic_json: &str, questions_json: &str) -> String {
-    let result = (|| {
-        let questions: Vec<Question> = decode(questions_json, "questions_json")?;
-        let logic: DocumentLogic = decode(logic_json, "logic_json")?;
-        core_format_logic_text(&logic, &questions).map_err(domain_error)
+    let result: Result<String, WasmError> = (|| {
+        let questions: Vec<Question> =
+            decode(questions_json, "questions_json").map_err(WasmError::Boundary)?;
+        let logic: DocumentLogic = decode(logic_json, "logic_json").map_err(WasmError::Boundary)?;
+        core_format_logic_text(&logic, &questions).map_err(WasmError::Logic)
     })();
     envelope_generic(result)
 }
@@ -120,10 +133,11 @@ struct CompiledDocumentLogicResponse {
 #[wasm_bindgen]
 #[must_use]
 pub fn compile_document_logic(logic_json: &str, questions_json: &str) -> String {
-    let result = (|| {
-        let questions: Vec<Question> = decode(questions_json, "questions_json")?;
-        let logic: DocumentLogic = decode(logic_json, "logic_json")?;
-        let compiled = logic.compile(&questions).map_err(domain_error)?;
+    let result: Result<CompiledDocumentLogicResponse, WasmError> = (|| {
+        let questions: Vec<Question> =
+            decode(questions_json, "questions_json").map_err(WasmError::Boundary)?;
+        let logic: DocumentLogic = decode(logic_json, "logic_json").map_err(WasmError::Boundary)?;
+        let compiled = logic.compile(&questions).map_err(WasmError::Logic)?;
         Ok(CompiledDocumentLogicResponse {
             variable_order: compiled.variable_order().to_vec(),
         })
@@ -138,9 +152,10 @@ pub fn compile_document_logic(logic_json: &str, questions_json: &str) -> String 
 #[wasm_bindgen]
 #[must_use]
 pub fn compile_document(document_json: &str) -> String {
-    let result = (|| {
-        let document: Document = decode(document_json, "document_json")?;
-        let compiled = document.compile_logic().map_err(domain_error)?;
+    let result: Result<CompiledDocumentLogicResponse, WasmError> = (|| {
+        let document: Document =
+            decode(document_json, "document_json").map_err(WasmError::Boundary)?;
+        let compiled = document.compile_logic().map_err(WasmError::Logic)?;
         let variable_order = compiled
             .map(|logic| logic.variable_order().to_vec())
             .unwrap_or_default();
@@ -170,41 +185,41 @@ impl FlowSession {
     #[wasm_bindgen(constructor)]
     pub fn new(document_json: String) -> Result<FlowSession, JsValue> {
         let document: Document = decode(&document_json, "document_json")
-            .map_err(|error| JsValue::from_str(&envelope_generic::<Value>(Err(error))))?;
-        let session = CoreFlowSession::from_document(document).map_err(|error| {
-            JsValue::from_str(&envelope_generic::<Value>(Err(domain_error(error))))
-        })?;
+            .map_err(|error| JsValue::from_str(&envelope_generic::<(), _>(Err(error))))?;
+        let session = CoreFlowSession::from_document(document)
+            .map_err(|error| JsValue::from_str(&envelope_generic::<(), _>(Err(error))))?;
         Ok(Self { session })
     }
 
     /// 应用一个流程事件；事件 JSON 反序列化失败或流程拒绝时返回 error 信封。
     pub fn dispatch(&mut self, event_json: String) -> String {
-        let result = (|| {
-            let event: FlowEvent = serde_json::from_str(&event_json)
-                .map_err(|error| boundary_error(format!("event_json 不是合法事件：{error}")))?;
-            self.session.dispatch(event).map_err(domain_error)
+        let result: Result<(), WasmError> = (|| {
+            let event: FlowEvent = serde_json::from_str(&event_json).map_err(|error| {
+                let message = format!("event_json 不是合法事件：{error}");
+                WasmError::Boundary(boundary_error(message))
+            })?;
+            self.session.dispatch(event).map_err(WasmError::Logic)
         })();
-        envelope_generic(result.map(|()| Value::Null))
+        envelope_generic(result)
     }
 
     /// 只读快照，序列化为 `{"ok":snapshot}`；借用会话集合，避免每次改答深拷贝。
     pub fn snapshot(&self) -> String {
-        envelope_generic(Ok(self.session.snapshot()))
+        envelope_generic::<_, BoundaryError>(Ok(self.session.snapshot()))
     }
 }
 
-/// 信封只含一个键：成功值与错误值互斥，错误在进入本函数前已序列化为
-/// `serde_json::Value`（领域错误经 serde 序列化，边界错误由 `boundary_error` 构造）。
+/// 信封只含一个键：成功值与错误值互斥，均直接按具体类型单遍序列化。
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Envelope<T> {
+enum Envelope<T, E> {
     Ok(T),
-    Error(Value),
+    Error(E),
 }
 
 /// 统一信封：把成功值或错误值一次性序列化成 `{"ok":…}` / `{"error":…}`，
-/// 形状只在 `Envelope` 一处定义，成功值不需要先转成 `Value` 再序列化。
-fn envelope_generic<T: serde::Serialize>(result: Result<T, Value>) -> String {
+/// 形状只在 `Envelope` 一处定义，成功值与错误值均不经过中间 `serde_json::Value`。
+fn envelope_generic<T: serde::Serialize, E: serde::Serialize>(result: Result<T, E>) -> String {
     let envelope = match result {
         Ok(value) => Envelope::Ok(value),
         Err(error) => Envelope::Error(error),

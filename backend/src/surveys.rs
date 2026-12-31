@@ -9,9 +9,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    AccessMode, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction,
-    EntityTrait, ExprTrait, FromQueryResult, IsolationLevel, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
+    AccessMode, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, ExprTrait,
+    FromQueryResult, IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
@@ -701,7 +701,7 @@ async fn create_survey(
 }
 
 async fn insert_draft(
-    tx: &DatabaseTransaction,
+    db: &impl ConnectionTrait,
     owner_id: Uuid,
     document: &Document,
     now: DateTime<Utc>,
@@ -727,7 +727,7 @@ async fn insert_draft(
         updated_at: Set(now),
     })
     // 不取回整行，避免把刚写入的草稿 JSONB 再解码一次。
-    .exec_without_returning(tx)
+    .exec_without_returning(db)
     .await?;
     Ok(SurveyMetaRow {
         id,
@@ -895,28 +895,59 @@ async fn save_survey_draft(
 }
 
 async fn copy_survey(state: &AppState, owner_id: Uuid, id: Uuid) -> AppResult<SurveyDetail> {
-    let tx = state.db.begin().await?;
-    let source = repository::lock_owned_survey_meta(&tx, owner_id, id).await?;
+    #[derive(FromQueryResult)]
+    struct CopySource {
+        status: SurveyStatus,
+        current_version_id: Option<Uuid>,
+    }
+
+    // 只读来源问卷绝不加 FOR UPDATE 行锁，避免阻塞并发提交；
+    // 同一只读快照保证状态判定与后续读取草稿/发布版本一致。
+    let read_tx = state
+        .db
+        .begin_with_options(TransactionOptions {
+            isolation_level: Some(IsolationLevel::RepeatableRead),
+            access_mode: Some(AccessMode::ReadOnly),
+            ..Default::default()
+        })
+        .await?;
+    let source = survey::Entity::find_by_id(id)
+        .filter(survey::Column::OwnerId.eq(owner_id))
+        .select_only()
+        .columns([survey::Column::Status, survey::Column::CurrentVersionId])
+        .into_model::<CopySource>()
+        .one(&read_tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     let mut document: Document = if source.status == SurveyStatus::Archived {
         let version_id = source
             .current_version_id
             .ok_or_else(|| AppError::internal("归档问卷缺少发布版本"))?;
-        repository::load_version(&tx, &state.versions, id, version_id)
+        let doc = version::Entity::find_by_id(version_id)
+            .filter(version::Column::SurveyId.eq(id))
+            .select_only()
+            .column(version::Column::Document)
+            .into_tuple::<serde_json::Value>()
+            .one(&read_tx)
             .await?
-            .ok_or_else(|| AppError::internal("归档问卷缺少发布版本"))?
-            .prepared
-            .document()
-            .clone()
+            .ok_or_else(|| AppError::internal("归档问卷缺少发布版本"))?;
+        serde_json::from_value(doc)?
     } else {
-        serde_json::from_value(repository::load_survey_draft(&tx, id).await?)?
+        let draft = survey::Entity::find_by_id(id)
+            .select_only()
+            .column(survey::Column::Draft)
+            .into_tuple::<serde_json::Value>()
+            .one(&read_tx)
+            .await?
+            .ok_or_else(|| AppError::internal("同一只读快照内的来源问卷草稿缺失"))?;
+        serde_json::from_value(draft)?
     };
+    read_tx.commit().await?;
+
     document.renew_ids();
-    document.validate_draft()?;
     let now = repository::now_micros();
-    let meta = insert_draft(&tx, owner_id, &document, now).await?;
-    let result = survey_detail(meta, document, now);
-    tx.commit().await?;
-    Ok(result)
+    let meta = insert_draft(&state.db, owner_id, &document, now).await?;
+    Ok(survey_detail(meta, document, now))
 }
 
 async fn delete_survey(state: &AppState, owner_id: Uuid, id: Uuid) -> AppResult<()> {
@@ -957,14 +988,15 @@ async fn publish_survey(
     let draft = repository::load_survey_draft(&tx, id).await?;
     // 内容与当前版本完全一致的重复发布（例如响应丢失后的重试）是幂等重放：
     // 不新增版本，直接返回当前版本，避免同一份题面出现两个版本号。
-    if let Some(current_id) = record.current_version_id {
+    // `publish_survey` 在行锁下严格递增更新 `current_version_id`，当前版本号即为最大版本号。
+    let previous_number = if let Some(current_id) = record.current_version_id {
         let current = version::Entity::find_by_id(current_id)
             .one(&tx)
             .await?
             .ok_or_else(|| AppError::internal("当前发布版本缺失"))?;
         if current.document == draft {
             let result = PublishedSurvey {
-                survey: survey_detail(record, Document::deserialize(&draft)?, now),
+                survey: survey_detail(record, serde_json::from_value(draft)?, now),
                 version: VersionSummary {
                     id: current.id,
                     number: current.number,
@@ -975,7 +1007,10 @@ async fn publish_survey(
             tx.commit().await?;
             return Ok((StatusCode::OK, result));
         }
-    }
+        current.number
+    } else {
+        0
+    };
 
     let prepared = Document::deserialize(&draft)?.prepare_publish()?;
 
@@ -983,15 +1018,6 @@ async fn publish_survey(
     if first_publish {
         ensure_future_deadline(record.deadline, now)?;
     }
-    let previous_number = version::Entity::find()
-        .filter(version::Column::SurveyId.eq(id))
-        .select_only()
-        .column(version::Column::Number)
-        .order_by_desc(version::Column::Number)
-        .into_tuple::<i32>()
-        .one(&tx)
-        .await?
-        .unwrap_or(0);
     let number = previous_number
         .checked_add(1)
         .ok_or_else(|| AppError::internal("发布版本号溢出"))?;

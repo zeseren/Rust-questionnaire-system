@@ -16,17 +16,14 @@ export function isMatrixAnswer(value: unknown): value is MatrixAnswer {
 /** 浅拷贝可变的数组或矩阵对象答案，避免会话快照与表单状态共享引用。 */
 export function cloneAnswerValue<T>(value: T): T {
   if (Array.isArray(value)) return [...(value as readonly unknown[])] as T
-  if (isMatrixAnswer(value)) {
-    const matrix: MatrixAnswer = value
-    return { ...matrix } as T
-  }
+  if (typeof value === 'object' && value !== null) return Object.assign({}, value)
   return value
 }
 
 export function isAnswered(value: InputValue | undefined) {
   if (value == null) return false
   if (Array.isArray(value)) return value.length > 0
-  if (isMatrixAnswer(value)) return Object.values(value).some((item) => !isBlank(item))
+  if (typeof value === 'object') return Object.values(value).some((item) => !isBlank(item))
   return typeof value === 'string' ? !isBlank(value) : true
 }
 function isAnswerValue(value: unknown): value is AnswerValue {

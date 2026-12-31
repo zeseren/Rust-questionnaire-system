@@ -1329,14 +1329,17 @@ async fn plaza_filters_bounds_keyword_and_sort_sql_contract() {
         assert!(sql.contains("u.disabled = false"));
         assert!(sql.contains("s.deadline IS NULL OR s.deadline > $1"));
         assert!(sql.contains("s.max_responses IS NULL OR s.complete_count < s.max_responses"));
-        assert!(sql.contains("strpos(lower(COALESCE(v.document ->> 'title', '')), lower($3)) > 0"));
+        assert!(sql.contains("strpos(lower(v.document ->> 'title'), lower($3)) > 0"));
+        assert!(!sql.contains("COALESCE"), "已发布文档结构由边界保证");
+        assert!(!sql.contains("s.category IS NOT NULL"), "DB 约束已保证");
+        assert!(!sql.contains("s.mode IS NOT NULL"), "DB 约束已保证");
         assert!(!sql.contains("FOR UPDATE"), "只读广场绝不能加行锁");
         assert!(!sql.contains("FOR SHARE"), "只读广场绝不能加行锁");
         assert!(!sql.contains("draft"), "绝不能读取未发布草稿");
         assert!(!sql.contains("username"), "绝不能暴露发布者用户名");
     }
-    assert!(list_sql.contains("left(COALESCE(v.document ->> 'description', ''), 160)"));
-    assert!(list_sql.contains("jsonb_array_length(v.document -> 'questions')"));
+    assert!(list_sql.contains("left(v.document ->> 'description', 160)"));
+    assert!(list_sql.contains("jsonb_array_length(v.document -> 'questions')::int"));
     assert!(list_sql.contains("(s.access_code_hash IS NOT NULL) AS requires_access_code"));
     assert!(!list_sql.contains("s.owner_id AS"), "绝不能投影发布者 ID");
 }

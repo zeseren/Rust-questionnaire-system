@@ -3,9 +3,9 @@
 <!-- [主提交通道在哪] 流程编辑不设主按钮，修改即时写回；顶部唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
 <!-- 页面顺序和出口由作者显式配置，结构变化后保留失效引用供定位修复。 -->
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { Ref } from 'vue'
-import { editorDraftKey, flowErrorNodeIds, pipingCandidates } from '../editor-logic'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useEditorDraft } from '../editor-context'
+import { flowErrorNodeIds, pipingCandidates } from '../editor-logic'
 import type { PipingCandidate } from '../editor-logic'
 import {
   assignablePageIds,
@@ -34,7 +34,7 @@ import SearchSelect from './SearchSelect.vue'
 import Icon from './Icon.vue'
 const flow = defineModel<FlowDefinition | null | undefined>({ required: true })
 const props = defineProps<{ questions: Question[]; variables: ComputedVariable[] }>()
-const injectedDraft = inject<Ref<SurveyDocument | null>>(editorDraftKey, ref(null))
+const getDraft = useEditorDraft()
 const overviewMode = ref<'dag' | 'list'>('dag')
 const openEndPipingNodeId = ref<string | null>(null)
 const endMessageInputs = new Map<string, HTMLTextAreaElement>()
@@ -42,23 +42,15 @@ const rootRef = ref<HTMLElement>()
 
 const errorNodeIds = computed(() =>
   flow.value
-    ? flowErrorNodeIds(flow.value, props.questions, props.variables, injectedDraft.value?.logic)
+    ? flowErrorNodeIds(flow.value, props.questions, props.variables, getDraft().logic)
     : new Set<string>(),
 )
 
-const flowAliases = computed(() => injectedDraft.value?.logic?.aliases)
+const flowAliases = computed(() => getDraft().logic!.aliases)
 
 const pipingSource = computed<Pick<SurveyDocument, 'questions' | 'logic'>>(() => ({
   questions: props.questions,
-  logic: injectedDraft.value?.logic
-    ? { ...injectedDraft.value.logic, flow: flow.value, variables: props.variables }
-    : {
-        dsl_version: 1,
-        semantics_version: 1,
-        variables: props.variables,
-        rules: [],
-        flow: flow.value,
-      },
+  logic: { ...getDraft().logic!, flow: flow.value, variables: props.variables },
 }))
 
 function endPipingOptions(nodeId: string): PipingCandidate[] {
@@ -189,19 +181,16 @@ function precedingQuestions(index: number) {
 function removeNode(index: number) {
   if (!flow.value) return
   if (!window.confirm('确定删除该流程节点吗？')) return
-  if (injectedDraft.value)
-    editWithPiping(injectedDraft.value, () => flow.value?.nodes.splice(index, 1))
+  editWithPiping(getDraft(), () => flow.value?.nodes.splice(index, 1))
 }
 function removeFlow() {
   if (
     window.confirm('移除分页与分支后，所有可见题目将在同一页填写。题目规则和变量会保留，是否继续？')
   ) {
-    const document = injectedDraft.value
-    const logic = document?.logic
-    if (document && logic)
-      editWithPiping(document, () => {
-        logic.flow = null
-      })
+    const document = getDraft()
+    editWithPiping(document, () => {
+      document.logic!.flow = null
+    })
   }
 }
 function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: string) {

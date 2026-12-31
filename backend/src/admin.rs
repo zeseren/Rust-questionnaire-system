@@ -4,9 +4,7 @@ use crate::{
     AppState,
     auth::AuthUser,
     domain::Document,
-    entities::{
-        AuditAction, CampusCategory, SurveyStatus, UserRole, audit, session, survey, user, version,
-    },
+    entities::{AuditAction, CampusCategory, SurveyStatus, UserRole, audit, session, survey, user},
     error::{AppError, AppResult, ErrorResponse},
     http::{ApiJson, ApiPath, ApiQuery, Page, Pagination},
     repository,
@@ -19,6 +17,7 @@ use sea_orm::{
     sea_query::LockType,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -214,7 +213,8 @@ fn governance_query() -> Select<survey::Entity> {
 #[derive(Serialize, ToSchema)]
 struct GovernanceDetail {
     survey: SurveyItem,
-    published_document: Option<Document>,
+    #[schema(value_type = Option<Document>)]
+    published_document: Option<Arc<Document>>,
 }
 
 /// 治理列表筛选：标题按草稿字面子串匹配，状态按读取时刻的有效状态解释。
@@ -291,12 +291,10 @@ async fn survey_detail(
         .await?
         .ok_or_else(AppError::not_found)?;
     let published_document = if let Some(version_id) = row.current_version_id {
-        let version = version::Entity::find_by_id(version_id)
-            .filter(version::Column::SurveyId.eq(id))
-            .one(&state.db)
+        let version = repository::load_version(&state.db, &state.versions, id, version_id)
             .await?
-            .ok_or_else(AppError::not_found)?;
-        Some(serde_json::from_value(version.document)?)
+            .ok_or_else(|| AppError::internal("当前发布版本缺失"))?;
+        Some(version.prepared.document_arc())
     } else {
         None
     };

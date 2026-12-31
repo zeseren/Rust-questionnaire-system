@@ -7,7 +7,7 @@ use serde_json::{Number, Value, json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::domain::{MAX_QUESTIONS, Question, QuestionKind};
+use crate::domain::{MAX_QUESTIONS, Question};
 use crate::logic::{
     CompilationContext, CompiledExpression, LogicError, LogicErrorCode, LogicValue, LogicValueType,
     check_raw_budget, error,
@@ -297,12 +297,7 @@ impl DocumentLogic {
         }
         if self.variables.is_empty() && self.rules.is_empty() && self.flow.is_none() {
             // 空规则包同样要经过版本与题目绑定检查，不能静默放行。
-            CompilationContext::new(
-                &self.dsl_version,
-                &self.semantics_version,
-                questions,
-                &BTreeMap::new(),
-            )?;
+            CompilationContext::new(&self.dsl_version, &self.semantics_version, questions, [])?;
             let mut compiled = CompiledDocumentLogic::empty();
             compiled.piping =
                 crate::piping::compile_piping(questions, thank_you, Some(self), None, None)?;
@@ -314,13 +309,14 @@ impl DocumentLogic {
             .enumerate()
             .map(|(index, question)| (question.id, index))
             .collect();
-        let (occupied, types) = self.collect_identities(questions)?;
-        // 即使规则包为空，也必须检查版本和题目绑定。
-        let context = CompilationContext::new(
+        // 单遍完成版本检查、全卷实体与变量身份去重及绑定构建，occupied 直接交给流程编译复用。
+        let (context, occupied) = CompilationContext::new(
             &self.dsl_version,
             &self.semantics_version,
             questions,
-            &types,
+            self.variables
+                .iter()
+                .map(|variable| (variable.id, variable.value_type)),
         )?;
         let variables = self.compile_variables(&context)?;
         // 同时就绪的变量按最小 UUID 取出，保持确定性的求值与依赖展开顺序。
@@ -427,39 +423,6 @@ impl DocumentLogic {
             check_raw_budget(Some(expression), 1, &mut 0)?;
         }
         Ok(())
-    }
-
-    /// 登记题目、选项、矩阵子行、矩阵列与变量身份，返回占用集合及变量声明类型。
-    fn collect_identities(
-        &self,
-        questions: &[Question],
-    ) -> Result<(BTreeSet<Uuid>, BTreeMap<Uuid, LogicValueType>), LogicError> {
-        let mut occupied: BTreeSet<_> = questions.iter().map(|question| question.id).collect();
-        for question in questions {
-            match &question.kind {
-                QuestionKind::SingleChoice { options }
-                | QuestionKind::MultipleChoice { options, .. } => {
-                    occupied.extend(options.iter().map(|option| option.id));
-                }
-                QuestionKind::MatrixSingle { rows, columns } => {
-                    occupied.extend(rows.iter().map(|row| row.id));
-                    occupied.extend(columns.iter().map(|column| column.id));
-                }
-                _ => {}
-            }
-        }
-        let mut types = BTreeMap::new();
-        for variable in &self.variables {
-            if variable.id.is_nil() || !occupied.insert(variable.id) {
-                return Err(error(
-                    LogicErrorCode::InvalidReference,
-                    "$.logic.variables",
-                    None,
-                ));
-            }
-            types.insert(variable.id, variable.value_type);
-        }
-        Ok((occupied, types))
     }
 
     /// 编译变量表达式并核对声明类型；声明顺序不参与执行顺序。

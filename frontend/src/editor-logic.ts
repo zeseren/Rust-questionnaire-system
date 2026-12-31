@@ -37,9 +37,6 @@ export type PipingContext =
   | { readonly kind: 'end'; readonly nodeId: string }
   | { readonly kind: 'thank_you' }
 
-/** 用于 `EditorView` 向深层编辑器子组件共享完整草稿只读引用的注入键（零 Vue 依赖）。 */
-export const editorDraftKey = Symbol('editor-draft')
-
 /** 收集结构前置检查命中的所有异常流程节点 ID，以及首个结构诊断。 */
 function inspectFlowStructure(
   flow: FlowDefinition,
@@ -50,8 +47,8 @@ function inspectFlowStructure(
   const incoming = new Set<string>()
   const membership: string[] = []
 
-  const record = (nodeId: string | undefined, diagnostic: LogicDiagnostic) => {
-    if (nodeId) errorNodeIds.add(nodeId)
+  const record = (nodeId: string, diagnostic: LogicDiagnostic) => {
+    errorNodeIds.add(nodeId)
     if (!first) first = diagnostic
   }
 
@@ -221,15 +218,8 @@ function mapCompileError(
   }
 }
 
-/**
- * 完整文档编纂诊断：同时检查流程结构、规则编译与全部动态插值模板（含无 `logic` 问卷与 `thank_you`）。
- */
-export function documentDiagnostic(document: SurveyDocument): LogicDiagnostic | null {
-  const flow = document.logic?.flow
-  if (flow) {
-    const structural = inspectFlowStructure(flow, document.questions)
-    if (structural.first) return structural.first
-  }
+/** 调用 wasm 引擎编译完整文档，并将领域错误映射为可聚焦诊断；非领域异常原样重抛。 */
+function compileDiagnostic(document: SurveyDocument): LogicDiagnostic | null {
   try {
     compileDocument(document)
     return null
@@ -240,21 +230,15 @@ export function documentDiagnostic(document: SurveyDocument): LogicDiagnostic | 
 }
 
 /**
- * 规则与流程诊断入口（兼容旧签名，同时校验题干/说明/结束节点文案及可选 `thank_you` 的动态插值）。
+ * 完整文档编纂诊断：同时检查流程结构、规则编译与全部动态插值模板（含无 `logic` 问卷与 `thank_you`）。
  */
-export function logicDiagnostic(
-  logic: DocumentLogic,
-  questions: Question[],
-  thankYou = '',
-): LogicDiagnostic | null {
-  return documentDiagnostic({
-    title: '',
-    description: '',
-    purpose: '',
-    thank_you: thankYou,
-    questions,
-    logic,
-  })
+export function documentDiagnostic(document: SurveyDocument): LogicDiagnostic | null {
+  const flow = document.logic?.flow
+  if (flow) {
+    const structural = inspectFlowStructure(flow, document.questions)
+    if (structural.first) return structural.first
+  }
+  return compileDiagnostic(document)
 }
 
 /**
@@ -266,9 +250,8 @@ export function flowErrorNodeIds(
   variables: ComputedVariable[],
   fullLogic?: DocumentLogic | null,
 ): Set<string> {
-  const structural = inspectFlowStructure(flow, questions)
-  const ids = new Set(structural.errorNodeIds)
-  if (ids.size > 0) return ids
+  const { errorNodeIds } = inspectFlowStructure(flow, questions)
+  if (errorNodeIds.size > 0) return errorNodeIds
 
   const logic: DocumentLogic = fullLogic
     ? { ...fullLogic, flow }
@@ -279,9 +262,16 @@ export function flowErrorNodeIds(
         rules: [],
         flow,
       }
-  const diagnostic = logicDiagnostic(logic, questions)
-  if (diagnostic?.nodeId) ids.add(diagnostic.nodeId)
-  return ids
+  const diagnostic = compileDiagnostic({
+    title: '',
+    description: '',
+    purpose: '',
+    thank_you: '',
+    questions,
+    logic,
+  })
+  if (diagnostic?.nodeId) errorNodeIds.add(diagnostic.nodeId)
+  return errorNodeIds
 }
 
 /** 计算与 `logic-core` 相同的默认/自定义别名（避让已占用的自定义别名）。 */
@@ -511,8 +501,7 @@ export function pipingCandidates(
     const needsFallback = !isQuestionAvailable(question.id)
     if (question.type === 'matrix_single') {
       question.rows.forEach((row, rowIndex) => {
-        const alias = rowAliases.get(row.id)
-        if (!alias) return
+        const alias = rowAliases.get(row.id)!
         const rowTitle = row.label.trim() || `子项 ${rowIndex + 1}`
         candidates.push({
           id: row.id,
@@ -525,8 +514,7 @@ export function pipingCandidates(
       })
       return
     }
-    const alias = questionAliases.get(question.id)
-    if (!alias) return
+    const alias = questionAliases.get(question.id)!
     candidates.push({
       id: question.id,
       category: 'question',
@@ -542,15 +530,14 @@ export function pipingCandidates(
   if (variables.length) {
     const varDeps = computeVariableQuestionDeps(variables)
     variables.forEach((variable, index) => {
-      const deps = varDeps.get(variable.id) ?? new Set<string>()
+      const deps = varDeps.get(variable.id)!
       if (maxPosition !== null) {
         for (const depId of deps) {
           const pos = questionPositions.get(depId)
           if (pos === undefined || pos >= maxPosition) return
         }
       }
-      const alias = variableAliases.get(variable.id)
-      if (!alias) return
+      const alias = variableAliases.get(variable.id)!
       let needsFallback = false
       for (const depId of deps) {
         if (!isQuestionAvailable(depId)) {

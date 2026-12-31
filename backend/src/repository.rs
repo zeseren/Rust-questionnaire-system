@@ -185,27 +185,28 @@ pub(crate) async fn load_version(
     else {
         return Ok(None);
     };
+    let document = serde_json::from_value(row.document)?;
     let version = Arc::new(PublishedVersion {
         id: row.id,
         number: row.number,
-        prepared: PreparedDocument::new(serde_json::from_value(row.document)?)?,
+        prepared: PreparedDocument::new(document).map_err(|error| AppError::internal(error))?,
     });
     cache.put(key, Arc::clone(&version));
     Ok(Some(version))
 }
 
-/// 只读取已保存草稿的单列投影；响应构造不再搬回整行元数据。
+/// 只读取已锁定问卷的草稿单列投影；调用方须已在 `tx` 内持有该行锁，缺失视为内部不一致。
 pub(crate) async fn load_survey_draft(
-    db: &impl ConnectionTrait,
+    tx: &DatabaseTransaction,
     id: Uuid,
 ) -> AppResult<serde_json::Value> {
     survey::Entity::find_by_id(id)
         .select_only()
         .column(survey::Column::Draft)
         .into_tuple::<serde_json::Value>()
-        .one(db)
+        .one(tx)
         .await?
-        .ok_or_else(AppError::not_found)
+        .ok_or_else(|| AppError::internal("已锁定的问卷草稿缺失"))
 }
 
 /// 锁问卷元数据行，不读取草稿；锁序仍与所有写路径一致。
