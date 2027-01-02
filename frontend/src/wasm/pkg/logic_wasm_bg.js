@@ -339,7 +339,7 @@ export function rewrite_piping_aliases(source, changes_json) {
   }
 }
 /** @param {number} arg0 @param {number} arg1 */
-export function __wbg___wbindgen_throw_4c88d8bf264fd984(arg0, arg1) {
+export function __wbg___wbindgen_throw_5fdf39e2e70b75b3(arg0, arg1) {
   throw new Error(getStringFromWasm0(arg0, arg1))
 }
 /** @param {number} arg0 @param {number} arg1 */
@@ -380,6 +380,25 @@ function getDataViewMemory0() {
 /** @param {number} ptr @param {number} len */
 function getStringFromWasm0(ptr, len) {
   ptr = ptr >>> 0
+  if (len <= 12) {
+    const mem = getUint8ArrayMemory0()
+    const end = ptr + len
+    let str = ''
+    let i = ptr
+    for (; i + 4 <= end; i += 4) {
+      const a = mem[i],
+        b = mem[i + 1],
+        c = mem[i + 2],
+        d = mem[i + 3]
+      if ((a | b | c | d) > 0x7f) break
+      str += String.fromCharCode(a, b, c, d)
+    }
+    for (; i < end; i++) {
+      if (mem[i] > 0x7f) break
+      str += String.fromCharCode(mem[i])
+    }
+    if (i === end) return str
+  }
   return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len))
 }
 
