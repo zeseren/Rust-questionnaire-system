@@ -3,6 +3,13 @@
 <!-- [主提交通道在哪] 底部右侧唯一主按钮「下载高清海报 PNG」，次级提供「下载矢量 SVG」与「复制渠道链接」。 -->
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import {
+  Button as TButton,
+  Checkbox as TCheckbox,
+  CheckTag as TCheckTag,
+  Input as TInput,
+} from 'tdesign-vue-next'
+import '../share.css'
 import { downloadBlob } from '../api'
 import { dateTime, sanitizeChannel, shareLink } from '../format'
 import { encodeQr, qrPathData, renderQrSvg, type QrMatrix } from '../qr'
@@ -81,8 +88,12 @@ function fileStem(): string {
   return `wenxu-${props.surveyId.slice(0, 8)}${safeChannel}`
 }
 
-function selectInputText(event: FocusEvent) {
-  if (event.target instanceof HTMLInputElement) event.target.select()
+function selectLinkText(_value: unknown, context: { e: FocusEvent }) {
+  if (context.e.target instanceof HTMLInputElement) context.e.target.select()
+}
+
+function togglePreset(preset: string) {
+  channelInput.value = cleanChannel.value === preset ? '' : preset
 }
 
 async function copyChannelLink() {
@@ -351,23 +362,24 @@ async function downloadPosterPng() {
       <section class="qr-share-controls form-stack">
         <label class="field">
           分发渠道标签（可选）
-          <input
+          <TInput
             v-model="channelInput"
-            maxlength="32"
+            :maxlength="32"
             placeholder="例如：302教室投屏、一食堂海报、年级微信群"
           />
         </label>
         <div class="qr-preset-chips" role="group" aria-label="常用渠道预设">
-          <button
+          <TCheckTag
             v-for="preset in quickChannels"
             :key="preset"
-            type="button"
             class="qr-preset-chip"
+            role="button"
+            :checked="cleanChannel === preset"
             :aria-pressed="cleanChannel === preset"
-            @click="channelInput = cleanChannel === preset ? '' : preset"
+            @change="togglePreset(preset)"
           >
             {{ preset }}
-          </button>
+          </TCheckTag>
         </div>
         <p v-if="channelInvalid" class="danger-text hint">
           渠道标签需为 1–32 个有效字符且不能包含换行或控制字符，当前暂不附带渠道参数。
@@ -380,7 +392,7 @@ async function downloadPosterPng() {
 
         <label class="field">
           当前分享链接
-          <input :value="targetLink" class="mono" readonly @focus="selectInputText" />
+          <TInput :model-value="targetLink" input-class="mono" readonly @focus="selectLinkText" />
         </label>
 
         <div v-if="hasAccessCode" class="qr-access-option form-stack">
@@ -391,16 +403,13 @@ async function downloadPosterPng() {
           <p class="hint">
             为防公开张贴泄露口令，海报默认仅提示「需输入访问口令」。若仅用于班群内部发图，可手动附注口令。
           </p>
-          <label class="checkbox">
-            <input v-model="includeAccessCode" type="checkbox" />
-            <span>在海报附注口令</span>
-          </label>
+          <TCheckbox v-model="includeAccessCode">在海报附注口令</TCheckbox>
           <label v-if="includeAccessCode" class="field">
             海报展示口令（不会上传或修改服务端设置）
-            <input
+            <TInput
               v-model="posterAccessCode"
-              class="mono"
-              maxlength="16"
+              input-class="mono"
+              :maxlength="16"
               autocomplete="off"
               placeholder="输入要印在海报上的 4–16 位口令"
             />
@@ -417,25 +426,34 @@ async function downloadPosterPng() {
 
     <template #footer>
       <div class="actions between qr-modal-footer">
-        <button type="button" class="button" @click="$emit('close')">关闭</button>
+        <TButton theme="default" variant="outline" type="button" @click="$emit('close')">
+          关闭
+        </TButton>
         <div class="actions">
-          <button type="button" class="button" @click="copyChannelLink">
-            <Icon name="copy" />
+          <TButton theme="default" variant="outline" type="button" @click="copyChannelLink">
+            <template #icon><Icon name="copy" /></template>
             复制渠道链接
-          </button>
-          <button type="button" class="button" :disabled="!qrState.matrix" @click="downloadSvg">
-            <Icon name="download" />
-            下载矢量 SVG
-          </button>
-          <button
+          </TButton>
+          <TButton
+            theme="default"
+            variant="outline"
             type="button"
-            class="button button-primary"
+            :disabled="!qrState.matrix"
+            @click="downloadSvg"
+          >
+            <template #icon><Icon name="download" /></template>
+            下载矢量 SVG
+          </TButton>
+          <TButton
+            theme="primary"
+            type="button"
             :disabled="!qrState.matrix || exporting"
+            :loading="exporting"
             @click="downloadPosterPng"
           >
-            <Icon name="download" />
+            <template #icon><Icon name="download" /></template>
             {{ exporting ? '正在生成海报…' : '下载高清海报 PNG' }}
-          </button>
+          </TButton>
         </div>
       </div>
     </template>

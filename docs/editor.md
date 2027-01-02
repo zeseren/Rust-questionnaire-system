@@ -14,9 +14,9 @@
 | `/surveys/:id/edit` | `editor` | [EditorView.vue](../frontend/src/views/EditorView.vue) | 问卷编纂页，含题目设计、规则与跳题、试填预览、回收设置四个工作区 |
 | `/settings` | `settings` | [SettingsView.vue](../frontend/src/views/SettingsView.vue) | 账户、外观与修改密码 |
 
-`/`、`/surveys`、`/archive` 共用 `DashboardView`；组件通过 `route.name === 'archive'` 区分归档模式。`EditorView` 与 `SettingsView` 都要求已登录。`App.vue` 在已登录工作区提供侧边栏导航、主题切换、退出登录和 WASM 就绪状态；`RouterView` 的 `key` 由路由名和 `route.params.id` 组成，因此不同问卷编辑页或不同路由间切换会重新挂载视图。
+`/`、`/surveys`、`/archive` 共用 `DashboardView`；组件通过 `route.name === 'archive'` 区分归档模式。`EditorView` 与 `SettingsView` 都要求已登录。`App.vue` 在已登录工作区提供顶栏导航（窄屏折叠为移动导航）、账户入口、主题切换、退出登录和 WASM 就绪状态；`RouterView` 的 `key` 由路由名和 `route.params.id` 组成，因此不同问卷编辑页或不同路由间切换会重新挂载视图。
 
-`DashboardView.vue` 和 `EditorView.vue` 都直接导入 [editor.css](../frontend/src/editor.css)。编辑页头部通过 `.editor-heading` 固定在页面顶部，包含返回列表入口和实体级操作。
+`EditorView.vue` 直接导入 [editor.css](../frontend/src/editor.css)；工作台样式位于 `DashboardView.vue` 的 `<style scoped>`，模板卡片样式由 `SurveyTemplatePicker.vue` 加载的 `templates.css` 提供。编辑页头部通过 `.editor-heading` 固定在页面顶部，包含返回列表入口和实体级操作。
 
 ### 1.2 主要数据流
 
@@ -33,46 +33,50 @@
 ### 2.1 列表数据、筛选与分页
 
 - 列表请求：`GET /api/surveys`，参数包括 `title`、`status`、`page`、`page_size`。固定 `PAGE_SIZE = 12`，`query()` 会省略空字符串参数。
-- 状态统计请求：`GET /api/surveys/counts`；仅在 `route.name === 'home'` 时展示概览区，包含“全部问卷”总数（对 `SurveyCounts` 各值求和）以及“回收中”“草稿”“已归档”三项数量。
+- 状态统计请求：`GET /api/surveys/counts`；仅在 `route.name === 'home'` 时展示水墨横幅与四项概览指标：“全部问卷”（对 `SurveyCounts` 各值求和）、“回收中”、“草稿”与“已归档”。
 - 默认筛选：普通页面为“全部”，归档页固定为“archived”。普通页面提供 `unpublished`、`collecting`、`closed`、`archived` 四个状态标签；归档页只显示“已归档”标签。
 - 搜索框保留输入值 `title`，提交或触发 `search` 事件后才写入 `keyword`；`filter` 或 `keyword` 变化会把页码重置为 `1`。
 - 列表资源由 [resource.ts](../frontend/src/resource.ts) 的 `useResource` 管理：加载失败展示错误并支持重试，旧请求不会覆盖新请求结果。
-- 工具栏可在卡片视图和列表视图之间切换；分页组件接收总条数并在操作后校正当前页码。
+- 桌面默认显示五列表格（问卷 / 状态 / 答卷进度 / 时间 / 操作），可在表格与卡片视图之间切换；`1080px` 以下固定使用卡片视图并隐藏视图切换。分页组件接收总条数并在操作后校正当前页码。
 - `scheduleNote` 根据 `open_at`、`deadline` 和 `mode` 生成卡片说明，例如“定时开放于…”“截止于…”“未设置截止时间”或草稿提示。
 
-### 2.2 问卷卡片内容与生命周期操作
+### 2.2 问卷表格、卡片与生命周期操作
 
-每张卡片展示：
+桌面端默认以五列表格展示问卷（`1080px` 以下以及卡片视图改为卡片网格，`700px` 以下单列）：
 
-- 序号、状态标签（`statusNames`）、复制问卷图标按钮。
-- 标题链接：归档页固定进入 `/surveys/:id/reports`；其他页面进入 `/surveys/:id/edit`。
-- 元信息：是否 `taken_down`、填写模式（匿名填写 / 登录限次 / 填写模式待设置）、修订号、有效答卷数与上限、是否广场公开、校园分类、是否启用口令保护。
-- 卡片底部链接：存在 `current_version_id` 时显示“查看答卷”并进入报表页，否则显示“继续编辑”并进入编辑页；右侧显示 `updated_at`。
+- **问卷**：标题链接（归档页固定进入 `/surveys/:id/reports`，其他页面进入 `/surveys/:id/edit`），下方元信息包含校园分类、填写模式（匿名填写 / 登录限次 / 填写模式待设置）、是否广场公开、是否口令保护与修订号。
+- **状态**：状态标签（`statusNames`），`taken_down` 时追加“已下架”标签。
+- **答卷进度**：有回收上限时显示“有效完成数 / 上限 份”与进度条（达到上限时以危险色显示）；未设上限时，已发布问卷显示“有效 N 份”和“未设限额”，未发布草稿显示“草稿未发布”。
+- **时间**：最近更新 `updated_at` 与 `scheduleNote` 说明。
+- **操作**：由 [SurveyRowActions.vue](../frontend/src/components/SurveyRowActions.vue) 提供“编辑 / 继续编辑”（非归档）、存在 `current_version_id` 时的“统计”链接，以及“更多操作”弹出菜单。
 
-卡片操作列按状态显示，具体条件如下：
+卡片视图（窄屏固定使用）展示相同的状态、标题、`scheduleNote`、元信息、进度与更新时间，并复用同一操作组件。“更多操作”菜单项按状态显示，具体条件如下：
 
 | 操作 | 显示条件 | 行为 |
 | --- | --- | --- |
-| 删除草稿 | 非归档且无 `current_version_id` | 打开确认弹窗，调用 `DELETE /api/surveys/:id` |
-| 二维码 | 非归档且存在 `current_version_id` | 先请求已发布标题，再打开 `QrShareModal` |
-| 复制链接 | 非归档且存在 `current_version_id` | 将 `/s/:id` 复制到剪贴板 |
+| 二维码 | 未归档且存在 `current_version_id` | 先请求已发布标题，再打开 `QrShareModal` |
+| 复制链接 | 未归档且存在 `current_version_id` | 将 `/s/:id` 复制到剪贴板 |
+| 复制问卷 | 始终显示 | 调用 `POST /api/surveys/:id/copy`，成功后打开新草稿编辑页 |
 | 关闭回收 | 状态为 `collecting` | 确认后 `POST /api/surveys/:id/close` |
 | 恢复回收 | 状态为 `closed` 且未下架 | 确认后 `POST /api/surveys/:id/resume` |
-| 归档 | 非归档且存在 `current_version_id` | 确认后 `POST /api/surveys/:id/archive` |
+| 归档问卷 | 未归档且存在 `current_version_id` | 确认后 `POST /api/surveys/:id/archive` |
+| 删除草稿 | 非归档且无 `current_version_id` | 确认后 `DELETE /api/surveys/:id` |
+
+删除草稿与归档问卷作为危险项置于菜单末尾并以分隔线隔开；操作进行期间禁用除二维码与复制链接外的菜单项。
 
 生命周期操作统一经过 [SurveyActionDialog.vue](../frontend/src/components/SurveyActionDialog.vue)，操作名称和说明来自 [survey-actions.ts](../frontend/src/survey-actions.ts)；操作进行期间 `busy` 阻止重复提交且弹窗不可关闭。操作成功后刷新列表和计数，必要时把当前页限制到新的总页数内。列表页操作失败时错误显示在弹窗或页面顶部错误提示中，弹窗保持打开。
 
 ### 2.3 新建问卷与复制
 
-“新建问卷”打开宽模态框，组合 [SurveyTemplatePicker.vue](../frontend/src/components/SurveyTemplatePicker.vue) 与标题输入：
+首页横幅的“新建问卷 / 模板库”与非首页页头的“新建问卷”都打开宽模态框，组合 [SurveyTemplatePicker.vue](../frontend/src/components/SurveyTemplatePicker.vue) 与标题输入：
 
-- `SurveyTemplatePicker` 默认支持“从空白开始”（`selectedTemplate === null`）和 5 套预设模板。
+- `SurveyTemplatePicker` 默认支持“从空白开始”（`selectedTemplate === null`）和 5 套预设模板；首页“模板库”入口会预选第一套模板（`course_eval`）并填入其标题，普通“新建问卷”入口从空白开始。
 - 选择模板时，如果标题为空或仍等于上一模板标题，会自动填入新模板标题；用户手动输入过的标题不会被覆盖。
 - 创建请求为 `POST /api/surveys`，请求体为 `{ document: { ...createSurveyTemplate(selectedTemplate), title: newTitle.trim() } }`。
 - 创建成功后提示“问卷草稿已创建。”并跳转到 `/surveys/:id/edit`。
 - 未选择模板时，`createSurveyTemplate(null)` 生成没有 `logic` 的空文档，默认结束语为“感谢你的认真回答。”。
 
-卡片上的复制按钮直接调用 `POST /api/surveys/:id/copy`，成功后将新草稿打开到编辑页。
+行内“更多操作”菜单的“复制问卷”直接调用 `POST /api/surveys/:id/copy`，成功后将新草稿打开到编辑页。
 
 ### 2.4 二维码与海报入口
 
@@ -102,21 +106,21 @@
 
 ### 3.2 顶部固定栏与实体级操作
 
-页面顶部固定栏包含返回 `/surveys` 的链接、问卷标题（来自 `draft.title`）、状态/修订/保存状态摘要，以及以下操作：
+页面顶部固定栏包含返回 `/surveys` 的链接、问卷标题（来自 `draft.title`）、状态/修订/保存状态摘要；未发布时常驻“删除草稿”，右侧常驻“保存修改”与“发布问卷 / 发布新版本”，其余实体操作收进“更多操作”下拉菜单：
 
 | 控件 | 显示条件 | 禁用条件 | 行为与接口 |
 | --- | --- | --- | --- |
-| 删除草稿 | 无 `current_version_id` | `busy` | 确认后 `DELETE /api/surveys/:id`，成功返回 `/surveys` |
-| 归档问卷 | 有 `current_version_id` 且非归档 | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/archive` |
-| 导出草稿 | 始终显示 | 无 | 下载 `draft-${id}.json` |
-| 二维码 | 有 `current_version_id` 且状态非 `unpublished` | 无 | 读取已发布标题后打开二维码弹窗 |
-| 复制链接 | 有 `current_version_id` 且状态非 `unpublished` | 无 | 复制 `/s/:id` |
-| 答卷与统计 | 有 `current_version_id` | 无 | 跳转 `/surveys/:id/reports` |
-| 关闭回收 | 状态 `collecting` | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/close` |
-| 恢复回收 | 状态 `closed` 且未下架 | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/resume` |
-| 复制问卷 | 始终显示 | `busy \|\| changed` | `POST /api/surveys/:id/copy`，跳转到新问卷编辑页 |
-| 保存修改 | 始终显示 | `locked \|\| !changed` | 进入保存流程 |
-| 发布问卷 / 发布新版本 | 始终显示 | `locked \|\| changed` | 进入发布预检；按钮文案按是否有 `current_version_id` 切换 |
+| 删除草稿（固定栏） | 无 `current_version_id` | `busy` | 确认后 `DELETE /api/surveys/:id`，成功返回 `/surveys` |
+| 更多操作 · 二维码 | 有 `current_version_id` 且非归档 | 无 | 读取已发布标题后打开二维码弹窗 |
+| 更多操作 · 复制链接 | 有 `current_version_id` 且非归档 | 无 | 复制 `/s/:id` |
+| 更多操作 · 导出草稿 | 始终显示 | 无 | 下载 `draft-${id}.json` |
+| 更多操作 · 答卷与统计 | 有 `current_version_id` | 无 | 跳转 `/surveys/:id/reports` |
+| 更多操作 · 复制问卷 | 始终显示 | `busy \|\| changed` | `POST /api/surveys/:id/copy`，跳转到新问卷编辑页 |
+| 更多操作 · 关闭回收 | 状态 `collecting` | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/close` |
+| 更多操作 · 恢复回收 | 状态 `closed` 且未下架 | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/resume` |
+| 更多操作 · 归档问卷 | 有 `current_version_id` 且非归档 | `busy \|\| changed` | 确认后 `POST /api/surveys/:id/archive`（危险项，分隔线后） |
+| 保存修改（固定栏） | 始终显示 | `locked \|\| !changed` | 进入保存流程 |
+| 发布问卷 / 发布新版本（固定栏） | 始终显示 | `locked \|\| changed` | 进入发布预检；按钮文案按是否有 `current_version_id` 切换 |
 
 编辑器在问卷被管理员下架（`taken_down`）时显示“问卷已被管理员下架，暂不接受新提交。”；在已归档状态下显示归档提示并锁定编辑。`action` 弹窗与列表页复用 `SurveyActionDialog`，发布确认框中额外显示待发布修订号与题目数量。
 
@@ -195,7 +199,7 @@
 
 - **填写模式**：`anonymous`（公开匿名）或 `login_once`（每个账号限填一次）。`null` 选项禁用并提示发布前必填；一旦问卷存在 `current_version_id`，该控件禁用，说明首次发布后不能更改。
 - **公开收录与校园分类**：勾选“公开收录至校园问卷广场”后必须选择校园分类，否则显示“公开收录到校园问卷广场前请选择校园分类。”；分类选项来自 `categoryNames` 的五个分类。
-- **定时开放时间 / 截止时间**：使用 `datetime-local` 输入，按北京时间处理；`localInput` 用于服务端时间转输入值，`toTimestamp` 追加 `:00+08:00`。同时填写且开放时间不早于截止时间时显示错误。
+- **定时开放时间 / 截止时间**：使用共享 `SurveyTime` 控件，`640px` 以下为原生 `datetime-local`，宽屏为 TDesign `TDatePicker`（`YYYY-MM-DD HH:mm`），均按北京时间处理；`localInput` 用于服务端时间转输入值，`toTimestamp` 追加 `:00+08:00`。同时填写且开放时间不早于截止时间时显示错误。
 - **有效回收份数上限**：空白表示不限；非空必须匹配正整数且不超过 1,000,000。已有上限时显示有效答卷进度条与百分比（上限为 0 不显示）；未设上限但已发布时显示当前有效答卷数。提示仅统计正常完成答卷、甄别淘汰不占名额、满额自动关闭，以及调高/清空上限后需手动“恢复回收”。
 - **访问口令门禁**：显示当前是否启用；已启用时可“清除口令”，清除状态可“撤销清除”；输入新口令则取消待清除状态。输入需为 4–16 位英文字母或数字；界面提示服务端仅保存摘要、不回显明文。
 - **填写链接分享区**：当存在 `current_version_id` 且状态不是 `unpublished` 时展示只读填写链接、二维码与海报、复制链接、打开填写页入口。

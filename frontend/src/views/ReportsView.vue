@@ -5,6 +5,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import {
+  Button as TButton,
+  Select as TSelect,
+  Table as TTable,
+  Tag as TTag,
+} from 'tdesign-vue-next'
 import { api, download, message, query } from '../api'
 import { answerText, dateTime, toTimestamp } from '../format'
 import { useResource } from '../resource'
@@ -28,10 +34,30 @@ import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
 import Modal from '../components/Modal.vue'
 import Icon from '../components/Icon.vue'
-import '../editor.css'
+import SurveyTime from '../components/SurveyTime.vue'
 
 const DIRECT_CHANNEL = '__direct__'
 type DurationPreset = 'none' | '5' | '15' | '30' | 'custom'
+const durationOptions: { label: string; value: DurationPreset }[] = [
+  { label: '不过滤', value: 'none' },
+  { label: '排除 < 5 秒', value: '5' },
+  { label: '排除 < 15 秒', value: '15' },
+  { label: '排除 < 30 秒', value: '30' },
+  { label: '自定义秒数', value: 'custom' },
+]
+const outcomeOptions = [
+  { label: '全部状态', value: '' },
+  { label: '仅有效完成', value: 'complete' },
+  { label: '仅甄别结束', value: 'screen_out' },
+]
+const responseColumns = [
+  { colKey: 'receipt_id', title: '回执编号', width: 220 },
+  { colKey: 'outcome', title: '状态', width: 110 },
+  { colKey: 'channel', title: '分发渠道', width: 150 },
+  { colKey: 'duration_ms', title: '填答耗时', width: 120 },
+  { colKey: 'submitted_at', title: '提交时间（北京时间）', width: 210 },
+  { colKey: 'actions', title: '操作', width: 100 },
+]
 
 const route = useRoute()
 const id = String(route.params.id)
@@ -180,6 +206,17 @@ const channelOptions = computed(() => {
     set.add(selectedChannel.value)
   return [...set]
 })
+const versionOptions = computed(() =>
+  (metadata.data.value?.history ?? []).map((version) => ({
+    label: `V${version.number}${version.is_current ? '（当前）' : ''} · ${dateTime(version.published_at)}`,
+    value: version.id,
+  })),
+)
+const channelSelectOptions = computed(() => [
+  { label: '全部渠道', value: '' },
+  { label: '直接访问（无渠道参数）', value: DIRECT_CHANNEL },
+  ...channelOptions.value.map((channel) => ({ label: channel, value: channel })),
+])
 const maximum = computed(
   () => statistics.data.value?.trend.reduce((max, day) => Math.max(max, day.count), 1) ?? 1,
 )
@@ -225,6 +262,20 @@ function clearDurationFilter() {
 function channelDisplay(channel: string | null): string {
   if (!channel || channel === DIRECT_CHANNEL) return '直接访问'
   return channel
+}
+function setSelectedVersion(value: unknown) {
+  if (typeof value === 'string') selectedVersion.value = value
+}
+function setSelectedChannel(value: unknown) {
+  if (typeof value === 'string') selectedChannel.value = value
+}
+function setDurationPreset(value: unknown) {
+  if (typeof value !== 'string') return
+  const preset = durationOptions.find((option) => option.value === value)
+  if (preset) durationPreset.value = preset.value
+}
+function setSelectedOutcome(value: unknown) {
+  if (value === '' || value === 'complete' || value === 'screen_out') selectedOutcome.value = value
 }
 function segmentHeight(count: number): string {
   if (count <= 0) return '0px'
@@ -349,25 +400,46 @@ async function openReceipt(receipt: string) {
       <p class="heading-note">按发布版本查看，每一份回答都有自己的来处。</p>
     </div>
     <div class="actions">
-      <button
+      <TButton
         type="button"
-        class="button"
+        theme="default"
+        variant="outline"
         :disabled="!presentationStats"
         @click="presenting = true"
       >
-        <Icon name="present" />
+        <template #icon><Icon name="present" /></template>
         课堂投屏
-      </button>
-      <button type="button" class="button" :disabled="!presentationStats" @click="printReport">
-        <Icon name="printer" />
+      </TButton>
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        :disabled="!presentationStats"
+        @click="printReport"
+      >
+        <template #icon><Icon name="printer" /></template>
         打印 / 导出 PDF
-      </button>
-      <button class="button" :disabled="metadata.loading.value" @click="refresh">刷新数据</button>
+      </TButton>
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        :disabled="metadata.loading.value"
+        @click="refresh"
+      >
+        刷新数据
+      </TButton>
       <RouterLink class="button" :to="`/surveys/${id}/edit`">查看问卷</RouterLink>
-      <button class="button" :disabled="!selection.version_id || exporting" @click="exportCsv">
-        <Icon name="collect" />
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        :disabled="!selection.version_id || exporting"
+        @click="exportCsv"
+      >
+        <template #icon><Icon name="collect" /></template>
         {{ exporting ? '正在导出…' : exportLabel }}
-      </button>
+      </TButton>
     </div>
   </div>
   <header v-if="presentationStats && metadata.data.value" class="print-masthead">
@@ -436,42 +508,29 @@ async function openReceipt(receipt: string) {
     <form class="panel report-filter" @submit.prevent="apply">
       <label class="field">
         发布版本
-        <select v-model="selectedVersion">
-          <option
-            v-for="version in metadata.data.value.history"
-            :key="version.id"
-            :value="version.id"
-          >
-            V{{ version.number }}{{ version.is_current ? '（当前）' : '' }} ·
-            {{ dateTime(version.published_at) }}
-          </option>
-        </select>
+        <TSelect
+          :model-value="selectedVersion"
+          :options="versionOptions"
+          @update:model-value="setSelectedVersion"
+        />
       </label>
-      <label class="field">
-        开始时间（含）
-        <input v-model="from" type="datetime-local" />
-      </label>
-      <label class="field">
-        结束时间（不含）
-        <input v-model="to" type="datetime-local" />
-      </label>
+      <SurveyTime v-model="from" label="开始时间（含）" />
+      <SurveyTime v-model="to" label="结束时间（不含）" />
       <label class="field">
         分发渠道
-        <select v-model="selectedChannel">
-          <option value="">全部渠道</option>
-          <option :value="DIRECT_CHANNEL">直接访问（无渠道参数）</option>
-          <option v-for="ch in channelOptions" :key="ch" :value="ch">{{ ch }}</option>
-        </select>
+        <TSelect
+          :model-value="selectedChannel"
+          :options="channelSelectOptions"
+          @update:model-value="setSelectedChannel"
+        />
       </label>
       <label class="field">
         废卷过滤（最短耗时）
-        <select v-model="durationPreset">
-          <option value="none">不过滤</option>
-          <option value="5">排除 &lt; 5 秒</option>
-          <option value="15">排除 &lt; 15 秒</option>
-          <option value="30">排除 &lt; 30 秒</option>
-          <option value="custom">自定义秒数</option>
-        </select>
+        <TSelect
+          :model-value="durationPreset"
+          :options="durationOptions"
+          @update:model-value="setDurationPreset"
+        />
       </label>
       <label v-if="durationPreset === 'custom'" class="field duration-custom-field">
         最短耗时阈值（秒）
@@ -484,14 +543,14 @@ async function openReceipt(receipt: string) {
       </label>
       <label class="field">
         答卷状态（明细/导出）
-        <select v-model="selectedOutcome">
-          <option value="">全部状态</option>
-          <option value="complete">仅有效完成</option>
-          <option value="screen_out">仅甄别结束</option>
-        </select>
+        <TSelect
+          :model-value="selectedOutcome"
+          :options="outcomeOptions"
+          @update:model-value="setSelectedOutcome"
+        />
       </label>
-      <button type="button" class="text-button danger-text" @click="resetFilters">重置筛选</button>
-      <button class="button button-primary">应用筛选</button>
+      <TButton type="button" theme="default" variant="text" @click="resetFilters">重置筛选</TButton>
+      <TButton type="submit" theme="primary">应用筛选</TButton>
       <p class="hint" style="flex-basis: 100%">
         时间均为北京时间（Asia/Shanghai）。「分发渠道」与「废卷过滤」同步作用于统计、交叉分析、明细与导出；「答卷状态」仅用于答卷明细与
         CSV 导出，不改变统计概览漏斗。
@@ -499,13 +558,28 @@ async function openReceipt(receipt: string) {
     </form>
     <div class="toolbar">
       <div class="tabs" role="group" aria-label="报表视图">
-        <button class="tab" :aria-pressed="tab === 'statistics'" @click="tab = 'statistics'">
+        <button
+          type="button"
+          class="tab"
+          :aria-pressed="tab === 'statistics'"
+          @click="tab = 'statistics'"
+        >
           统计概览
         </button>
-        <button class="tab" :aria-pressed="tab === 'crosstab'" @click="tab = 'crosstab'">
+        <button
+          type="button"
+          class="tab"
+          :aria-pressed="tab === 'crosstab'"
+          @click="tab = 'crosstab'"
+        >
           交叉分析
         </button>
-        <button class="tab" :aria-pressed="tab === 'responses'" @click="tab = 'responses'">
+        <button
+          type="button"
+          class="tab"
+          :aria-pressed="tab === 'responses'"
+          @click="tab = 'responses'"
+        >
           答卷明细
         </button>
       </div>
@@ -527,7 +601,15 @@ async function openReceipt(receipt: string) {
         <strong class="mono">{{ selection.min_duration_seconds }}</strong>
         秒的疑似秒填答卷
       </div>
-      <button type="button" class="text-button" @click="clearDurationFilter">取消耗时过滤</button>
+      <TButton
+        type="button"
+        theme="default"
+        variant="text"
+        class="notice-action"
+        @click="clearDurationFilter"
+      >
+        取消耗时过滤
+      </TButton>
     </div>
     <template v-if="tab === 'statistics'">
       <ErrorNotice :message="statistics.error.value" retry @retry="statistics.refresh" />
@@ -543,9 +625,14 @@ async function openReceipt(receipt: string) {
             <div class="metric">
               <div class="metric-head">
                 <span class="hint">有效完成</span>
-                <span class="metric-badge is-jade">
+                <TTag
+                  class="metric-badge is-jade"
+                  theme="success"
+                  variant="light-outline"
+                  size="small"
+                >
                   {{ formatRate(statistics.data.value.completion_rate) }}
-                </span>
+                </TTag>
               </div>
               <strong class="metric-value">{{ statistics.data.value.complete_count }}</strong>
               <span class="hint">有效完成率</span>
@@ -553,9 +640,14 @@ async function openReceipt(receipt: string) {
             <div class="metric">
               <div class="metric-head">
                 <span class="hint">甄别结束</span>
-                <span class="metric-badge is-amber">
+                <TTag
+                  class="metric-badge is-amber"
+                  theme="warning"
+                  variant="light-outline"
+                  size="small"
+                >
                   {{ formatRate(statistics.data.value.screen_out_rate) }}
-                </span>
+                </TTag>
               </div>
               <strong class="metric-value">{{ statistics.data.value.screen_out_count }}</strong>
               <span class="hint">甄别淘汰率</span>
@@ -563,12 +655,15 @@ async function openReceipt(receipt: string) {
             <div class="metric metric-duration">
               <div class="metric-head">
                 <span class="hint">平均填答耗时</span>
-                <span
+                <TTag
                   v-if="statistics.data.value.duration_summary.count > 0"
                   class="metric-badge is-indigo"
+                  theme="primary"
+                  variant="light-outline"
+                  size="small"
                 >
                   {{ statistics.data.value.duration_summary.count }} 份有记录
-                </span>
+                </TTag>
               </div>
               <strong class="metric-value metric-value-compact">
                 {{ formatDuration(statistics.data.value.duration_summary.mean_ms) }}
@@ -642,9 +737,9 @@ async function openReceipt(receipt: string) {
           </div>
           <div v-else class="actions mt">
             <span class="hint">当前版本和筛选条件下暂无答卷。</span>
-            <button type="button" class="text-button danger-text" @click="resetFilters">
+            <TButton type="button" theme="default" variant="text" @click="resetFilters">
               重置筛选
-            </button>
+            </TButton>
           </div>
         </section>
         <section class="panel channel-panel">
@@ -654,12 +749,12 @@ async function openReceipt(receipt: string) {
               <p class="hint">统计各 ?ch= 渠道及直接访问的回收构成，点击渠道一键带入筛选。</p>
             </div>
             <div v-if="selection.channel" class="actions">
-              <span class="channel-tag is-active">
+              <TTag class="channel-tag is-active" size="small">
                 当前筛选：{{ channelDisplay(selection.channel) }}
-              </span>
-              <button type="button" class="text-button" @click="clearChannelFilter">
+              </TTag>
+              <TButton type="button" theme="default" variant="text" @click="clearChannelFilter">
                 查看全部渠道
-              </button>
+              </TButton>
             </div>
           </div>
           <div v-if="statistics.data.value.channels.length" class="channel-list">
@@ -674,9 +769,9 @@ async function openReceipt(receipt: string) {
             >
               <div class="channel-row-head">
                 <span class="channel-name">
-                  <span class="channel-tag" :class="{ 'is-direct': !item.channel }">
+                  <TTag class="channel-tag" :class="{ 'is-direct': !item.channel }" size="small">
                     {{ channelDisplay(item.channel) }}
-                  </span>
+                  </TTag>
                 </span>
                 <span class="channel-stats mono">
                   总计 {{ item.total_count }} 份 · 有效 {{ item.complete_count }} · 甄别
@@ -741,56 +836,58 @@ async function openReceipt(receipt: string) {
           · 时间包含开始、不包含结束
         </p>
         <div v-if="responses.data.value.items.length" class="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>回执编号</th>
-                <th>状态</th>
-                <th>分发渠道</th>
-                <th>填答耗时</th>
-                <th>提交时间（北京时间）</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="response in responses.data.value.items" :key="response.receipt_id">
-                <td>
-                  <code>{{ response.receipt_id }}</code>
-                </td>
-                <td>
-                  <span
-                    class="outcome-badge"
-                    :class="response.outcome === 'screen_out' ? 'is-screen-out' : 'is-complete'"
-                  >
-                    {{ response.outcome === 'screen_out' ? '甄别结束' : '有效完成' }}
-                  </span>
-                </td>
-                <td>
-                  <span class="channel-tag" :class="{ 'is-direct': !response.channel }">
-                    {{ channelDisplay(response.channel) }}
-                  </span>
-                </td>
-                <td class="mono">{{ formatDuration(response.duration_ms, '未记录') }}</td>
-                <td>{{ dateTime(response.submitted_at) }}</td>
-                <td>
-                  <button
-                    class="text-button accent"
-                    :disabled="detailBusy"
-                    @click="openReceipt(response.receipt_id)"
-                  >
-                    查看答卷
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <TTable
+            class="reports-responses-table"
+            row-key="receipt_id"
+            :data="responses.data.value.items"
+            :columns="responseColumns"
+            :disable-data-page="true"
+          >
+            <template #receipt_id="{ row }: { row: ResponseSummary }">
+              <code>{{ row.receipt_id }}</code>
+            </template>
+            <template #outcome="{ row }: { row: ResponseSummary }">
+              <TTag
+                class="outcome-badge"
+                :class="row.outcome === 'screen_out' ? 'is-screen-out' : 'is-complete'"
+                :theme="row.outcome === 'screen_out' ? 'warning' : 'success'"
+                variant="light-outline"
+                size="small"
+              >
+                {{ row.outcome === 'screen_out' ? '甄别结束' : '有效完成' }}
+              </TTag>
+            </template>
+            <template #channel="{ row }: { row: ResponseSummary }">
+              <TTag class="channel-tag" :class="{ 'is-direct': !row.channel }" size="small">
+                {{ channelDisplay(row.channel) }}
+              </TTag>
+            </template>
+            <template #duration_ms="{ row }: { row: ResponseSummary }">
+              <span class="mono">{{ formatDuration(row.duration_ms, '未记录') }}</span>
+            </template>
+            <template #submitted_at="{ row }: { row: ResponseSummary }">
+              {{ dateTime(row.submitted_at) }}
+            </template>
+            <template #actions="{ row }: { row: ResponseSummary }">
+              <TButton
+                type="button"
+                theme="default"
+                variant="text"
+                size="small"
+                :disabled="detailBusy"
+                @click="openReceipt(row.receipt_id)"
+              >
+                查看答卷
+              </TButton>
+            </template>
+          </TTable>
         </div>
         <div v-else class="empty-state">
           <h3>当前范围内暂无答卷</h3>
           <p>可以调整版本、时间范围、渠道或状态筛选后再查看。</p>
-          <button type="button" class="text-button danger-text" @click="resetFilters">
+          <TButton type="button" theme="default" variant="text" @click="resetFilters">
             重置筛选
-          </button>
+          </TButton>
         </div>
         <Pagination :page="page" :total="responses.data.value.total" @change="page = $event" />
       </template>
@@ -807,12 +904,12 @@ async function openReceipt(receipt: string) {
       <h2>{{ detail.document.title }}</h2>
       <div class="actions detail-meta mt">
         <code class="receipt">回执：{{ detail.receipt_id }}</code>
-        <span class="channel-tag" :class="{ 'is-direct': !detail.channel }">
+        <TTag class="channel-tag" :class="{ 'is-direct': !detail.channel }" size="small">
           渠道：{{ channelDisplay(detail.channel) }}
-        </span>
-        <span class="duration-tag mono">
+        </TTag>
+        <TTag class="duration-tag mono" size="small">
           填答耗时：{{ formatDuration(detail.duration_ms, '未记录') }}
-        </span>
+        </TTag>
       </div>
       <div
         v-for="(question, index) in detail.document.questions"
@@ -834,7 +931,9 @@ async function openReceipt(receipt: string) {
     <template #footer>
       <div class="actions between">
         <span class="hint">回执号：{{ detail?.receipt_id || detailId }}</span>
-        <button type="button" class="button" @click="detailId = ''">关闭</button>
+        <TButton type="button" theme="default" variant="outline" @click="detailId = ''">
+          关闭
+        </TButton>
       </div>
     </template>
   </Modal>
@@ -853,3 +952,20 @@ async function openReceipt(receipt: string) {
     @refresh="silentRefreshStatistics"
   />
 </template>
+<style scoped>
+.reports-responses-table {
+  min-width: 910px;
+}
+.notice-action {
+  height: auto;
+  padding: 0;
+  color: inherit;
+}
+.channel-tag {
+  height: auto;
+  min-height: 24px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+</style>

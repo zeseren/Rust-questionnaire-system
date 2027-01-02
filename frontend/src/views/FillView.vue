@@ -5,6 +5,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave, RouterLink, useRoute } from 'vue-router'
+import { Button as TButton, Input as TInput } from 'tdesign-vue-next'
 import { api, ApiError, message } from '../api'
 import { dateTime, isUnknownArray, sanitizeChannel, shareLink } from '../format'
 import { decode } from '../json'
@@ -438,6 +439,9 @@ function cancelAccessCodeRevalidation() {
     errorCode.value = ''
   }
 }
+function setAccessCodeInput(value: string | number | null | undefined) {
+  accessCodeInput.value = value == null ? '' : String(value)
+}
 async function unlockWithAccessCode() {
   if (disposed || unlocking.value || busy.value) return
   accessCodeError.value = ''
@@ -840,39 +844,47 @@ onBeforeUnmount(() => {
             检测到本机保存的上一次提交记录。重试会原样发送原载荷与幂等标识以取回原回执，不会再次占用名额。
           </div>
           <div class="actions">
-            <button
+            <TButton
               type="button"
-              class="text-button danger-text"
+              theme="danger"
+              variant="text"
               :disabled="busy"
               @click="abandonPending"
             >
               放弃恢复
-            </button>
-            <button type="button" class="button button-primary" :disabled="busy" @click="submit()">
+            </TButton>
+            <TButton
+              type="button"
+              theme="primary"
+              :disabled="busy"
+              :loading="busy"
+              @click="submit()"
+            >
               {{ busy ? '正在提交…' : '重试原提交' }}
-            </button>
+            </TButton>
           </div>
         </div>
         <div v-else-if="pendingNeedsLogin" class="notice mt">
           <div class="grow">
             检测到本机保存的上一次提交记录，需登录原提交账号后恢复；系统不会自动提交。
           </div>
-          <button
-            type="button"
-            class="button button-primary"
-            :disabled="busy"
-            @click="requestPendingLogin"
-          >
+          <TButton type="button" theme="primary" :disabled="busy" @click="requestPendingLogin">
             登录后恢复
-          </button>
+          </TButton>
         </div>
         <div class="actions between mt">
           <RouterLink class="text-button" to="/">
             {{ auth.user ? '返回工作台' : '返回首页' }}
           </RouterLink>
-          <button v-if="terminalStatus.retry" type="button" class="button" @click="load">
+          <TButton
+            v-if="terminalStatus.retry"
+            type="button"
+            theme="default"
+            variant="outline"
+            @click="load"
+          >
             立即刷新状态
-          </button>
+          </TButton>
         </div>
       </section>
       <ErrorNotice
@@ -957,7 +969,9 @@ onBeforeUnmount(() => {
           <RouterLink class="text-button" to="/">
             {{ auth.user ? '返回工作台' : '返回首页' }}
           </RouterLink>
-          <button type="button" class="button" @click="load">立即刷新状态</button>
+          <TButton type="button" theme="default" variant="outline" @click="load">
+            立即刷新状态
+          </TButton>
         </div>
       </section>
       <div v-else-if="loginPanel" class="panel mt">
@@ -988,38 +1002,40 @@ onBeforeUnmount(() => {
         <ErrorNotice :message="accessCodeError" class="mt" />
         <label class="field mt access-code-field">
           访问口令
-          <input
-            v-model="accessCodeInput"
+          <TInput
+            :model-value="accessCodeInput"
             type="text"
             class="access-code-input"
-            maxlength="16"
+            :maxlength="16"
             autocomplete="off"
-            spellcheck="false"
+            :spell-check="false"
             placeholder="请输入 4–16 位字母或数字"
             :disabled="unlocking"
+            @change="setAccessCodeInput"
           />
         </label>
         <div class="actions between mt">
           <RouterLink class="text-button" to="/">
             {{ auth.user ? '返回工作台' : '返回首页' }}
           </RouterLink>
-          <button type="submit" class="button button-primary" :disabled="unlocking">
+          <TButton type="submit" theme="primary" :disabled="unlocking" :loading="unlocking">
             {{ unlocking ? '正在验证…' : '验证口令并进入' }}
-          </button>
+          </TButton>
         </div>
       </form>
       <!-- 保持挂载以保留 A 的草稿与冻结状态，但账号不一致时不能透过弹窗背景看到原答案。 -->
       <form v-else-if="survey" v-show="!accountMismatch" novalidate @submit.prevent="submit()">
         <div v-if="replayNotice" class="notice mt">
           <div class="grow">{{ replayNotice }}</div>
-          <button
+          <TButton
             type="button"
-            class="text-button"
+            theme="danger"
+            variant="text"
             :disabled="busy || uncertain || versionChanged"
             @click="resetFill"
           >
             清空重填
-          </button>
+          </TButton>
         </div>
         <div v-if="versionChanged" class="notice mt">
           <div>
@@ -1034,14 +1050,15 @@ onBeforeUnmount(() => {
           <div class="grow">
             上一次提交没有得到确认（网络或服务中断），回答已暂时锁定，避免重复提交。点「重试原提交」获取结果，或放弃这次提交重新填写。
           </div>
-          <button
+          <TButton
             type="button"
-            class="text-button danger-text"
+            theme="danger"
+            variant="text"
             :disabled="busy"
             @click="abandonPending"
           >
             放弃并重新填写
-          </button>
+          </TButton>
         </div>
         <FlowFields
           v-if="survey.document.questions.length"
@@ -1072,18 +1089,26 @@ onBeforeUnmount(() => {
             <span v-else class="hint">当前回答已锁定，请重试原提交以获取结果。</span>
           </div>
           <div class="actions fill-footer-right">
-            <button
+            <TButton
               v-if="versionChanged"
               type="button"
-              class="button button-primary"
+              theme="primary"
+              size="large"
               :disabled="busy"
               @click="load"
             >
               加载最新题面重填
-            </button>
-            <button v-else class="button button-primary" :disabled="busy || loginNeeded">
+            </TButton>
+            <TButton
+              v-else
+              type="submit"
+              theme="primary"
+              size="large"
+              :disabled="busy || loginNeeded"
+              :loading="busy"
+            >
               {{ busy ? '正在提交…' : '重试原提交' }}
-            </button>
+            </TButton>
           </div>
         </div>
       </form>
@@ -1119,25 +1144,38 @@ onBeforeUnmount(() => {
     <form novalidate @submit.prevent="unlockWithAccessCode">
       <label class="field">
         访问口令
-        <input
-          v-model="accessCodeInput"
+        <TInput
+          :model-value="accessCodeInput"
           type="text"
           class="access-code-input"
-          maxlength="16"
+          :maxlength="16"
           autocomplete="off"
-          spellcheck="false"
+          :spell-check="false"
           placeholder="请输入 4–16 位字母或数字"
           :disabled="busy"
+          @change="setAccessCodeInput"
         />
       </label>
       <div class="actions between mt">
-        <button type="button" class="text-button" @click="cancelAccessCodeRevalidation">
+        <TButton type="button" theme="default" variant="text" @click="cancelAccessCodeRevalidation">
           取消
-        </button>
-        <button type="submit" class="button button-primary" :disabled="busy">
+        </TButton>
+        <TButton type="submit" theme="primary" :disabled="busy" :loading="busy">
           {{ busy ? '正在提交…' : '验证并继续提交' }}
-        </button>
+        </TButton>
       </div>
     </form>
   </Modal>
 </template>
+<style scoped>
+.access-code-input {
+  width: 100%;
+}
+.access-code-input :deep(.t-input__inner) {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+}
+</style>

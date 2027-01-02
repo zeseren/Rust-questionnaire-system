@@ -4,6 +4,12 @@
 <!-- 统计分母来自当前版本的完整答卷；文本原文按题独立分页，不随统计响应一次性返回。 -->
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import {
+  Button as TButton,
+  RadioButton as TRadioButton,
+  RadioGroup as TRadioGroup,
+  Tag as TTag,
+} from 'tdesign-vue-next'
 import { api, query } from '../api'
 import { dateTime, exact } from '../format'
 import { useResource } from '../resource'
@@ -28,8 +34,13 @@ const props = defineProps<{
   }
 }>()
 defineEmits<{ receipt: [id: string] }>()
+type MatrixSort = 'original' | 'mean_desc'
 const page = ref(1)
-const matrixSort = ref<'original' | 'mean_desc'>('original')
+const matrixSort = ref<MatrixSort>('original')
+const matrixSortOptions: { value: MatrixSort; label: string }[] = [
+  { value: 'original', label: '原序' },
+  { value: 'mean_desc', label: '按均分降序' },
+]
 const maximum = computed(() =>
   props.question.type === 'rating'
     ? props.question.distribution.reduce((max, item) => Math.max(max, item.count), 1)
@@ -118,6 +129,12 @@ function percent(value: number | null) {
 }
 function width(value: number | null) {
   return value == null ? '0%' : `${Math.max(0, Math.min(100, value * 100))}%`
+}
+function isMatrixSort(value: unknown): value is MatrixSort {
+  return matrixSortOptions.some((option) => option.value === value)
+}
+function setMatrixSort(value: unknown) {
+  if (isMatrixSort(value)) matrixSort.value = value
 }
 </script>
 <template>
@@ -208,41 +225,42 @@ function width(value: number | null) {
             <h3>各维度均分对比</h3>
             <p class="hint">按量表列分值计算各子问题算术均分，支持按题面原序或均分降序对比。</p>
           </div>
-          <div class="crosstab-mode-group matrix-sort-toggle" role="group" aria-label="维度排序">
-            <button
-              type="button"
-              class="tab"
-              :aria-pressed="matrixSort === 'original'"
-              @click="matrixSort = 'original'"
+          <div class="matrix-sort-toggle" role="group" aria-label="维度排序">
+            <TRadioGroup
+              theme="button"
+              variant="outline"
+              :model-value="matrixSort"
+              @change="setMatrixSort"
             >
-              原序
-            </button>
-            <button
-              type="button"
-              class="tab"
-              :aria-pressed="matrixSort === 'mean_desc'"
-              @click="matrixSort = 'mean_desc'"
-            >
-              按均分降序
-            </button>
+              <TRadioButton
+                v-for="option in matrixSortOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ option.label }}
+              </TRadioButton>
+            </TRadioGroup>
           </div>
         </div>
 
         <div class="matrix-mean-list">
           <div v-for="(row, rowIdx) in sortedMatrixRows" :key="row.row_id" class="matrix-mean-row">
             <div class="matrix-mean-label-row">
-              <span class="matrix-mean-title">
+              <div class="matrix-mean-title">
                 <span v-if="matrixSort === 'mean_desc'" class="matrix-rank-tag mono">
                   #{{ rowIdx + 1 }}
                 </span>
                 {{ row.label }}
-                <span
+                <TTag
                   v-if="topMatrixMean != null && row.mean === topMatrixMean"
                   class="metric-badge is-jade"
+                  theme="success"
+                  variant="light-outline"
+                  size="small"
                 >
                   均分最高
-                </span>
-              </span>
+                </TTag>
+              </div>
               <span class="matrix-mean-score mono">
                 {{ formatScore(row.mean) }}
                 <span class="hint">（{{ row.answered_count }} 份）</span>
@@ -322,9 +340,14 @@ function width(value: number | null) {
         >
           <div class="actions between">
             <span class="hint">{{ dateTime(answer.submitted_at) }}</span>
-            <button class="text-button accent" @click="$emit('receipt', answer.receipt_id)">
+            <TButton
+              type="button"
+              theme="default"
+              variant="text"
+              @click="$emit('receipt', answer.receipt_id)"
+            >
               查看答卷
-            </button>
+            </TButton>
           </div>
           <p class="plain-text">{{ answer.value }}</p>
         </div>

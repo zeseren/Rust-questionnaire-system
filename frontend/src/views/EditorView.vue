@@ -1,5 +1,5 @@
 <!-- [入口在哪] 列表页「继续编辑」或新建成功后进入，顶部固定栏常驻返回列表与草稿实体操作。 -->
-<!-- [用户在第 1 步后悔了怎么删/退] 顶部固定栏左侧常驻「← 返回问卷列表」；草稿未发布时同区常驻「删除草稿」幽灵按钮（悬停变红 + 二次确认），任何一步都能退或删。 -->
+<!-- [用户在第 1 步后悔了怎么删/退] 顶部固定栏左侧常驻「← 返回问卷列表」；草稿未发布时同栏保留「删除草稿」幽灵按钮（悬停变红 + 二次确认），其余实体操作收进「更多操作」菜单，任何一步都能退或删。 -->
 <!-- [主提交通道在哪] 顶部固定栏最右侧「发布问卷 / 发布新版本」是全视图唯一主按钮，左侧紧邻次级「保存修改」。 -->
 <!-- 草稿修订号独立保存，回收设置的响应不能掩盖其他窗口的编辑冲突。 -->
 <script setup lang="ts">
@@ -54,17 +54,28 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import QrShareModal from '../components/QrShareModal.vue'
 import SurveyActionDialog from '../components/SurveyActionDialog.vue'
+import SurveyActionMenu, { type SurveyMenuAction } from '../components/SurveyActionMenu.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import QuestionEditor from '../components/QuestionEditor.vue'
 import LogicEditor from '../components/LogicEditor.vue'
 import DraftPreview from '../components/DraftPreview.vue'
 import SurveyTemplatePicker from '../components/SurveyTemplatePicker.vue'
+import SurveyTime from '../components/SurveyTime.vue'
 import { createSurveyTemplate, surveyTemplates } from '../survey-templates'
 import type { SurveyTemplateId } from '../survey-templates'
 import { editorDisabledKey, editorDraftKey } from '../editor-context'
 import { documentDiagnostic, pipingCandidates } from '../editor-logic'
 import type { PipingCandidate } from '../editor-logic'
+import {
+  Button as TButton,
+  Input as TInput,
+  RadioButton as TRadioButton,
+  RadioGroup as TRadioGroup,
+  Select as TSelect,
+  Switch as TSwitch,
+  Textarea as TTextarea,
+} from 'tdesign-vue-next'
 import '../editor.css'
 import { LogicError } from '../logic'
 const route = useRoute()
@@ -212,6 +223,61 @@ const locked = computed(() => busy.value || survey.value?.status === 'archived')
 provide(editorDisabledKey, locked)
 provide(editorDraftKey, draft)
 
+function isWorkspaceId(value: unknown): value is WorkspaceId {
+  return workspaceTabs.some((tab) => tab.id === value)
+}
+function selectWorkspace(value: unknown) {
+  if (isWorkspaceId(value)) workspace.value = value
+}
+const modeOptions: { value: FillingMode; label: string }[] = [
+  { value: 'anonymous', label: '公开匿名' },
+  { value: 'login_once', label: '每个账号限填一次' },
+]
+function isFillingMode(value: unknown): value is FillingMode {
+  return value === 'anonymous' || value === 'login_once'
+}
+function selectMode(value: unknown) {
+  if (isFillingMode(value)) mode.value = value
+}
+function isCampusCategory(value: unknown): value is CampusCategory {
+  return typeof value === 'string' && Object.hasOwn(categoryNames, value)
+}
+const campusCategoryOptions = computed(() => [
+  { value: '', label: isPublic.value ? '请选择校园分类' : '未设置' },
+  ...Object.keys(categoryNames).flatMap((key) =>
+    isCampusCategory(key) ? [{ value: key, label: categoryNames[key] }] : [],
+  ),
+])
+function selectCategory(value: unknown) {
+  if (value === '') category.value = null
+  else if (isCampusCategory(value)) category.value = value
+}
+function setPublic(value: unknown) {
+  if (typeof value === 'boolean') isPublic.value = value
+}
+function togglePublic() {
+  if (!locked.value) isPublic.value = !isPublic.value
+}
+function togglePublicFromKey(event: KeyboardEvent) {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  togglePublic()
+}
+/** TSelect/日期弹层的回车用于选择或展开，不能触发单输入表单的隐式保存。 */
+function keepPickerEnterInForm(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.isComposing || event.defaultPrevented) return
+  const target = event.target
+  if (target instanceof HTMLInputElement && target.closest('.t-select-input')) {
+    event.preventDefault()
+  }
+}
+function submitOnEnter() {
+  void save()
+}
+function submitOnQuotaEnter(event: KeyboardEvent) {
+  if (!event.isComposing) submitOnEnter()
+}
+
 const thankYouInput = ref<HTMLInputElement>()
 const thankYouPipingPicker = ref<HTMLElement>()
 const thankYouMenuOpen = ref(false)
@@ -245,7 +311,11 @@ async function locateDiagnosticTarget(target: string) {
   await nextTick()
   const el = document.getElementById(target)
   el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  el?.focus()
+  if (!(el instanceof HTMLElement)) return
+  const focusable = el.matches('input, textarea, select, button, [tabindex]')
+    ? el
+    : el.querySelector<HTMLElement>('input, textarea, select, button, [tabindex]')
+  focusable?.focus()
 }
 
 async function insertThankYouPiping(candidate: PipingCandidate) {
@@ -589,6 +659,14 @@ function exportDraft() {
     `draft-${id}.json`,
   )
 }
+function runEntityMenuAction(item: SurveyMenuAction) {
+  if (item === 'export') exportDraft()
+  else if (item === 'qr') void openQr()
+  else if (item === 'copy-link') void copyLink()
+  else if (item === 'reports') void router.push(`/surveys/${id}/reports`)
+  else if (item === 'duplicate') void duplicate()
+  else action.value = item
+}
 async function copyLink() {
   try {
     await navigator.clipboard.writeText(shareLink(id))
@@ -649,87 +727,54 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div v-if="survey" class="actions editor-entity-actions">
-        <button
-          v-if="!survey.current_version_id"
-          type="button"
-          class="text-button danger-text"
-          :disabled="busy"
-          @click="action = 'delete'"
-        >
-          删除草稿
-        </button>
-        <button
-          v-if="survey.current_version_id && survey.status !== 'archived'"
-          type="button"
-          class="text-button danger-text"
-          :disabled="busy || changed"
-          @click="action = 'archive'"
-        >
-          归档问卷
-        </button>
-        <button type="button" class="text-button" @click="exportDraft">导出草稿</button>
-        <button
-          v-if="survey.current_version_id && survey.status !== 'unpublished'"
-          type="button"
-          class="text-button"
-          @click="openQr"
-        >
-          <Icon name="qr" />
-          二维码
-        </button>
-        <button
-          v-if="survey.current_version_id && survey.status !== 'unpublished'"
-          type="button"
-          class="text-button"
-          @click="copyLink"
-        >
-          <Icon name="copy" />
-          复制链接
-        </button>
-        <RouterLink
-          v-if="survey.current_version_id"
-          class="text-button"
-          :to="`/surveys/${id}/reports`"
-        >
-          <Icon name="chart" />
-          答卷与统计
-        </RouterLink>
-        <button
-          v-if="survey.status === 'collecting'"
-          type="button"
-          class="text-button"
-          :disabled="busy || changed"
-          @click="action = 'close'"
-        >
-          关闭回收
-        </button>
-        <button
-          v-if="survey.status === 'closed' && !survey.taken_down"
-          type="button"
-          class="text-button"
-          :disabled="busy || changed"
-          @click="action = 'resume'"
-        >
-          恢复回收
-        </button>
-        <button type="button" class="text-button" :disabled="busy || changed" @click="duplicate">
-          <Icon name="copy" />
-          复制问卷
-        </button>
-        <button class="button" :disabled="locked || !changed" @click="save">
-          {{ busy ? '正在处理…' : '保存修改' }}
-        </button>
-        <button class="button button-primary" :disabled="locked || changed" @click="preparePublish">
-          {{ survey.current_version_id ? '发布新版本' : '发布问卷' }}
-        </button>
+        <div class="editor-secondary-actions">
+          <TButton
+            v-if="!survey.current_version_id"
+            theme="danger"
+            variant="text"
+            type="button"
+            :disabled="busy"
+            @click="action = 'delete'"
+          >
+            删除草稿
+          </TButton>
+          <SurveyActionMenu
+            :survey="survey"
+            mode="editor"
+            :busy="busy"
+            :locked="changed"
+            @select="runEntityMenuAction"
+          />
+        </div>
+        <div class="editor-primary-actions">
+          <TButton
+            theme="default"
+            variant="outline"
+            type="submit"
+            form="editor-form"
+            :disabled="locked || !changed"
+          >
+            {{ busy ? '正在处理…' : '保存修改' }}
+          </TButton>
+          <TButton
+            theme="primary"
+            type="button"
+            :disabled="locked || changed"
+            @click="preparePublish"
+          >
+            {{ survey.current_version_id ? '发布新版本' : '发布问卷' }}
+          </TButton>
+        </div>
       </div>
     </div>
     <ErrorNotice :message="error" :retry="!survey" @retry="load" />
     <div v-if="conflict" class="notice">
       <div class="grow">当前编辑内容已保留。可以先下载草稿，再读取服务器上的最新内容。</div>
       <div class="actions">
-        <button class="button" @click="exportDraft">下载当前草稿</button>
-        <button class="button" @click="reload">重新加载</button>
+        <TButton theme="default" variant="outline" type="button" @click="exportDraft">
+          下载当前草稿
+        </TButton>
+        <TButton theme="default" variant="outline" type="button" @click="reload">重新加载</TButton>
       </div>
     </div>
     <div v-if="survey?.taken_down" class="notice">问卷已被管理员下架，暂不接受新提交。</div>
@@ -737,35 +782,40 @@ onBeforeUnmount(() => {
       这份问卷已归档，可以查看答卷或复制为新问卷。
     </div>
     <nav v-if="survey && draft" class="workspace-nav" aria-label="问卷编辑工作区">
-      <div class="workspace-tabs" role="group" aria-label="编辑步骤">
-        <button
-          v-for="tab in workspaceTabs"
-          :key="tab.id"
-          type="button"
-          :aria-pressed="workspace === tab.id"
-          @click="workspace = tab.id"
-        >
+      <TRadioGroup
+        :value="workspace"
+        class="workspace-tabs"
+        theme="button"
+        variant="outline"
+        role="radiogroup"
+        aria-label="编辑步骤"
+        @change="selectWorkspace"
+      >
+        <TRadioButton v-for="tab in workspaceTabs" :key="tab.id" :value="tab.id">
           <Icon :name="tab.icon" />
           <span>{{ tab.label }}</span>
           <span v-if="tab.id === 'questions'" class="workspace-count">
             {{ draft.questions.length }}
           </span>
           <span v-else-if="tab.id === 'logic' && draft.logic" class="workspace-indicator"></span>
-        </button>
-      </div>
-      <button
+        </TRadioButton>
+      </TRadioGroup>
+      <TButton
+        theme="default"
+        variant="text"
         type="button"
-        class="text-button"
         :disabled="locked || textPending"
         @click="templateDialog = true"
       >
-        <Icon name="spark" />
+        <template #icon><Icon name="spark" /></template>
         从模板开始
-      </button>
+      </TButton>
     </nav>
     <div v-if="textPending" class="notice">
       <div class="grow">有尚未应用的文本规则；保存时会询问应用或忽略这段草稿。</div>
-      <button class="button" @click="workspace = 'logic'">回到文本规则</button>
+      <TButton theme="default" variant="outline" type="button" @click="workspace = 'logic'">
+        回到文本规则
+      </TButton>
     </div>
     <div
       v-if="survey && draft"
@@ -779,6 +829,7 @@ onBeforeUnmount(() => {
         class="editor-main"
         novalidate
         @submit.prevent="save"
+        @keydown="keepPickerEnterInForm"
       >
         <fieldset :disabled="locked">
           <div v-show="workspace === 'questions'" id="question-design" tabindex="-1">
@@ -787,13 +838,15 @@ onBeforeUnmount(() => {
                 <strong>{{ questionWorkspaceDiagnostic.message }}</strong>
                 <span class="hint">{{ questionWorkspaceDiagnostic.path }}</span>
               </div>
-              <button
+              <TButton
+                theme="default"
+                variant="outline"
                 type="button"
-                class="button"
+                :disabled="locked"
                 @click="locateDiagnosticTarget(questionWorkspaceDiagnostic.target)"
               >
                 定位问题
-              </button>
+              </TButton>
             </div>
             <section class="panel form-stack">
               <div class="actions between">
@@ -802,28 +855,33 @@ onBeforeUnmount(() => {
               </div>
               <label class="field">
                 问卷标题
-                <input
+                <TInput
                   id="survey-title"
                   v-model="draft.title"
-                  class="document-title-input"
+                  input-class="document-title-input"
                   placeholder="为问卷起一个清晰的标题"
+                  :disabled="locked"
                 />
               </label>
               <label class="field">
                 调查说明
-                <textarea
+                <TTextarea
                   id="survey-description"
                   v-model="draft.description"
+                  class="survey-textarea"
                   placeholder="介绍背景、填写方式或预计用时"
+                  :disabled="locked"
                 />
               </label>
               <label class="field">
                 数据收集目的
                 <span class="hint">发布前必填，填写者将在作答前看到这段说明。</span>
-                <textarea
+                <TTextarea
                   id="survey-purpose"
                   v-model="draft.purpose"
+                  class="survey-textarea"
                   placeholder="为什么收集这些信息？将如何使用？"
+                  :disabled="locked"
                 />
               </label>
               <div class="field">
@@ -893,14 +951,15 @@ onBeforeUnmount(() => {
               <Icon name="document" />
               <h3>添加你的第一个问题</h3>
               <p>单选、多选、文本、数字、评分与矩阵量表，选择适合的提问方式。</p>
-              <button
+              <TButton
+                theme="default"
+                variant="outline"
                 type="button"
-                class="button"
                 :disabled="locked"
                 @click="templateDialog = true"
               >
                 使用含规则的问卷模板
-              </button>
+              </TButton>
             </div>
             <button
               type="button"
@@ -979,15 +1038,13 @@ onBeforeUnmount(() => {
           <div class="form-stack">
             <label class="field">
               填写模式
-              <select
-                v-model="mode"
-                form="editor-form"
+              <TSelect
+                :value="mode ?? undefined"
+                :options="modeOptions"
+                placeholder="未设置（请选择填写模式）"
                 :disabled="locked || !!survey.current_version_id"
-              >
-                <option :value="null" disabled>未设置（请选择填写模式）</option>
-                <option value="anonymous">公开匿名</option>
-                <option value="login_once">每个账号限填一次</option>
-              </select>
+                @change="selectMode"
+              />
             </label>
             <p class="hint">
               {{
@@ -1000,20 +1057,29 @@ onBeforeUnmount(() => {
             </p>
             <div class="collection-divider form-stack">
               <div class="actions between">
-                <label class="check-label">
-                  <input v-model="isPublic" form="editor-form" type="checkbox" :disabled="locked" />
-                  <span>公开收录至校园问卷广场</span>
-                </label>
+                <div class="check-label">
+                  <TSwitch
+                    :value="isPublic"
+                    :disabled="locked"
+                    role="switch"
+                    :aria-checked="isPublic"
+                    aria-label="公开收录至校园问卷广场"
+                    :tabindex="locked ? undefined : 0"
+                    @change="setPublic"
+                    @keydown="togglePublicFromKey"
+                  />
+                  <span @click="togglePublic">公开收录至校园问卷广场</span>
+                </div>
                 <span v-if="isPublic" class="card-plaza-tag">广场公开</span>
               </div>
               <label class="field">
                 校园分类{{ isPublic ? '（公开收录必选）' : '（可选）' }}
-                <select v-model="category" form="editor-form" :disabled="locked">
-                  <option :value="null">{{ isPublic ? '请选择校园分类' : '未设置' }}</option>
-                  <option v-for="(label, key) in categoryNames" :key="key" :value="key">
-                    {{ label }}
-                  </option>
-                </select>
+                <TSelect
+                  :value="category ?? ''"
+                  :options="campusCategoryOptions"
+                  :disabled="locked"
+                  @change="selectCategory"
+                />
               </label>
               <p v-if="plazaCategoryError" class="danger-text hint" role="alert">
                 {{ plazaCategoryError }}
@@ -1023,23 +1089,12 @@ onBeforeUnmount(() => {
               </p>
             </div>
 
-            <label class="field">
-              定时开放时间（北京时间）
-              <input v-model="openAt" form="editor-form" type="datetime-local" :disabled="locked" />
-            </label>
+            <SurveyTime v-model="openAt" label="定时开放时间（北京时间）" :disabled="locked" />
             <p v-if="openAtError" class="danger-text hint">{{ openAtError }}</p>
             <p v-else class="hint">
               留空表示发布后立即开放；到达开放时间前，受访端仅展示倒计时与收集说明，不暴露题面。
             </p>
-            <label class="field">
-              截止时间（北京时间）
-              <input
-                v-model="deadline"
-                form="editor-form"
-                type="datetime-local"
-                :disabled="locked"
-              />
-            </label>
+            <SurveyTime v-model="deadline" label="截止时间（北京时间）" :disabled="locked" />
             <p class="hint">留空表示不设截止时间。延长截止时间后，已关闭问卷需手动恢复回收。</p>
 
             <div class="collection-divider">
@@ -1047,11 +1102,10 @@ onBeforeUnmount(() => {
                 有效回收份数上限
                 <input
                   v-model="maxResponses"
-                  form="editor-form"
-                  type="text"
                   inputmode="numeric"
                   placeholder="留空表示不限份数"
                   :disabled="locked"
+                  @keydown.enter="submitOnQuotaEnter"
                 />
               </label>
               <p v-if="maxResponsesError" class="danger-text hint">{{ maxResponsesError }}</p>
@@ -1104,32 +1158,33 @@ onBeforeUnmount(() => {
                     }}
                   </span>
                 </div>
-                <button
+                <TButton
                   v-if="survey.has_access_code && !clearAccessCode"
+                  theme="danger"
+                  variant="text"
                   type="button"
-                  class="text-button danger-text"
                   :disabled="locked"
                   @click="requestClearAccessCode"
                 >
                   清除口令
-                </button>
-                <button
+                </TButton>
+                <TButton
                   v-else-if="clearAccessCode"
+                  theme="default"
+                  variant="text"
                   type="button"
-                  class="text-button"
                   :disabled="locked"
                   @click="clearAccessCode = false"
                 >
                   撤销清除
-                </button>
+                </TButton>
               </div>
               <label class="field">
                 {{ survey.has_access_code ? '修改访问口令' : '设置访问口令' }}
-                <input
+                <TInput
                   v-model="accessCodeInput"
-                  form="editor-form"
-                  class="mono"
-                  maxlength="16"
+                  input-class="mono"
+                  :maxlength="16"
                   autocomplete="off"
                   :placeholder="
                     survey.has_access_code
@@ -1137,6 +1192,7 @@ onBeforeUnmount(() => {
                       : '输入 4–16 位英文字母或数字（留空不启用）'
                   "
                   :disabled="locked"
+                  @enter="submitOnEnter"
                 />
               </label>
               <p v-if="accessCodeError" class="danger-text hint">{{ accessCodeError }}</p>
@@ -1159,11 +1215,13 @@ onBeforeUnmount(() => {
               <input :value="shareLink(id)" readonly @focus="selectInputText" />
             </label>
             <div class="actions">
-              <button type="button" class="text-button accent" @click="openQr">
-                <Icon name="qr" />
+              <TButton theme="default" variant="text" type="button" @click="openQr">
+                <template #icon><Icon name="qr" /></template>
                 二维码与海报
-              </button>
-              <button type="button" class="text-button" @click="copyLink">复制链接</button>
+              </TButton>
+              <TButton theme="default" variant="text" type="button" @click="copyLink">
+                复制链接
+              </TButton>
               <a class="text-button" :href="shareLink(id)" target="_blank" rel="noopener">
                 打开填写页
                 <Icon name="up-right" />
@@ -1185,12 +1243,15 @@ onBeforeUnmount(() => {
       <li>取消保存：回到编辑器，可继续修改文本或先试填确认。</li>
     </ul>
     <div class="actions between">
-      <button class="button" @click="chooseTextDraft('cancel')">取消保存</button>
-      <span class="grow" aria-hidden="true"></span>
-      <button class="text-button danger-text" @click="chooseTextDraft('discard')">
-        忽略草稿保存
-      </button>
-      <button class="button button-primary" @click="chooseTextDraft('apply')">应用并保存</button>
+      <div class="actions">
+        <TButton theme="default" variant="outline" type="button" @click="chooseTextDraft('cancel')">
+          取消保存
+        </TButton>
+        <TButton theme="danger" variant="text" type="button" @click="chooseTextDraft('discard')">
+          忽略草稿保存
+        </TButton>
+      </div>
+      <TButton theme="primary" type="button" @click="chooseTextDraft('apply')">应用并保存</TButton>
     </div>
   </Modal>
   <Modal v-if="templateDialog" title="选择一个问卷起点" wide @close="templateDialog = false">
@@ -1204,15 +1265,18 @@ onBeforeUnmount(() => {
       }}
     </p>
     <div class="actions between mt">
-      <button class="button" @click="templateDialog = false">取消</button>
-      <button
-        class="button"
-        :class="draft?.questions.length ? 'button-danger' : 'button-primary'"
+      <TButton theme="default" variant="outline" type="button" @click="templateDialog = false">
+        取消
+      </TButton>
+      <TButton
+        :theme="draft?.questions.length ? 'danger' : 'primary'"
+        :variant="draft?.questions.length ? 'text' : 'base'"
+        type="button"
         :disabled="locked || !selectedTemplate || textPending"
         @click="applyTemplate"
       >
         {{ draft?.questions.length ? '替换并应用模板' : '应用模板' }}
-      </button>
+      </TButton>
     </div>
   </Modal>
   <SurveyActionDialog
@@ -1238,3 +1302,62 @@ onBeforeUnmount(() => {
     @close="closeQr"
   />
 </template>
+<style scoped>
+.editor-heading {
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.editor-heading > div:first-child {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.editor-heading h1 {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor-entity-actions {
+  justify-content: flex-end;
+}
+.editor-secondary-actions,
+.editor-primary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: auto;
+  max-width: 100%;
+}
+.workspace-tabs :deep(.t-radio-button__label) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.survey-textarea :deep(.t-textarea__inner) {
+  min-height: 92px;
+  line-height: 1.75;
+}
+@media (max-width: 760px) {
+  .editor-heading > div:first-child {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+  .editor-heading h1 {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .editor-entity-actions {
+    width: 100%;
+  }
+  .workspace-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

@@ -102,7 +102,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 
 路由定义在 [frontend/src/router.ts](../frontend/src/router.ts)：`/plaza` 的元信息为 `{ public: true, title: '校园问卷广场' }`，不要求登录，也不使用 `standalone` 布局。`App.vue` 中：
 
-- 侧边栏/移动导航始终包含「问卷广场」。
+- 工作台顶栏导航（桌面横向导航与移动端菜单）始终包含「问卷广场」。
 - `publicShell` 在 `standalone` 路由或「公开路由且未登录用户」时启用公共顶栏；未登录访客在 `/plaza` 使用公共顶栏，并显示「登录 / 发布问卷」按钮；已登录用户访问 `/plaza` 使用工作台外壳。
 - 公共顶栏的品牌链接对未登录用户指向 `/plaza`，登录/注册页提供直达广场的文字链接。
 
@@ -223,7 +223,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 - 已登录但角色不是 `admin`：调用通知「没有访问平台管理的权限。」并重定向至 `/`。
 - 管理员：放行，`afterEach` 将页面标题设置为「平台管理 · 问序」。
 
-`App.vue` 仅对 `auth.user?.role === 'admin'` 显示侧边栏「平台管理」入口。后端权限检查独立于前端路由守卫。
+`App.vue` 仅对 `auth.user?.role === 'admin'` 在工作台顶栏导航中显示「平台管理」入口。后端权限检查独立于前端路由守卫。
 
 视图实现位于 [frontend/src/views/AdminView.vue](../frontend/src/views/AdminView.vue)，类型 `AdminUser`、`AdminSurvey`、`Audit` 位于 [frontend/src/types.ts](../frontend/src/types.ts)。页面默认打开「用户管理」页签，页签包括「用户管理」「问卷治理」「操作审计」，列表固定 `page_size = 20`，通过 `useResource` 按当前页签、页码与已应用筛选加载。
 
@@ -233,6 +233,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 - 「操作审计」筛选区：操作类型（四个动作）、操作者账号 ID、目标 ID。账号 ID 与目标 ID 在应用筛选前按 36 位连字符 UUID 校验；非法值阻止请求并显示提示「账号 ID 与目标 ID 需要是 36 位连字符 UUID；留空表示不筛选。」。
 - 筛选输入与已应用值分离，只有「应用筛选」才更新已应用值并将页码重置为 1。切换页签会重置页码和错误状态；应用筛选只更新当前页签对应的筛选项，隐藏页签中未应用的输入不会进入当前请求。
 - 「重置筛选」清空所有输入并应用清空结果。
+- 三个页签的列表表格使用 TDesign `TTable` 渲染，分页仍由 `Pagination` 控制。
 - 列表表头与列：
   - 用户：用户名与账号 ID、角色（管理员/普通用户）、状态（已禁用/正常）、创建时间、操作按钮。当前登录管理员自己所在行的禁用按钮被禁用。
   - 问卷：标题、发布者账号 ID、广场公开/仅链接访问标签与分类徽标、回收状态、治理状态（已下架/正常）、操作按钮（查看题面、下架/恢复）。

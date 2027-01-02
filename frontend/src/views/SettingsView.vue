@@ -5,9 +5,14 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
+import {
+  Button as TButton,
+  Input as TInput,
+  RadioGroup as TRadioGroup,
+  type RadioValue,
+} from 'tdesign-vue-next'
 import { api, message } from '../api'
 import { passwordProblem, themeOptions, useAppearance, useAuth, useNotice } from '../stores'
-import Icon from '../components/Icon.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 const auth = useAuth()
 const appearance = useAppearance()
@@ -19,7 +24,10 @@ const confirmation = ref('')
 const error = ref('')
 const accountError = ref('')
 const busy = ref(false)
-const themes = themeOptions('跟随系统')
+const themes = themeOptions('跟随系统').map(({ value, label }) => ({ value, label }))
+function selectTheme(value: RadioValue) {
+  if (value === 'light' || value === 'dark' || value === 'system') appearance.setTheme(value)
+}
 function resetForm() {
   oldPassword.value = ''
   newPassword.value = ''
@@ -79,9 +87,15 @@ async function changePassword() {
     <section class="panel">
       <div class="panel-header">
         <h2>个人账户</h2>
-        <button type="button" class="text-button danger-text" @click="logoutCurrent">
+        <TButton
+          theme="default"
+          variant="text"
+          class="danger-text"
+          type="button"
+          @click="logoutCurrent"
+        >
           退出当前登录
-        </button>
+        </TButton>
       </div>
       <ErrorNotice :message="accountError" />
       <div class="account-grid">
@@ -99,16 +113,13 @@ async function changePassword() {
       <h2>外观</h2>
       <p class="subtle mt">温润纸本与松烟墨排版，让问卷编纂与阅读保持专注。</p>
       <div class="settings-themes" role="group" aria-label="选择外观主题">
-        <button
-          v-for="theme in themes"
-          :key="theme.value"
-          class="button"
-          :aria-pressed="appearance.preference === theme.value"
-          @click="appearance.setTheme(theme.value)"
-        >
-          <Icon :name="theme.icon" />
-          {{ theme.label }}
-        </button>
+        <TRadioGroup
+          :value="appearance.preference"
+          :options="themes"
+          theme="button"
+          variant="outline"
+          @change="selectTheme"
+        />
       </div>
     </section>
     <section class="panel">
@@ -118,50 +129,59 @@ async function changePassword() {
         <ErrorNotice :message="error" />
         <label class="field">
           当前密码
-          <input
+          <TInput
             v-model="oldPassword"
             type="password"
             autocomplete="current-password"
-            required
             :disabled="busy"
           />
         </label>
         <div class="field-row">
           <label class="field">
             新密码
-            <input
+            <TInput
               v-model="newPassword"
               type="password"
               autocomplete="new-password"
-              required
               :disabled="busy"
             />
           </label>
           <label class="field">
             确认新密码
-            <input
+            <TInput
               v-model="confirmation"
               type="password"
               autocomplete="new-password"
-              required
               :disabled="busy"
             />
           </label>
         </div>
         <div class="actions between">
-          <button
+          <TButton
+            theme="default"
+            variant="text"
+            class="danger-text"
             type="button"
-            class="text-button danger-text"
             :disabled="busy || (!oldPassword && !newPassword && !confirmation)"
             @click="resetForm"
           >
             清空输入
-          </button>
-          <button class="button button-primary" :disabled="busy">
+          </TButton>
+          <TButton theme="primary" size="large" type="submit" :disabled="busy">
             {{ busy ? '正在修改…' : '更新密码' }}
-          </button>
+          </TButton>
         </div>
       </form>
     </section>
   </div>
 </template>
+<style scoped>
+.settings-themes :deep(.t-radio-group) {
+  width: 100%;
+  flex-wrap: nowrap;
+}
+.settings-themes :deep(.t-radio-button) {
+  flex: 1;
+  justify-content: center;
+}
+</style>

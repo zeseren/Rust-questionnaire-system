@@ -4,8 +4,14 @@
 <!-- 每次编辑替换 AST 节点，数字常量保留原文，引用始终绑定稳定身份。 -->
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue'
+import {
+  Button as TButton,
+  Checkbox as TCheckbox,
+  Input as TInput,
+  Select as TSelect,
+} from 'tdesign-vue-next'
 import type { Choice, ComputedVariable, MatrixColumn, MatrixRow, Question } from '../types'
-import { comparisonNames, inputValue, selectValue } from '../condition-builder'
+import { comparisonNames, inputValue } from '../condition-builder'
 import { editorDisabledKey } from '../editor-context'
 import { numberedQuestionLabel } from '../flow-tools'
 import SearchSelect from './SearchSelect.vue'
@@ -32,6 +38,7 @@ function asList(value: unknown): readonly unknown[] {
 const node = computed<Record<string, unknown>>(() =>
   isRecord(props.modelValue) ? props.modelValue : { op: 'boolean', value: true },
 )
+const currentOp = computed(() => (typeof node.value.op === 'string' ? node.value.op : ''))
 const ops = {
   boolean: '布尔常量',
   number: '数字常量',
@@ -73,6 +80,21 @@ const comparisonLabels = {
   gt: comparisonNames.gt,
   ge: '大于等于',
 } as const
+const expressionOptions = Object.entries(ops).map(([value, label]) => ({ value, label }))
+const booleanOptions = [
+  { value: 'true', label: '成立' },
+  { value: 'false', label: '不成立' },
+]
+const comparisonOptions = Object.entries(comparisonLabels).map(([value, label]) => ({
+  value,
+  label,
+}))
+const arithmeticOptions = [
+  { value: 'add', label: '加' },
+  { value: 'subtract', label: '减' },
+  { value: 'multiply', label: '乘' },
+  { value: 'divide', label: '除' },
+]
 const children = computed<readonly (readonly [string, string])[]>(() => {
   switch (node.value.op) {
     case 'not':
@@ -170,6 +192,24 @@ function changeOptionQuestion(id: string) {
 }
 function update(key: string, value: unknown) {
   emit('update:modelValue', { ...node.value, [key]: value })
+}
+function updateLiteral(value: unknown) {
+  if (typeof value === 'string') update('value', value)
+}
+function updatePattern(value: unknown) {
+  if (typeof value === 'string') update('pattern', value)
+}
+function selectOp(value: unknown) {
+  if (typeof value === 'string') switchOp(value)
+}
+function selectBoolean(value: unknown) {
+  update('value', value === 'true')
+}
+function selectComparison(value: unknown) {
+  if (typeof value === 'string') update('comparison', value)
+}
+function selectArithmetic(value: unknown) {
+  if (typeof value === 'string') update('operator', value)
 }
 const referenceQuestions = computed(() => {
   const op = String(node.value.op)
@@ -310,29 +350,30 @@ function toggleOption(id: string) {
   <div class="expression-editor">
     <label class="field">
       表达式
-      <select
+      <TSelect
+        :model-value="currentOp"
+        :options="expressionOptions"
         aria-label="表达式"
-        :value="node.op"
         :disabled="locked"
-        @change="switchOp(selectValue($event))"
-      >
-        <option v-for="(label, op) in ops" :key="op" :value="op">{{ label }}</option>
-      </select>
+        @update:model-value="selectOp"
+      />
     </label>
     <label v-if="node.op === 'boolean'" class="field">
       值
-      <select
-        :value="String(node.value)"
+      <TSelect
+        :model-value="String(node.value)"
+        :options="booleanOptions"
         :disabled="locked"
-        @change="update('value', selectValue($event) === 'true')"
-      >
-        <option value="true">成立</option>
-        <option value="false">不成立</option>
-      </select>
+        @update:model-value="selectBoolean"
+      />
     </label>
     <label v-if="node.op === 'number' || node.op === 'text'" class="field">
       {{ node.op === 'number' ? '数字原文' : '文本' }}
-      <input :value="node.value" :disabled="locked" @input="update('value', inputValue($event))" />
+      <TInput
+        :model-value="String(node.value ?? '')"
+        :disabled="locked"
+        @update:model-value="updateLiteral"
+      />
     </label>
     <label v-if="'question_id' in node" class="field">
       引用题目
@@ -348,6 +389,7 @@ function toggleOption(id: string) {
             ),
           }))
         "
+        :disabled="locked"
         @update:model-value="changeQuestion"
       />
     </label>
@@ -362,6 +404,7 @@ function toggleOption(id: string) {
             label: row.label || `子问题 ${index + 1}`,
           }))
         "
+        :disabled="locked"
         @update:model-value="update('row_id', $event)"
       />
     </label>
@@ -376,6 +419,7 @@ function toggleOption(id: string) {
             label: `${column.label || '未命名等级'}（${column.score} 分）`,
           }))
         "
+        :disabled="locked"
         @update:model-value="update('option_id', $event)"
       />
     </label>
@@ -387,6 +431,7 @@ function toggleOption(id: string) {
         :options="
           options.map((option) => ({ value: option.id, label: option.label || '未命名选项' }))
         "
+        :disabled="locked"
         @update:model-value="update('option_id', $event)"
       />
     </label>
@@ -405,6 +450,7 @@ function toggleOption(id: string) {
               ),
             }))
           "
+          :disabled="locked"
           @update:model-value="changeOptionQuestion"
         />
       </label>
@@ -419,16 +465,17 @@ function toggleOption(id: string) {
               label: option.label || '未命名选项',
             }))
           "
+          :disabled="locked"
           @update:model-value="update('option_id', $event)"
         />
       </label>
     </template>
     <label v-if="node.op === 'matches'" class="field">
       正则（整串匹配）
-      <input
-        :value="node.pattern"
+      <TInput
+        :model-value="String(node.pattern ?? '')"
         :disabled="locked"
-        @input="update('pattern', inputValue($event))"
+        @update:model-value="updatePattern"
       />
     </label>
     <label v-if="node.op === 'round' || node.op === 'floor' || node.op === 'ceil'" class="field">
@@ -444,25 +491,27 @@ function toggleOption(id: string) {
       />
     </label>
     <div v-if="node.op === 'contains_any' || node.op === 'contains_all'" class="form-stack">
-      <label v-for="option in options" :key="option.id">
-        <input
-          type="checkbox"
-          :checked="selectedOptionIds.includes(option.id)"
-          :disabled="locked"
-          @change="toggleOption(option.id)"
-        />
+      <TCheckbox
+        v-for="option in options"
+        :key="option.id"
+        :checked="selectedOptionIds.includes(option.id)"
+        :disabled="locked"
+        @change="toggleOption(option.id)"
+      >
         {{ option.label }}
-      </label>
-      <button
+      </TCheckbox>
+      <TButton
         v-for="id in selectedOptionIds.filter((id) => !options.some((o) => o.id === id))"
         :key="id"
         type="button"
-        class="text-button danger-text"
+        theme="default"
+        variant="text"
+        class="danger-text"
         :disabled="locked"
         @click="toggleOption(id)"
       >
         移除失效选项 {{ id }}
-      </button>
+      </TButton>
     </div>
     <label v-if="node.op === 'variable'" class="field">
       引用变量
@@ -475,36 +524,27 @@ function toggleOption(id: string) {
             label: `变量 ${index + 1} · ${variable.value_type}`,
           }))
         "
+        :disabled="locked"
         @update:model-value="update('variable_id', $event)"
       />
     </label>
     <label v-if="node.op === 'compare'" class="field">
       比较方式
-      <select
-        :value="node.comparison"
+      <TSelect
+        :model-value="String(node.comparison ?? '')"
+        :options="comparisonOptions"
         :disabled="locked"
-        @change="update('comparison', selectValue($event))"
-      >
-        <option v-for="(label, key) in comparisonLabels" :key="key" :value="key">
-          {{ label }}
-        </option>
-      </select>
+        @update:model-value="selectComparison"
+      />
     </label>
     <label v-if="node.op === 'arithmetic'" class="field">
       运算
-      <select
-        :value="node.operator"
+      <TSelect
+        :model-value="String(node.operator ?? '')"
+        :options="arithmeticOptions"
         :disabled="locked"
-        @change="update('operator', selectValue($event))"
-      >
-        <option
-          v-for="(label, key) in { add: '加', subtract: '减', multiply: '乘', divide: '除' }"
-          :key="key"
-          :value="key"
-        >
-          {{ label }}
-        </option>
-      </select>
+        @update:model-value="selectArithmetic"
+      />
     </label>
     <template v-if="depth < 16">
       <div v-for="[key, label] in children" :key="key" class="expression-child">
@@ -521,9 +561,11 @@ function toggleOption(id: string) {
         <div v-for="(item, index) in list" :key="index" class="expression-child">
           <div class="actions between">
             <span class="hint">条件 {{ index + 1 }}</span>
-            <button
+            <TButton
               type="button"
-              class="text-button danger-text"
+              theme="default"
+              variant="text"
+              class="danger-text"
               :disabled="locked"
               @click="
                 update(
@@ -533,7 +575,7 @@ function toggleOption(id: string) {
               "
             >
               删除条件
-            </button>
+            </TButton>
           </div>
           <ExpressionEditor
             :model-value="item"
@@ -544,16 +586,24 @@ function toggleOption(id: string) {
           />
         </div>
         <!-- 根节点也占用引擎的 256 节点预算，因此子条件最多 255 条。 -->
-        <button
+        <TButton
           type="button"
-          class="button"
+          theme="default"
+          variant="outline"
           :disabled="locked || list.length >= 255"
           @click="update('expressions', [...list, { op: 'boolean', value: true }])"
         >
           添加条件
-        </button>
+        </TButton>
       </template>
     </template>
     <p v-else-if="children.length || list.length" class="hint">已到最大嵌套层数，请简化表达式。</p>
   </div>
 </template>
+
+<style scoped>
+.expression-editor input[type='number'] {
+  min-width: 0;
+  width: 100%;
+}
+</style>

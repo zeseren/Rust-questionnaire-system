@@ -5,7 +5,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <!-- 与 styles.css 的 --canvas 一致；首绘脚本会在深色偏好下改写为深色值。 -->
+    <!-- 与 styles.css 的 --bg-canvas 一致；首绘脚本会在深色偏好下改写为深色值。 -->
     <meta name="theme-color" content="#f5f2eb" />
     <meta name="description" content="问序，让每一个想法都被听见。创建问卷、收集回答、发现洞察。" />
     <title>问序</title>
@@ -15,7 +15,11 @@
         const dark =
           preference === 'dark' ||
           (preference === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
-        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        const root = document.documentElement
+        const mode = dark ? 'dark' : 'light'
+        root.dataset.theme = mode
+        // TDesign 组件通过 html 的 theme-mode 切换设计令牌。
+        root.setAttribute('theme-mode', mode)
         // 浏览器界面颜色也必须在首绘前确定，否则深色主题会先闪一次浅色状态栏。
         document
           .querySelector('meta[name="theme-color"]')

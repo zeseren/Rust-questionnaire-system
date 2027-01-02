@@ -5,6 +5,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { Button as TButton } from 'tdesign-vue-next'
 import AuthForm from '../components/AuthForm.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import Icon from '../components/Icon.vue'
@@ -74,10 +75,13 @@ async function retryRestore() {
       <div class="actions between">
         <p class="eyebrow">欢迎来到问序</p>
         <RouterLink
-          class="text-button"
+          v-slot="{ href, navigate }"
+          custom
           :to="{ name: register ? 'login' : 'register', query: { redirect: route.query.redirect } }"
         >
-          {{ register ? '去登录' : '创建账号' }}
+          <TButton theme="default" variant="text" tag="a" :href="href" @click="navigate">
+            {{ register ? '去登录' : '创建账号' }}
+          </TButton>
         </RouterLink>
       </div>
       <h2>{{ register ? '创建你的账号' : '欢迎回来' }}</h2>
@@ -87,7 +91,11 @@ async function retryRestore() {
       <ErrorNotice :message="auth.restoreError" retry @retry="retryRestore" />
       <AuthForm :mode="register ? 'register' : 'login'" @success="success" />
       <div v-if="backLink" class="actions mt">
-        <RouterLink class="text-button" :to="backLink.to">{{ backLink.label }}</RouterLink>
+        <RouterLink v-slot="{ href, navigate }" custom :to="backLink.to">
+          <TButton theme="default" variant="text" tag="a" :href="href" @click="navigate">
+            {{ backLink.label }}
+          </TButton>
+        </RouterLink>
       </div>
     </section>
   </div>

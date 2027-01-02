@@ -4,6 +4,7 @@
 <!-- 课堂投屏舞台严格隐藏单份答卷回执编号与详情入口，主观文本题默认折叠，保护受访学生隐私。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { Button as TButton, Input as TInput, Tag as TTag } from 'tdesign-vue-next'
 import { api, message, query } from '../api'
 import { dateTime, exact, questionNames, sanitizeChannel, shareLink } from '../format'
 import { encodeQr, qrPathData, type QrMatrix } from '../qr'
@@ -44,6 +45,9 @@ const qrChannelInput = ref(
     ? props.selection.channel
     : '',
 )
+function setQrChannelInput(value: unknown) {
+  if (typeof value === 'string') qrChannelInput.value = value
+}
 const textExpanded = ref(false)
 const textLoading = ref(false)
 const textError = ref('')
@@ -294,23 +298,38 @@ onBeforeUnmount(() => {
     tabindex="-1"
   >
     <header class="present-topbar">
-      <button type="button" class="button present-exit-btn" @click="emit('close')">
-        <Icon name="chevron-left" />
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        class="present-exit-btn"
+        @click="emit('close')"
+      >
+        <template #icon><Icon name="chevron-left" /></template>
         退出投屏（Esc）
-      </button>
+      </TButton>
 
       <div class="present-heading-center">
-        <span class="edition-tag mono">V{{ statistics.version_number }}</span>
+        <TTag class="edition-tag mono" theme="default" variant="light-outline" size="small">
+          V{{ statistics.version_number }}
+        </TTag>
         <strong class="present-survey-title truncate">{{ title || '未命名问卷' }}</strong>
-        <span v-if="questions.length" class="present-step-pill mono">
+        <TTag
+          v-if="questions.length"
+          class="present-step-pill mono"
+          theme="default"
+          variant="light-outline"
+          size="small"
+        >
           第 {{ currentIndex + 1 }} / {{ questions.length }} 题
-        </span>
+        </TTag>
       </div>
 
       <div class="actions present-top-actions">
-        <button
+        <TButton
           type="button"
-          class="button"
+          theme="default"
+          variant="outline"
           :aria-pressed="autoRefresh"
           @click="autoRefresh = !autoRefresh"
         >
@@ -320,20 +339,23 @@ onBeforeUnmount(() => {
             aria-hidden="true"
           ></span>
           自动刷新 5s：{{ autoRefresh ? '开' : '关' }}
-        </button>
-        <button type="button" class="button" :disabled="refreshing" @click="triggerRefresh">
-          <Icon name="refresh" />
-          {{ refreshing ? '同步中…' : '刷新（R）' }}
-        </button>
-        <button
+        </TButton>
+        <TButton
           type="button"
-          class="button button-primary"
-          :disabled="!currentQuestion"
-          @click="toggleReveal"
+          theme="default"
+          variant="outline"
+          :disabled="refreshing"
+          @click="triggerRefresh"
         >
-          <Icon :name="isRevealed ? 'eye-off' : 'eye'" />
+          <template #icon><Icon name="refresh" /></template>
+          {{ refreshing ? '同步中…' : '刷新（R）' }}
+        </TButton>
+        <TButton type="button" theme="primary" :disabled="!currentQuestion" @click="toggleReveal">
+          <template #icon>
+            <Icon :name="isRevealed ? 'eye-off' : 'eye'" />
+          </template>
           {{ isRevealed ? '隐藏结果防跟风（Space）' : '揭晓本题分布（Space）' }}
-        </button>
+        </TButton>
       </div>
     </header>
 
@@ -354,17 +376,24 @@ onBeforeUnmount(() => {
             </svg>
           </div>
           <p v-else class="hint danger-text">{{ qrState.error }}</p>
-          <p v-if="hasAccessCode" class="present-lock-note">
+          <TTag
+            v-if="hasAccessCode"
+            class="present-lock-note"
+            theme="warning"
+            variant="light-outline"
+            size="small"
+          >
             <Icon name="lock" />
             已启用访问口令保护
-          </p>
+          </TTag>
           <label class="present-channel-field">
             <span class="hint">投屏渠道标签（可选）</span>
-            <input
-              v-model="qrChannelInput"
+            <TInput
+              :model-value="qrChannelInput"
               maxlength="32"
               placeholder="如：302教室投屏"
               autocomplete="off"
+              @change="setQrChannelInput"
             />
           </label>
         </div>
@@ -579,10 +608,17 @@ onBeforeUnmount(() => {
                       份主观回答。为防止课堂投屏暴露学生隐私，默认折叠原文且永不展示回执号或个人明细。
                     </p>
                   </div>
-                  <button type="button" class="button" @click="toggleTextExpand">
-                    <Icon :name="textExpanded ? 'eye-off' : 'eye'" />
+                  <TButton
+                    type="button"
+                    theme="default"
+                    variant="outline"
+                    @click="toggleTextExpand"
+                  >
+                    <template #icon>
+                      <Icon :name="textExpanded ? 'eye-off' : 'eye'" />
+                    </template>
                     {{ textExpanded ? '折叠文本回答' : '展开匿名文本精选（前 10 条）' }}
-                  </button>
+                  </TButton>
                 </div>
 
                 <div v-if="textExpanded" class="present-text-list mt">
@@ -612,10 +648,16 @@ onBeforeUnmount(() => {
     </div>
 
     <footer class="present-footer">
-      <button type="button" class="button" :disabled="currentIndex <= 0" @click="prevQuestion">
-        <Icon name="chevron-left" />
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        :disabled="currentIndex <= 0"
+        @click="prevQuestion"
+      >
+        <template #icon><Icon name="chevron-left" /></template>
         上一题（←）
-      </button>
+      </TButton>
 
       <div class="present-shortcuts mono hint">
         <span>← / → 翻题</span>
@@ -627,15 +669,31 @@ onBeforeUnmount(() => {
         <span>Esc 退出投屏</span>
       </div>
 
-      <button
+      <TButton
         type="button"
-        class="button"
+        theme="default"
+        variant="outline"
         :disabled="currentIndex >= questions.length - 1"
         @click="nextQuestion"
       >
         下一题（→）
-        <Icon name="chevron-right" />
-      </button>
+        <template #suffix><Icon name="chevron-right" /></template>
+      </TButton>
     </footer>
   </div>
 </template>
+
+<style scoped>
+.present-topbar {
+  min-height: var(--topbar-height, 58px);
+}
+.present-poll-dot {
+  display: inline-block;
+  align-self: center;
+  margin-right: 7px;
+}
+.present-channel-field :deep(.t-input__inner) {
+  padding: 0;
+  font-size: 12px;
+}
+</style>

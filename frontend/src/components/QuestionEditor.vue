@@ -21,8 +21,16 @@ import { questionNames } from '../format'
 import { newId } from '../uuid'
 import type { Choice, MatrixColumn, MatrixRow, Question } from '../types'
 import Icon from './Icon.vue'
+import {
+  Button as TButton,
+  Checkbox as TCheckbox,
+  Input as TInput,
+  Select as TSelect,
+  type SelectValue,
+} from 'tdesign-vue-next'
 const question = defineModel<Question>({ required: true })
 const getDraft = useEditorDraft()
+const typeOptions = Object.entries(questionNames).map(([value, label]) => ({ value, label }))
 const props = defineProps<{
   index: number
   total: number
@@ -125,10 +133,8 @@ async function insertPiping(field: 'title' | 'description', candidate: PipingCan
 function isQuestionType(value: string): value is Question['type'] {
   return Object.hasOwn(questionNames, value)
 }
-function changeType(event: Event) {
-  if (!(event.currentTarget instanceof HTMLSelectElement)) return
-  const value = event.currentTarget.value
-  if (!isQuestionType(value)) return
+function changeType(value: SelectValue) {
+  if (typeof value !== 'string' || !isQuestionType(value)) return
   const before = question.value
   const next = newQuestion(value)
   next.id = before.id
@@ -350,52 +356,63 @@ function commitNumeric(field: NumericField, event: Event) {
       <div class="question-toolbar">
         <span class="question-number">{{ String(index + 1).padStart(2, '0') }}</span>
         <label class="sr-only" :for="`type-${question.id}`">第 {{ index + 1 }} 题题型</label>
-        <select :id="`type-${question.id}`" :value="question.type" @change="changeType">
-          <option v-for="(label, type) in questionNames" :key="type" :value="type">
-            {{ label }}
-          </option>
-        </select>
+        <TSelect
+          :id="`type-${question.id}`"
+          class="type-select"
+          :value="question.type"
+          :options="typeOptions"
+          :disabled="disabled"
+          @change="changeType"
+        />
         <div class="grow"></div>
-        <label class="check-label">
-          <input v-model="question.required" type="checkbox" />
+        <TCheckbox v-model="question.required" class="check-label" :disabled="disabled">
           必填
-        </label>
-        <button
+        </TCheckbox>
+        <TButton
           type="button"
-          class="icon-button"
-          :disabled="index === 0"
+          theme="default"
+          variant="text"
+          shape="square"
+          :disabled="disabled || index === 0"
           :aria-label="`上移第 ${index + 1} 题`"
           @click="$emit('move', -1)"
         >
-          <Icon name="up" />
-        </button>
-        <button
+          <template #icon><Icon name="up" /></template>
+        </TButton>
+        <TButton
           type="button"
-          class="icon-button"
-          :disabled="index === total - 1"
+          theme="default"
+          variant="text"
+          shape="square"
+          :disabled="disabled || index === total - 1"
           :aria-label="`下移第 ${index + 1} 题`"
           @click="$emit('move', 1)"
         >
-          <Icon name="down" />
-        </button>
-        <button
+          <template #icon><Icon name="down" /></template>
+        </TButton>
+        <TButton
           type="button"
-          class="icon-button"
-          :disabled="total >= 100"
+          theme="default"
+          variant="text"
+          shape="square"
+          :disabled="disabled || total >= 100"
           :aria-label="`复制第 ${index + 1} 题`"
           @click="$emit('duplicate')"
         >
-          <Icon name="copy" />
-        </button>
-        <button
+          <template #icon><Icon name="copy" /></template>
+        </TButton>
+        <TButton
           type="button"
-          class="icon-button danger-text"
+          theme="danger"
+          variant="text"
+          shape="square"
           style="margin-left: 8px"
+          :disabled="disabled"
           :aria-label="`删除第 ${index + 1} 题`"
           @click="$emit('remove')"
         >
-          <Icon name="trash" />
-        </button>
+          <template #icon><Icon name="trash" /></template>
+        </TButton>
       </div>
       <div class="field">
         <div class="field-head">
@@ -443,15 +460,17 @@ function commitNumeric(field: NumericField, event: Event) {
         />
       </div>
       <div class="form-stack">
-        <button
+        <TButton
           v-if="!descriptionOpen || !question.description"
           type="button"
-          class="text-button question-desc-toggle"
+          theme="default"
+          variant="text"
+          class="question-desc-toggle"
           :disabled="disabled"
           @click="toggleDescription"
         >
           {{ descriptionOpen ? '收起题目补充说明' : '＋ 添加题目补充说明（可选）' }}
-        </button>
+        </TButton>
         <div v-if="descriptionOpen" class="field question-desc-box">
           <div class="field-head">
             <label :for="`question-desc-${question.id}`">题目补充说明（可选，最多 1000 字）</label>
@@ -508,26 +527,37 @@ function commitNumeric(field: NumericField, event: Event) {
             class="option-marker"
             :class="{ square: question.type === 'multiple_choice' }"
           ></span>
-          <label class="sr-only" :for="option.id">选项 {{ optionIndex + 1 }}</label>
-          <input :id="option.id" v-model="option.label" :placeholder="`选项 ${optionIndex + 1}`" />
-          <button
+          <label class="grow">
+            <span class="sr-only">选项 {{ optionIndex + 1 }}</span>
+            <TInput
+              v-model="option.label"
+              :placeholder="`选项 ${optionIndex + 1}`"
+              :disabled="disabled"
+            />
+          </label>
+          <TButton
             type="button"
-            class="icon-button danger-text"
+            theme="danger"
+            variant="text"
+            shape="square"
+            :disabled="disabled"
             :aria-label="`删除选项 ${optionIndex + 1}`"
             @click="removeOption(optionIndex)"
           >
-            <Icon name="close" />
-          </button>
+            <template #icon><Icon name="close" /></template>
+          </TButton>
         </div>
-        <button
+        <TButton
           type="button"
-          class="text-button accent"
-          :disabled="question.options.length >= 50"
+          theme="default"
+          variant="text"
+          class="accent"
+          :disabled="disabled || question.options.length >= 50"
           @click="addOption"
         >
-          <Icon name="plus" />
+          <template #icon><Icon name="plus" /></template>
           添加选项
-        </button>
+        </TButton>
       </div>
       <div v-if="question.type === 'multiple_choice'" class="field-row">
         <label class="field">
@@ -599,10 +629,9 @@ function commitNumeric(field: NumericField, event: Event) {
             />
           </label>
         </div>
-        <label class="check-label">
-          <input v-model="question.integer" type="checkbox" />
+        <TCheckbox v-model="question.integer" class="check-label" :disabled="disabled">
           只接受整数
-        </label>
+        </TCheckbox>
       </template>
       <template v-if="question.type === 'rating'">
         <div class="field-row">
@@ -636,11 +665,11 @@ function commitNumeric(field: NumericField, event: Event) {
         <div class="field-row">
           <label class="field">
             最低分说明
-            <input v-model="question.min_label" placeholder="可选" />
+            <TInput v-model="question.min_label" placeholder="可选" :disabled="disabled" />
           </label>
           <label class="field">
             最高分说明
-            <input v-model="question.max_label" placeholder="可选" />
+            <TInput v-model="question.max_label" placeholder="可选" :disabled="disabled" />
           </label>
         </div>
       </template>
@@ -648,15 +677,17 @@ function commitNumeric(field: NumericField, event: Event) {
         <div class="matrix-editor">
           <div class="matrix-presets">
             <span class="hint">一键量表预设：</span>
-            <button
+            <TButton
               v-for="preset in MATRIX_SCALE_PRESETS"
               :key="preset.id"
               type="button"
-              class="matrix-preset-btn"
+              theme="default"
+              variant="outline"
+              :disabled="disabled"
               @click="applyMatrixPreset(preset)"
             >
               {{ preset.label }}
-            </button>
+            </TButton>
           </div>
           <div class="matrix-section">
             <div class="matrix-section-head">
@@ -665,52 +696,60 @@ function commitNumeric(field: NumericField, event: Event) {
             </div>
             <div v-for="(row, rowIndex) in question.rows" :key="row.id" class="matrix-row-item">
               <span class="matrix-row-code mono">R{{ rowIndex + 1 }}</span>
-              <label class="sr-only" :for="`matrix-row-${row.id}`">
-                子问题行 {{ rowIndex + 1 }}
+              <label class="grow">
+                <span class="sr-only">子问题行 {{ rowIndex + 1 }}</span>
+                <TInput
+                  v-model="row.label"
+                  maxlength="500"
+                  :placeholder="`输入子问题 ${rowIndex + 1}`"
+                  :disabled="disabled"
+                />
               </label>
-              <input
-                :id="`matrix-row-${row.id}`"
-                v-model="row.label"
-                maxlength="500"
-                :placeholder="`输入子问题 ${rowIndex + 1}`"
-              />
-              <button
+              <TButton
                 type="button"
-                class="icon-button"
-                :disabled="rowIndex === 0"
+                theme="default"
+                variant="text"
+                shape="square"
+                :disabled="disabled || rowIndex === 0"
                 :aria-label="`上移子问题 ${rowIndex + 1}`"
                 @click="moveMatrixRow(rowIndex, -1)"
               >
-                <Icon name="up" />
-              </button>
-              <button
+                <template #icon><Icon name="up" /></template>
+              </TButton>
+              <TButton
                 type="button"
-                class="icon-button"
-                :disabled="rowIndex === question.rows.length - 1"
+                theme="default"
+                variant="text"
+                shape="square"
+                :disabled="disabled || rowIndex === question.rows.length - 1"
                 :aria-label="`下移子问题 ${rowIndex + 1}`"
                 @click="moveMatrixRow(rowIndex, 1)"
               >
-                <Icon name="down" />
-              </button>
-              <button
+                <template #icon><Icon name="down" /></template>
+              </TButton>
+              <TButton
                 type="button"
-                class="icon-button danger-text"
-                :disabled="question.rows.length <= 1"
+                theme="danger"
+                variant="text"
+                shape="square"
+                :disabled="disabled || question.rows.length <= 1"
                 :aria-label="`删除子问题 ${rowIndex + 1}`"
                 @click="removeMatrixRow(rowIndex)"
               >
-                <Icon name="close" />
-              </button>
+                <template #icon><Icon name="close" /></template>
+              </TButton>
             </div>
-            <button
+            <TButton
               type="button"
-              class="text-button accent"
-              :disabled="question.rows.length >= MAX_MATRIX_ROWS"
+              theme="default"
+              variant="text"
+              class="accent"
+              :disabled="disabled || question.rows.length >= MAX_MATRIX_ROWS"
               @click="addMatrixRow"
             >
-              <Icon name="plus" />
+              <template #icon><Icon name="plus" /></template>
               添加子问题行
-            </button>
+            </TButton>
           </div>
           <div class="matrix-section">
             <div class="matrix-section-head">
@@ -725,15 +764,15 @@ function commitNumeric(field: NumericField, event: Event) {
               class="matrix-col-item"
             >
               <span class="matrix-row-code mono">C{{ colIndex + 1 }}</span>
-              <label class="sr-only" :for="`matrix-col-${column.id}`">
-                量表列 {{ colIndex + 1 }} 标签
+              <label class="grow">
+                <span class="sr-only">量表列 {{ colIndex + 1 }} 标签</span>
+                <TInput
+                  v-model="column.label"
+                  maxlength="200"
+                  :placeholder="`等级 ${colIndex + 1}`"
+                  :disabled="disabled"
+                />
               </label>
-              <input
-                :id="`matrix-col-${column.id}`"
-                v-model="column.label"
-                maxlength="200"
-                :placeholder="`等级 ${colIndex + 1}`"
-              />
               <label class="matrix-score-wrap" :for="`matrix-score-${column.id}`">
                 <span class="hint">分值</span>
                 <input
@@ -749,43 +788,51 @@ function commitNumeric(field: NumericField, event: Event) {
                   @blur="commitColumnScore(column, $event)"
                 />
               </label>
-              <button
+              <TButton
                 type="button"
-                class="icon-button"
-                :disabled="colIndex === 0"
+                theme="default"
+                variant="text"
+                shape="square"
+                :disabled="disabled || colIndex === 0"
                 :aria-label="`前移量表列 ${colIndex + 1}`"
                 @click="moveMatrixColumn(colIndex, -1)"
               >
-                <Icon name="up" />
-              </button>
-              <button
+                <template #icon><Icon name="up" /></template>
+              </TButton>
+              <TButton
                 type="button"
-                class="icon-button"
-                :disabled="colIndex === question.columns.length - 1"
+                theme="default"
+                variant="text"
+                shape="square"
+                :disabled="disabled || colIndex === question.columns.length - 1"
                 :aria-label="`后移量表列 ${colIndex + 1}`"
                 @click="moveMatrixColumn(colIndex, 1)"
               >
-                <Icon name="down" />
-              </button>
-              <button
+                <template #icon><Icon name="down" /></template>
+              </TButton>
+              <TButton
                 type="button"
-                class="icon-button danger-text"
-                :disabled="question.columns.length <= 2"
+                theme="danger"
+                variant="text"
+                shape="square"
+                :disabled="disabled || question.columns.length <= 2"
                 :aria-label="`删除量表列 ${colIndex + 1}`"
                 @click="removeMatrixColumn(colIndex)"
               >
-                <Icon name="close" />
-              </button>
+                <template #icon><Icon name="close" /></template>
+              </TButton>
             </div>
-            <button
+            <TButton
               type="button"
-              class="text-button accent"
-              :disabled="question.columns.length >= MAX_MATRIX_COLUMNS"
+              theme="default"
+              variant="text"
+              class="accent"
+              :disabled="disabled || question.columns.length >= MAX_MATRIX_COLUMNS"
               @click="addMatrixColumn"
             >
-              <Icon name="plus" />
+              <template #icon><Icon name="plus" /></template>
               添加量表列
-            </button>
+            </TButton>
             <p class="hint">
               支持整数分值（含 0 与负数，范围 -{{ MAX_MATRIX_SCORE }} 至
               {{ MAX_MATRIX_SCORE }}），可在规则中通过
@@ -801,11 +848,40 @@ function commitNumeric(field: NumericField, event: Event) {
         <span class="hint">
           {{ hasRule ? '此题已配置条件规则' : '可以按前面的回答设置显示与必填' }}
         </span>
-        <button type="button" class="text-button" @click="$emit('rule')">
-          <Icon name="grid" />
+        <TButton
+          type="button"
+          theme="default"
+          variant="text"
+          class="rule-button"
+          :disabled="disabled"
+          @click="$emit('rule')"
+        >
+          <template #icon><Icon name="grid" /></template>
           {{ hasRule ? '编辑规则' : '设置规则' }}
-        </button>
+        </TButton>
       </div>
     </fieldset>
   </article>
 </template>
+
+<style scoped>
+.question-toolbar .type-select {
+  flex: 0 0 140px;
+  width: 140px;
+}
+.question-desc-toggle {
+  color: var(--text-secondary);
+}
+.question-desc-toggle:hover {
+  color: var(--accent);
+}
+.option-editor .accent,
+.matrix-section .accent {
+  color: var(--accent);
+}
+.question-logic-footer .rule-button,
+.question-logic-footer .rule-button:hover {
+  color: var(--indigo);
+  font-weight: 600;
+}
+</style>

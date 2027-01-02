@@ -4,6 +4,7 @@
 <!-- 原生对话框管理焦点，关闭时交还给触发控件。 -->
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref } from 'vue'
+import { Button as TButton } from 'tdesign-vue-next'
 import Icon from './Icon.vue'
 const props = withDefaults(
   defineProps<{ title: string; dismissible?: boolean; wide?: boolean }>(),
@@ -11,6 +12,7 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
+let returnFocus: HTMLElement | null = null
 function close() {
   if (props.dismissible) emit('close')
 }
@@ -26,8 +28,19 @@ function outside(event: MouseEvent) {
   )
     close()
 }
-onMounted(() => dialog.value?.showModal())
-onBeforeUnmount(() => dialog.value?.close())
+onMounted(() => {
+  const active = document.activeElement
+  returnFocus = active instanceof HTMLElement && active !== document.body ? active : null
+  const element = dialog.value
+  if (element && !element.open) element.showModal()
+})
+onBeforeUnmount(() => {
+  const element = dialog.value
+  if (element?.open) element.close()
+  const target = returnFocus
+  returnFocus = null
+  if (target && target.isConnected) target.focus()
+})
 </script>
 <template>
   <dialog
@@ -40,15 +53,17 @@ onBeforeUnmount(() => dialog.value?.close())
   >
     <div class="dialog-header">
       <h2>{{ title }}</h2>
-      <button
+      <TButton
         v-if="dismissible"
+        theme="default"
+        variant="text"
+        shape="square"
         type="button"
-        class="icon-button"
         aria-label="关闭对话框"
         @click="close"
       >
         <Icon name="close" />
-      </button>
+      </TButton>
     </div>
     <div class="dialog-body"><slot /></div>
     <footer v-if="$slots.footer" class="dialog-footer"><slot name="footer" /></footer>

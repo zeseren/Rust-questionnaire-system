@@ -4,6 +4,7 @@
 <!-- 预览和填写共用同一会话；只有显式确认才交付当前有效答案。 -->
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { Button as TButton } from 'tdesign-vue-next'
 import { FlowInputs, replayEvents } from '../flow-inputs'
 import { LogicError } from '../logic'
 import type { Answer, FlowEvent, FlowSnapshot, Question, SurveyDocument } from '../types'
@@ -328,73 +329,82 @@ defineExpose({
             <dt>{{ snapshot.rendered_titles[question.id] ?? question.title }}</dt>
             <dd>
               <span>{{ answerLabel(question) }}</span>
-              <button
+              <TButton
                 type="button"
-                class="text-button accent"
+                theme="default"
+                variant="text"
                 :disabled="disabled"
                 @click="focusQuestion(question.id)"
               >
                 修改
-              </button>
+              </TButton>
             </dd>
           </template>
         </dl>
       </section>
       <div v-if="!hideFooter" class="fill-footer actions between">
         <div class="actions fill-footer-left">
-          <button
+          <TButton
             v-if="!plain && snapshot.history.length > 1"
             type="button"
-            class="button"
+            theme="default"
+            variant="outline"
+            size="large"
             :disabled="disabled"
             @click="navigate('previous')"
           >
             上一步
-          </button>
-          <button
+          </TButton>
+          <TButton
             type="button"
-            class="text-button danger-text"
+            theme="danger"
+            variant="text"
             :disabled="disabled"
             @click="confirmReset"
           >
             {{ preview ? '重新预览' : '清空重填' }}
-          </button>
+          </TButton>
           <span v-if="plain" class="hint">
             已回答 {{ answeredCount }} / {{ document.questions.length }} 题 ·
             标注“必填”的题目必须回答
           </span>
         </div>
         <div class="actions fill-footer-right">
-          <button
+          <TButton
             v-if="plain && preview"
             type="button"
-            class="button"
+            theme="default"
+            variant="outline"
+            size="large"
             :disabled="disabled || submitDisabled"
             @click="confirm"
           >
             检查填写结果
-          </button>
-          <button
+          </TButton>
+          <TButton
             v-else-if="plain"
             type="submit"
-            class="button button-primary"
+            theme="primary"
+            size="large"
             :disabled="disabled || submitDisabled"
           >
             提交答卷
-          </button>
-          <button
+          </TButton>
+          <TButton
             v-else-if="!snapshot.outcome"
             type="button"
-            class="button button-primary"
+            theme="primary"
+            size="large"
             :disabled="disabled"
             @click="navigate('next')"
           >
             下一步
-          </button>
-          <button
+          </TButton>
+          <TButton
             v-else
             type="button"
-            class="button button-primary"
+            theme="primary"
+            size="large"
             :disabled="disabled || submitDisabled"
             @click="confirm"
           >
@@ -405,7 +415,7 @@ defineExpose({
                   ? '确认提交（筛选结束）'
                   : '确认提交答卷'
             }}
-          </button>
+          </TButton>
         </div>
       </div>
     </template>

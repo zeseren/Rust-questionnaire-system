@@ -3,6 +3,7 @@
 <!-- [主提交通道在哪] 本组件不提交，唯一主提交在页面底部固定栏右侧。 -->
 <!-- 同一题型组件用于预览和填写，文本始终通过 Vue 转义展示。 -->
 <script setup lang="ts">
+import { Button as TButton } from 'tdesign-vue-next'
 import type { Question, SurveyDocument } from '../types'
 import { isAnswered, isMatrixAnswer } from '../answers'
 import type { Inputs, InputValue, MatrixAnswer } from '../answers'
@@ -302,14 +303,17 @@ function clearMatrixRow(question: Question, rowId: string) {
           </div>
         </div>
       </template>
-      <button
+      <TButton
         v-if="!question.required && isAnswered(values[question.id])"
         type="button"
-        class="text-button danger-text mt"
+        theme="danger"
+        variant="text"
+        class="mt"
+        :disabled="disabled"
         @click="change(question, null)"
       >
         清除此题回答
-      </button>
+      </TButton>
       <p v-if="errors[question.id]" :id="`error-${question.id}`" class="field-error" role="alert">
         {{ errors[question.id] }}
       </p>

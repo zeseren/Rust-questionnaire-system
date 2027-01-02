@@ -37,7 +37,7 @@ const GLOBAL_KEYS = [
 /** @typedef {{ tagName: string; attributes: Map<string, string>; href: string; download: string; clicks: number; click: () => void; setAttribute: (name: string, value: string) => void; remove: () => void }} ElementStub */
 /** @typedef {{ addEventListener: (type: string, listener: (event: Event) => void) => void; removeEventListener: (type: string, listener: (event: Event) => void) => void; dispatchEvent: (event: Event) => boolean }} EventTargetStub */
 /** @typedef {{ getPropertyValue: (property: string) => string }} ComputedStyleStub */
-/** @typedef {EventTargetStub & { title: string; visibilityState: DocumentVisibilityState; documentElement: { dataset: Record<string, string>; style: Record<string, string> }; querySelector: (selector: string) => MetaStub | null; createElement: (tagName: string) => ElementStub }} DocumentStub */
+/** @typedef {EventTargetStub & { title: string; visibilityState: DocumentVisibilityState; documentElement: { dataset: Record<string, string>; style: Record<string, string>; setAttribute: (name: string, value: string) => void; getAttribute: (name: string) => string | null }; querySelector: (selector: string) => MetaStub | null; createElement: (tagName: string) => ElementStub }} DocumentStub */
 /** @typedef {EventTargetStub & { document: DocumentStub; location: LocationStub; history: HistoryStub; localStorage: StorageStub; matchMedia: (query: string) => MediaQueryListStub; setTimeout: TimersStub['setTimeout']; clearTimeout: TimersStub['clearTimeout']; getComputedStyle: (element: unknown) => ComputedStyleStub; scrollTo: (options?: unknown) => void; fetch?: FetchStub; window?: WindowStub; self?: WindowStub }} WindowStub */
 /** @typedef {{ created: string[]; revoked: string[]; blobs: Blob[] }} ObjectUrlsStub */
 /** @typedef {{ window: WindowStub; document: DocumentStub; location: LocationStub; history: HistoryStub; localStorage: StorageStub; meta: MetaStub; anchors: ElementStub[]; timers: TimersStub; objectUrls: ObjectUrlsStub; failStorage: StorageFailure; fetch: FetchStub; setSystemDark: (value: boolean) => void; restore: () => void }} BrowserEnv */
@@ -272,12 +272,22 @@ export function installBrowserEnv(t, options = {}) {
 
   /** @type {ElementStub[]} */
   const anchors = []
+  const documentElementAttributes = new Map()
   /** @type {DocumentStub} */
   const document = {
     ...createEventTarget(),
     title: '',
     visibilityState: 'visible',
-    documentElement: { dataset: {}, style: {} },
+    documentElement: {
+      dataset: {},
+      style: {},
+      setAttribute(name, value) {
+        documentElementAttributes.set(String(name), String(value))
+      },
+      getAttribute(name) {
+        return documentElementAttributes.get(String(name)) ?? null
+      },
+    },
     querySelector(selector) {
       return selector === 'meta[name="theme-color"]' ? meta : null
     },

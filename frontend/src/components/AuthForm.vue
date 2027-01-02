@@ -4,6 +4,7 @@
 <!-- 密码只用于当前认证请求，失败时不写入日志或浏览器存储。 -->
 <script setup lang="ts">
 import { ref } from 'vue'
+import { Button as TButton, Input as TInput } from 'tdesign-vue-next'
 import { api, message } from '../api'
 import { passwordProblem, useAuth } from '../stores'
 import ErrorNotice from './ErrorNotice.vue'
@@ -19,7 +20,7 @@ const confirmation = ref('')
 const error = ref('')
 const busy = ref(false)
 const registered = ref(false)
-const visible = ref(false)
+const passwordInputKey = ref(0)
 async function submit() {
   if (busy.value) return
   error.value = ''
@@ -51,6 +52,7 @@ async function submit() {
     await auth.login(username.value, password.value)
     password.value = ''
     confirmation.value = ''
+    passwordInputKey.value += 1
     emit('success')
   } catch (reason) {
     error.value = message(reason)
@@ -64,6 +66,7 @@ function switchAccount() {
   error.value = ''
   password.value = ''
   confirmation.value = ''
+  passwordInputKey.value += 1
 }
 </script>
 <template>
@@ -72,47 +75,35 @@ function switchAccount() {
     <ErrorNotice :message="error" />
     <label class="field">
       用户名
-      <input
+      <TInput
         v-model="username"
         name="username"
         autocomplete="username"
-        autocapitalize="none"
-        spellcheck="false"
-        required
+        :spell-check="false"
         :disabled="busy || registered"
         placeholder="请输入用户名"
       />
     </label>
     <label class="field">
       密码
-      <span class="password-input">
-        <input
-          v-model="password"
-          name="password"
-          :type="visible ? 'text' : 'password'"
-          :autocomplete="mode === 'register' && !registered ? 'new-password' : 'current-password'"
-          required
-          :disabled="busy"
-          placeholder="请输入密码"
-        />
-        <button
-          class="text-button"
-          type="button"
-          :aria-pressed="visible"
-          @click="visible = !visible"
-        >
-          {{ visible ? '隐藏' : '显示' }}
-        </button>
-      </span>
+      <TInput
+        :key="`password-${mode}-${passwordInputKey}`"
+        v-model="password"
+        name="password"
+        type="password"
+        :autocomplete="mode === 'register' && !registered ? 'new-password' : 'current-password'"
+        :disabled="busy"
+        placeholder="请输入密码"
+      />
     </label>
     <label v-if="mode === 'register' && !registered" class="field">
       确认密码
-      <input
+      <TInput
+        :key="`confirmation-${mode}-${passwordInputKey}`"
         v-model="confirmation"
         name="confirmation"
         type="password"
         autocomplete="new-password"
-        required
         :disabled="busy"
         placeholder="再次输入密码"
       />
@@ -121,22 +112,20 @@ function switchAccount() {
       用户名支持字母、数字和下划线；密码至少 8 个字符。
     </p>
     <div class="actions" :class="registered ? 'between' : 'end'">
-      <button
+      <TButton
         v-if="registered"
+        theme="default"
+        variant="text"
+        class="danger-text"
         type="button"
-        class="text-button danger-text"
         :disabled="busy"
         @click="switchAccount"
       >
         更换账号重新注册
-      </button>
-      <button
-        class="button button-primary"
-        :class="{ 'button-block': !registered }"
-        :disabled="busy"
-      >
+      </TButton>
+      <TButton theme="primary" size="large" type="submit" :block="!registered" :disabled="busy">
         {{ busy ? '请稍候…' : mode === 'register' && !registered ? '创建账号并登录' : '登录' }}
-      </button>
+      </TButton>
     </div>
   </form>
 </template>

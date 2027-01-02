@@ -4,6 +4,13 @@
 <!-- 双题交叉列联分析：严格排除规则跳过样本，支持热力矩阵、分组均值对比与 Pearson 卡方独立性检验解读。 -->
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import {
+  Button as TButton,
+  RadioButton as TRadioButton,
+  RadioGroup as TRadioGroup,
+  Select as TSelect,
+  Tag as TTag,
+} from 'tdesign-vue-next'
 import { api, download, message, query } from '../api'
 import { questionNames } from '../format'
 import { useResource } from '../resource'
@@ -14,6 +21,7 @@ import Icon from './Icon.vue'
 import LoadingState from './LoadingState.vue'
 
 type MetricMode = 'row' | 'col' | 'total' | 'count'
+type Choice = { label: string; value: string; disabled?: boolean }
 
 const props = defineProps<{
   surveyId: string
@@ -32,6 +40,9 @@ const colSubId = ref('')
 const metricMode = ref<MetricMode>('row')
 const exporting = ref(false)
 const exportError = ref('')
+const selectPopupProps = {
+  overlayInnerStyle: { maxWidth: 'calc(100vw - 32px)' },
+}
 
 const modeOptions: { value: MetricMode; label: string }[] = [
   { value: 'row', label: '行占比' },
@@ -202,6 +213,74 @@ function questionOptionLabel(question: QuestionStatistics): string {
   const index = questionOrder.value.get(question.question_id)
   const prefix = index == null ? '' : `Q${index} · `
   return `${prefix}${question.title}（${questionNames[question.type]}）`
+}
+
+const rowOptions = computed<Choice[]>(() =>
+  rowCandidates.value.map((question) => {
+    const unavailable = question.question_id === colQuestionId.value && !canSelfCross(question)
+    return {
+      label: `${questionOptionLabel(question)}${unavailable ? '（已选为列题）' : ''}`,
+      value: question.question_id,
+      disabled: unavailable,
+    }
+  }),
+)
+
+const colOptions = computed<Choice[]>(() =>
+  colCandidates.value.map((question) => {
+    const unavailable = question.question_id === rowQuestionId.value && !canSelfCross(question)
+    return {
+      label: `${questionOptionLabel(question)}${unavailable ? '（已选为行题）' : ''}`,
+      value: question.question_id,
+      disabled: unavailable,
+    }
+  }),
+)
+
+const rowSubOptions = computed<Choice[]>(() =>
+  rowMatrixRows.value.map((sub) => {
+    const unavailable = sameMatrixQuestion.value && sub.row_id === colSubId.value
+    return {
+      label: `${sub.label}${unavailable ? '（已选为列子维度）' : ''}`,
+      value: sub.row_id,
+      disabled: unavailable,
+    }
+  }),
+)
+
+const colSubOptions = computed<Choice[]>(() =>
+  colMatrixRows.value.map((sub) => {
+    const unavailable = sameMatrixQuestion.value && sub.row_id === rowSubId.value
+    return {
+      label: `${sub.label}${unavailable ? '（已选为行子维度）' : ''}`,
+      value: sub.row_id,
+      disabled: unavailable,
+    }
+  }),
+)
+
+function setRowQuestionId(value: unknown) {
+  if (typeof value === 'string') rowQuestionId.value = value
+}
+
+function setColQuestionId(value: unknown) {
+  if (typeof value === 'string') colQuestionId.value = value
+}
+
+function setRowSubId(value: unknown) {
+  if (typeof value === 'string') rowSubId.value = value
+}
+
+function setColSubId(value: unknown) {
+  if (typeof value === 'string') colSubId.value = value
+}
+
+function isMetricMode(value: unknown): value is MetricMode {
+  return modeOptions.some((option) => option.value === value)
+}
+
+function setMetricMode(value: unknown) {
+  if (isMetricMode(value)) metricMode.value = value
 }
 
 function formatPercent(value: number | null): string {
@@ -391,15 +470,16 @@ defineExpose({ refresh: crossTab.refresh })
         <p class="hint">继承当前版本、时间区间、渠道与最短耗时废卷过滤；仅基于有效完成答卷计算。</p>
       </div>
       <div class="actions">
-        <button
+        <TButton
           type="button"
-          class="button"
+          theme="default"
+          variant="outline"
           :disabled="!canQuery || !data || exporting || crossTab.loading.value"
           @click="exportCrossTabCsv"
         >
-          <Icon name="download" />
+          <template #icon><Icon name="download" /></template>
           {{ exporting ? '正在导出…' : '导出交叉表 CSV' }}
-        </button>
+        </TButton>
       </div>
     </div>
 
@@ -419,80 +499,54 @@ defineExpose({ refresh: crossTab.refresh })
         <div class="crosstab-axis-group">
           <label class="field crosstab-select-field">
             自变量（行题 · 分组维度）
-            <select v-model="rowQuestionId">
-              <option
-                v-for="question in rowCandidates"
-                :key="question.question_id"
-                :value="question.question_id"
-                :disabled="question.question_id === colQuestionId && !canSelfCross(question)"
-              >
-                {{ questionOptionLabel(question)
-                }}{{
-                  question.question_id === colQuestionId && !canSelfCross(question)
-                    ? '（已选为列题）'
-                    : ''
-                }}
-              </option>
-            </select>
+            <TSelect
+              :model-value="rowQuestionId"
+              :options="rowOptions"
+              :popup-props="selectPopupProps"
+              @change="setRowQuestionId"
+            />
           </label>
           <label v-if="rowMatrixRows.length" class="field crosstab-sub-field">
             矩阵行题子维度
-            <select v-model="rowSubId">
-              <option
-                v-for="sub in rowMatrixRows"
-                :key="sub.row_id"
-                :value="sub.row_id"
-                :disabled="sameMatrixQuestion && sub.row_id === colSubId"
-              >
-                {{ sub.label
-                }}{{ sameMatrixQuestion && sub.row_id === colSubId ? '（已选为列子维度）' : '' }}
-              </option>
-            </select>
+            <TSelect
+              :model-value="rowSubId"
+              :options="rowSubOptions"
+              :popup-props="selectPopupProps"
+              @change="setRowSubId"
+            />
           </label>
         </div>
 
-        <button
+        <TButton
           type="button"
-          class="button crosstab-swap-btn"
+          theme="default"
+          variant="outline"
+          class="crosstab-swap-btn"
           :disabled="!canSwap"
           title="互换自变量与因变量"
           @click="swapQuestions"
         >
           互换行列
-        </button>
+        </TButton>
 
         <div class="crosstab-axis-group">
           <label class="field crosstab-select-field">
             因变量（列题 · 观测维度）
-            <select v-model="colQuestionId">
-              <option
-                v-for="question in colCandidates"
-                :key="question.question_id"
-                :value="question.question_id"
-                :disabled="question.question_id === rowQuestionId && !canSelfCross(question)"
-              >
-                {{ questionOptionLabel(question)
-                }}{{
-                  question.question_id === rowQuestionId && !canSelfCross(question)
-                    ? '（已选为行题）'
-                    : ''
-                }}
-              </option>
-            </select>
+            <TSelect
+              :model-value="colQuestionId"
+              :options="colOptions"
+              :popup-props="selectPopupProps"
+              @change="setColQuestionId"
+            />
           </label>
           <label v-if="colMatrixRows.length" class="field crosstab-sub-field">
             矩阵列题子维度
-            <select v-model="colSubId">
-              <option
-                v-for="sub in colMatrixRows"
-                :key="sub.row_id"
-                :value="sub.row_id"
-                :disabled="sameMatrixQuestion && sub.row_id === rowSubId"
-              >
-                {{ sub.label
-                }}{{ sameMatrixQuestion && sub.row_id === rowSubId ? '（已选为行子维度）' : '' }}
-              </option>
-            </select>
+            <TSelect
+              :model-value="colSubId"
+              :options="colSubOptions"
+              :popup-props="selectPopupProps"
+              @change="setColSubId"
+            />
           </label>
         </div>
       </div>
@@ -574,16 +628,20 @@ defineExpose({ refresh: crossTab.refresh })
             </div>
             <div class="crosstab-mode-bar">
               <div class="crosstab-mode-group" role="group" aria-label="单元格显示口径">
-                <button
-                  v-for="option in modeOptions"
-                  :key="option.value"
-                  type="button"
-                  class="tab"
-                  :aria-pressed="metricMode === option.value"
-                  @click="metricMode = option.value"
+                <TRadioGroup
+                  theme="button"
+                  variant="outline"
+                  :model-value="metricMode"
+                  @change="setMetricMode"
                 >
-                  {{ option.label }}
-                </button>
+                  <TRadioButton
+                    v-for="option in modeOptions"
+                    :key="option.value"
+                    :value="option.value"
+                  >
+                    {{ option.label }}
+                  </TRadioButton>
+                </TRadioGroup>
               </div>
               <div class="crosstab-heat-legend" aria-hidden="true">
                 <span>低</span>
@@ -666,22 +724,33 @@ defineExpose({ refresh: crossTab.refresh })
                 }}」的均值、样本标准差（SD）、中位数与极值范围。
               </p>
             </div>
-            <span v-if="!data.columns.length" class="metric-badge is-indigo">连续数值因变量</span>
+            <TTag
+              v-if="!data.columns.length"
+              class="metric-badge is-indigo"
+              theme="primary"
+              variant="light-outline"
+              size="small"
+            >
+              连续数值因变量
+            </TTag>
           </div>
           <div class="crosstab-mean-list">
             <div v-for="row in data.rows" :key="row.key" class="crosstab-mean-row">
               <div class="crosstab-mean-head">
-                <span class="crosstab-mean-label">
+                <div class="crosstab-mean-label">
                   {{ row.label }}
-                  <span
+                  <TTag
                     v-if="
                       meanScale.highest != null && row.numeric_summary?.mean === meanScale.highest
                     "
                     class="metric-badge is-jade"
+                    theme="success"
+                    variant="light-outline"
+                    size="small"
                   >
                     均值最高
-                  </span>
-                </span>
+                  </TTag>
+                </div>
                 <span class="crosstab-mean-value mono">
                   <template v-if="row.numeric_summary && row.numeric_summary.mean != null">
                     均值 {{ formatNumber(row.numeric_summary.mean) }}
@@ -723,9 +792,16 @@ defineExpose({ refresh: crossTab.refresh })
               <h3>Pearson 卡方独立性检验与效应量解读</h3>
               <p class="hint">检验行题与列题的分布是否存在统计显著关联。</p>
             </div>
-            <span v-if="chiSquareSummary" class="metric-badge" :class="chiSquareSummary.sig.tone">
+            <TTag
+              v-if="chiSquareSummary"
+              class="metric-badge"
+              :class="chiSquareSummary.sig.tone"
+              :theme="chiSquareSummary.sig.tone === 'is-jade' ? 'success' : 'default'"
+              variant="light-outline"
+              size="small"
+            >
               {{ chiSquareSummary.sig.stars }} · {{ chiSquareSummary.sig.label }}
-            </span>
+            </TTag>
           </div>
 
           <template v-if="chiSquareSummary">
@@ -801,3 +877,13 @@ defineExpose({ refresh: crossTab.refresh })
     </template>
   </section>
 </template>
+
+<style scoped>
+.crosstab-mode-group {
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+}
+</style>

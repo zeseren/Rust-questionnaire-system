@@ -4,6 +4,11 @@
 <!-- 当前草稿的试填只创建内存会话，修改配置后重建会话，不向服务端提交。 -->
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import {
+  Empty as TEmpty,
+  RadioButton as TRadioButton,
+  RadioGroup as TRadioGroup,
+} from 'tdesign-vue-next'
 import { documentDiagnostic } from '../editor-logic'
 import type { SurveyDocument } from '../types'
 import FlowDagGraph from './FlowDagGraph.vue'
@@ -44,6 +49,10 @@ function handleReset() {
 function handleSubmit() {
   feedback.value = '试填校验通过，未提交答卷。'
 }
+
+function setPreviewMode(value: string | number | boolean | undefined) {
+  mobile.value = value === 'mobile'
+}
 </script>
 <template>
   <section class="draft-preview">
@@ -52,14 +61,17 @@ function handleSubmit() {
         <h2>试填当前草稿</h2>
         <p class="hint">体验显隐、必填与跳转，回答只保留在此处。</p>
       </div>
-      <div class="view-control" role="group" aria-label="预览宽度">
-        <button type="button" class="button" :aria-pressed="!mobile" @click="mobile = false">
-          桌面
-        </button>
-        <button type="button" class="button" :aria-pressed="mobile" @click="mobile = true">
-          手机
-        </button>
-      </div>
+      <TRadioGroup
+        :model-value="mobile ? 'mobile' : 'desktop'"
+        variant="outline"
+        size="small"
+        name="preview-width"
+        aria-label="预览宽度"
+        @change="setPreviewMode"
+      >
+        <TRadioButton value="desktop">桌面</TRadioButton>
+        <TRadioButton value="mobile">手机</TRadioButton>
+      </TRadioGroup>
     </div>
     <p v-if="textPending" class="notice mb">文本规则尚未应用，当前试填使用上一次应用的规则。</p>
     <div class="preview-stage" :class="{ 'has-tracker': showTracker }">
@@ -79,10 +91,12 @@ function handleSubmit() {
           @change="handleChange"
           @reset="handleReset"
         />
-        <div v-else class="empty-state">
-          <h3>还没有题目</h3>
-          <p>在题目设计中添加问题，即可在此试填。</p>
-        </div>
+        <TEmpty
+          v-else
+          class="panel"
+          title="还没有题目"
+          description="在题目设计中添加问题，即可在此试填。"
+        />
         <p v-if="feedback" class="notice mt" role="status">{{ feedback }}</p>
       </div>
       <aside

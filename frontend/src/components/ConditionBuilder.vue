@@ -3,7 +3,8 @@
 <!-- [主提交通道在哪] 条件编辑不设主按钮，修改即时写回规则模型；最终保存与发布由编辑器顶部固定栏完成。 -->
 <!-- 常用条件使用题目和选项名称，切换高级编辑不会重建或丢弃原表达式。 -->
 <script setup lang="ts">
-import { computed, inject, ref, useId } from 'vue'
+import { computed, inject, ref } from 'vue'
+import { Button as TButton, Select as TSelect } from 'tdesign-vue-next'
 import type { ComputedVariable, Question } from '../types'
 import {
   changeConditionOperator,
@@ -13,7 +14,6 @@ import {
   isMatrixRowOperator,
   isMatrixScoreOperator,
   readConditionGroup,
-  selectValue,
 } from '../condition-builder'
 import type { ConditionGroup, SimpleCondition } from '../condition-builder'
 import { editorDisabledKey } from '../editor-context'
@@ -24,13 +24,18 @@ import Icon from './Icon.vue'
 const expression = defineModel<unknown>({ required: true })
 const props = defineProps<{ questions: Question[]; variables: ComputedVariable[] }>()
 const advanced = ref(false)
-const id = useId()
 const locked = inject(editorDisabledKey, ref(false))
 const modes = ['always', 'never', 'all', 'any'] as const
 function isMode(value: string): value is ConditionGroup['mode'] {
   return modes.some((mode) => mode === value)
 }
 const group = computed(() => readConditionGroup(expression.value))
+const modeOptions = computed(() => [
+  { value: 'always', label: '始终成立' },
+  { value: 'never', label: '始终不成立' },
+  { value: 'all', label: '满足以下全部条件', disabled: !props.questions.length },
+  { value: 'any', label: '满足以下任一条件', disabled: !props.questions.length },
+])
 const questionOptions = computed(() =>
   props.questions.map((question, index) => ({
     value: question.id,
@@ -83,12 +88,10 @@ function selectQuestion(index: number, questionId: string) {
 function defaultCondition(): SimpleCondition {
   return { questionId: props.questions[0]?.id ?? '', operator: 'answered', value: '' }
 }
-function setMode(event: Event) {
-  if (!(event.currentTarget instanceof HTMLSelectElement)) return
-  const mode = event.currentTarget.value
-  if (!isMode(mode)) return
+function setMode(value: unknown) {
+  if (typeof value !== 'string' || !isMode(value)) return
   expression.value = groupExpression({
-    mode,
+    mode: value,
     conditions: group.value?.conditions.length ? group.value.conditions : [defaultCondition()],
   })
 }
@@ -101,7 +104,13 @@ function edit(index: number, change: Partial<SimpleCondition>) {
     ),
   })
 }
-function operator(index: number, value: string) {
+function operatorOptions(condition: SimpleCondition) {
+  const candidates = conditionOperators(questionOf(condition))
+  if (candidates.some((item) => item.value === condition.operator)) return candidates
+  return [{ value: condition.operator, label: '比较方式不可用', disabled: true }, ...candidates]
+}
+function operator(index: number, value: unknown) {
+  if (typeof value !== 'string') return
   const condition = group.value?.conditions[index]
   if (!condition) return
   const candidates = conditionOperators(questionOf(condition))
@@ -128,16 +137,18 @@ function remove(index: number) {
   <div class="condition-builder">
     <div class="actions between">
       <span class="hint">{{ !group ? '此条件使用变量或嵌套计算' : '按回答设置条件' }}</span>
-      <button
+      <TButton
         v-if="group"
         type="button"
-        class="text-button accent"
+        theme="default"
+        variant="text"
+        class="accent-action"
         :aria-pressed="advanced"
         :disabled="locked"
         @click="advanced = !advanced"
       >
         {{ advanced ? '返回简洁条件' : '高级表达式' }}
-      </button>
+      </TButton>
     </div>
     <ExpressionEditor
       v-if="advanced || !group"
@@ -148,12 +159,13 @@ function remove(index: number) {
     <template v-else>
       <label class="condition-mode">
         条件成立方式
-        <select :value="group.mode" :disabled="locked" @change="setMode">
-          <option value="always">始终成立</option>
-          <option value="never">始终不成立</option>
-          <option value="all" :disabled="!questions.length">满足以下全部条件</option>
-          <option value="any" :disabled="!questions.length">满足以下任一条件</option>
-        </select>
+        <TSelect
+          class="mode-select"
+          :model-value="group.mode"
+          :options="modeOptions"
+          :disabled="locked"
+          @update:model-value="setMode"
+        />
       </label>
       <template v-if="group.mode === 'all' || group.mode === 'any'">
         <div v-for="(condition, index) in group.conditions" :key="index" class="condition-row">
@@ -181,34 +193,13 @@ function remove(index: number) {
               :disabled="locked"
               @update:model-value="edit(index, { rowId: $event })"
             />
-            <label class="sr-only" :for="`operator-${id}-${index}`">
-              条件 {{ index + 1 }} 的比较方式
-            </label>
-            <select
-              :id="`operator-${id}-${index}`"
-              :value="condition.operator"
+            <TSelect
+              :model-value="condition.operator"
+              :options="operatorOptions(condition)"
+              :aria-label="`条件 ${index + 1} 的比较方式`"
               :disabled="locked"
-              @change="operator(index, selectValue($event))"
-            >
-              <option
-                v-if="
-                  !conditionOperators(questionOf(condition)).some(
-                    (item) => item.value === condition.operator,
-                  )
-                "
-                :value="condition.operator"
-                disabled
-              >
-                比较方式不可用
-              </option>
-              <option
-                v-for="item in conditionOperators(questionOf(condition))"
-                :key="item.value"
-                :value="item.value"
-              >
-                {{ item.label }}
-              </option>
-            </select>
+              @update:model-value="operator(index, $event)"
+            />
             <SearchSelect
               v-if="needsOptionChoice(condition)"
               :model-value="condition.value"
@@ -228,6 +219,7 @@ function remove(index: number) {
             />
             <input
               v-else-if="needsTextOrNumberInput(condition)"
+              class="condition-value"
               :value="condition.value"
               :aria-label="`条件 ${index + 1} 的比较值`"
               :inputmode="
@@ -244,25 +236,30 @@ function remove(index: number) {
               @input="edit(index, { value: inputValue($event) })"
             />
           </div>
-          <button
+          <TButton
             type="button"
-            class="icon-button danger-text"
+            theme="default"
+            variant="text"
+            shape="square"
+            class="danger-text condition-remove"
             :disabled="locked || group.conditions.length <= 1"
             :aria-label="`删除条件 ${index + 1}`"
             @click="remove(index)"
           >
-            <Icon name="close" />
-          </button>
+            <template #icon><Icon name="close" /></template>
+          </TButton>
         </div>
-        <button
+        <TButton
           type="button"
-          class="text-button accent"
+          theme="default"
+          variant="text"
+          class="accent-action"
           :disabled="locked || !questions.length || group.conditions.length >= 64"
           @click="add"
         >
-          <Icon name="plus" />
+          <template #icon><Icon name="plus" /></template>
           添加条件
-        </button>
+        </TButton>
       </template>
       <p v-else class="hint">
         {{
@@ -274,3 +271,22 @@ function remove(index: number) {
     </template>
   </div>
 </template>
+
+<style scoped>
+.condition-builder .accent-action:not(:disabled) {
+  color: var(--accent);
+}
+.condition-builder .accent-action:hover:not(:disabled),
+.condition-builder .accent-action:focus-visible:not(:disabled) {
+  color: var(--accent);
+}
+.mode-select {
+  width: auto;
+  min-width: 200px;
+  max-width: 100%;
+}
+.condition-value {
+  width: 100%;
+  min-width: 0;
+}
+</style>

@@ -1,0 +1,181 @@
+/* 二维码与纸墨海报分享弹窗：海报预览、渠道预设与口令附注布局（QrShareModal 专用并自加载）。 */
+.qr-share-layout {
+  display: grid;
+  grid-template-columns: minmax(250px, 300px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.qr-poster-stage {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+.qr-poster-card {
+  width: 100%;
+  max-width: 300px;
+  min-width: 0;
+  padding: 10px;
+  background: #f5f2eb;
+  background-image:
+    linear-gradient(to right, rgba(135, 129, 119, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(135, 129, 119, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+  border: 1.5px solid #181715;
+  color: #181715;
+  box-shadow: var(--shadow-card);
+}
+.qr-poster-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+  padding: 18px 16px 16px;
+  border: 1px solid #cbc4b5;
+  text-align: center;
+}
+.qr-poster-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: #c84b31;
+  padding-bottom: 8px;
+  width: 100%;
+  border-bottom: 1px solid #e2ddd2;
+}
+.qr-poster-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #181715;
+  overflow-wrap: anywhere;
+}
+.qr-poster-channel {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 9px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #294c7a;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: #e7eef7;
+  border: 1px solid #b9cde6;
+  border-radius: var(--radius-xs);
+}
+.qr-code-frame {
+  flex: none;
+  padding: 6px;
+  background: #fdfcfa;
+  border: 1px solid #cbc4b5;
+}
+.qr-code-svg {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+}
+.qr-error-box {
+  padding: 16px 12px;
+  font-size: 12px;
+  color: var(--rose);
+  background: var(--rose-soft);
+  border-radius: var(--radius-sm);
+}
+.qr-poster-meta {
+  flex: none;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #57534d;
+  overflow-wrap: anywhere;
+}
+.qr-poster-meta p {
+  min-width: 0;
+}
+.qr-poster-meta .is-accent {
+  color: #c84b31;
+  font-weight: 600;
+}
+.qr-poster-foot {
+  flex: none;
+  width: 100%;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid #e2ddd2;
+  font-size: 11px;
+  font-weight: 600;
+  color: #181715;
+}
+.qr-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+/* 渠道预设基于 TDesign CheckTag，保持原胶囊尺寸与选中态。 */
+.qr-preset-chips .qr-preset-chip {
+  height: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+}
+.qr-preset-chips .qr-preset-chip:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.qr-preset-chips .qr-preset-chip[aria-pressed='true'] {
+  color: var(--indigo);
+  background: var(--indigo-soft);
+  border-color: var(--indigo-border);
+  font-weight: 600;
+}
+.qr-access-option {
+  padding: 12px 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.qr-access-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.qr-access-head .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--indigo);
+}
+.qr-modal-footer {
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .qr-share-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (forced-colors: active) {
+  .qr-preset-chips .qr-preset-chip[aria-pressed='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

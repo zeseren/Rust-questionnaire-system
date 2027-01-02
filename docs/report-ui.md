@@ -100,7 +100,7 @@ ReportsView（/surveys/:id/reports）
 
 - 元数据资源 `metadata` 并行调用 `GET /api/surveys/{id}` 与分页拉取全部版本 `GET /api/surveys/{id}/versions`（`page_size=100`，按 `total` 循环）。
 - `selection` 保存已应用的 `version_id`、`from`、`to`、`channel`、`min_duration_seconds`，为统计、交叉分析与逐题接口共用；`appliedOutcome` 仅附加到答卷明细与 CSV 导出。页面注释与提示明确说明答卷状态不改变统计概览漏斗。
-- 筛选表单（`报告筛选`）字段：发布版本（列出历史版本并标注当前）、开始时间（含）与结束时间（不含）的 `datetime-local` 输入、分发渠道（全部渠道 / `DIRECT_CHANNEL = '__direct__'` 直接访问 / 已观测具名渠道）、废卷过滤最短耗时（不过滤 / `< 5s` / `< 15s` / `< 30s` / 自定义秒数）、答卷状态（全部 / `complete` / `screen_out`）。
+- 筛选表单（`报告筛选`）字段：发布版本（列出历史版本并标注当前）、开始时间（含）与结束时间（不含）的北京时间输入（窄屏原生 `datetime-local`，桌面 `TDatePicker`）、分发渠道（全部渠道 / `DIRECT_CHANNEL = '__direct__'` 直接访问 / 已观测具名渠道）、废卷过滤最短耗时（不过滤 / `< 5s` / `< 15s` / `< 30s` / 自定义秒数）、答卷状态（全部 / `complete` / `screen_out`）。
 - `apply()` 使用 `toTimestamp` 将本地输入转成 `+08:00` 时间戳；校验结束时间晚于开始时间；自定义阈值校验为 1–86400 的整数秒；提交后将 `page` 重置为 1，仅当筛选值变化时替换 `selection`，并更新 `appliedOutcome`。
 - `resetFilters()` 清空时间、渠道、状态与耗时条件，恢复当前版本并立即应用；`clearDurationFilter()` 仅清除耗时预设并应用。
 - 元数据加载完成后，`watch(metadata.data)` 将版本重置为 `survey.current_version_id` 并清空其他筛选；切换版本时 `knownChannels` 清空。

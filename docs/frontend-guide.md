@@ -21,9 +21,9 @@
 ### 1.1 入口与挂载
 
 - 浏览器入口为 `frontend/index.html` 中的 `<div id="app">`，模块脚本指向 `/src/main.ts`。
-- `index.html` 在首次绘制前执行内联主题脚本：读取 `localStorage` 的 `wenxu-theme`，缺省或非法值按 `system` 处理；根据显式偏好或 `matchMedia('(prefers-color-scheme: dark)')` 设置 `document.documentElement.dataset.theme`，并同步 `meta[name="theme-color"]` 的浅色 `#f5f2eb` / 深色 `#121210`（与 `styles.css` 的 `--bg-canvas` 和 `stores.ts` 的 `CANVAS_COLORS` 一致；`index.html` 内注释仍写为 `--canvas`）。
-- [main.ts](../frontend/src/main.ts) 创建 Vue 应用，安装 Pinia 与路由实例，依次导入 `styles.css`、`application.css`，最后挂载到 `#app`。
-- 根组件为 [App.vue](../frontend/src/App.vue)。所有业务样式均为全局 CSS 文件，`frontend/src` 内的 Vue 单文件组件不包含 `<style>` 块。
+- `index.html` 在首次绘制前执行内联主题脚本：读取 `localStorage` 的 `wenxu-theme`，缺省或非法值按 `system` 处理；根据显式偏好或 `matchMedia('(prefers-color-scheme: dark)')` 设置 `document.documentElement.dataset.theme` 与 `theme-mode`（TDesign 设计令牌），并同步 `meta[name="theme-color"]` 的浅色 `#f5f2eb` / 深色 `#121210`（与 `styles.css` 的 `--bg-canvas` 和 `stores.ts` 的 `CANVAS_COLORS` 一致）。
+- [main.ts](../frontend/src/main.ts) 创建 Vue 应用，安装 Pinia 与路由实例，再导入 `styles.css`、`application.css`，最后挂载到 `#app`；TDesign 基础令牌由 `styles.css` 首行以 `@import` 先行引入，保证令牌与覆盖顺序由同一份 CSS 定义。
+- 根组件为 [App.vue](../frontend/src/App.vue)。业务样式以全局 CSS 文件为主，少量组件内 `<style scoped>` 承担顶栏外壳、工作台首页、表格卡片与行操作菜单等局部布局。
 
 ### 1.2 工作台外壳与公共外壳
 
@@ -34,22 +34,21 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 ```
 
 - **工作台外壳**：当路由不是 standalone、且不是匿名访问的 `public` 路由时显示。
-  - 左侧固定侧栏展示「问序工坊」品牌、`DSL v1` 标记、工作区导航（「工作台」「我的问卷」「问卷广场」「已归档」，管理员额外显示「平台管理」，最后是「账户设置」）、规则引擎状态卡片、外观切换控件和当前账号信息及退出按钮。
-  - 桌面侧栏在 `760px` 以下隐藏，由顶栏的菜单按钮打开原生 `<dialog>` 移动导航；移动导航包含同样的导航项与「退出登录」。
-  - 顶部栏（sticky）展示「个人工作区 / 当前路由标题」面包屑与浅深主题切换按钮。
+  - 顶部栏（sticky）左侧为「问序」方印品牌链接，桌面横向导航包含「工作台」「我的问卷」「问卷广场」「已归档」（管理员额外显示「平台管理」）与「账户设置」，当前路由带下划线高亮。
+  - 顶栏右侧为规则引擎状态标牌、账户入口（用户名首字母与用户名，指向 `/settings`）、退出登录按钮和外观主题菜单（浅色 / 深色 / 系统，`themeOptions('系统')`）；`1120px` 以下隐藏横向导航并显示菜单按钮，打开原生 `<dialog>` 移动导航，包含同样导航项、引擎状态、用户名与「退出登录」；`760px` 以下隐藏账户名与主题文字标签。
   - 主内容区为 `<main id="main-content" class="main-content">`。
 - **公共外壳**：用于 `meta.standalone` 路由（登录、注册、填写问卷、404），以及未登录访客访问 `meta.public` 路由（校园问卷广场）。
   - 公共顶栏左侧为品牌链接：已登录时指向 `/`，未登录时指向 `/plaza`。
   - 已登录时显示「返回工作台」；未登录访问登录/注册页时显示「问卷广场」；未登录访问广场时显示「登录 / 发布问卷」。
-  - 顶栏始终提供主题切换按钮；主体直接渲染路由视图。
+  - 顶栏始终提供主题切换菜单；主体直接渲染路由视图。
 - 两套外壳都渲染全局跳转链接 `<a href="#main-content">跳至主要内容</a>` 与 `RouterView`。路由视图的 `key` 为路由名加 `route.params.id`，因此切换列表、创建/编辑不同问卷或进入不同报表会重新挂载视图。
-- 工作台侧栏的「规则引擎状态」通过动态 `import('./wasm/index')` 读取 `wasmReady` 得到。该导入只在进入工作台外壳后触发一次，导入失败时将状态置为 `WASM 未就绪`；登录页与匿名广场不加载该模块。引擎边界细节见 [WASM 引擎边界](wasm.md)。
+- 工作台顶栏的规则引擎状态通过动态 `import('./wasm/index')` 读取 `wasmReady` 得到。该导入只在进入工作台外壳后触发一次，导入失败时将状态置为 `WASM 未就绪`；登录页与匿名广场不加载该模块。引擎边界细节见 [WASM 引擎边界](wasm.md)。
 
 ### 1.3 全局提示、退出与会话过期
 
-- 全局提示来自 `useNotice`，渲染为 `.toast`（`role="status"`），带关闭按钮；连续调用 `show()` 会重置 4.5 秒计时器。
-- 侧栏和移动导航的退出逻辑由 `App.vue` 统一处理：先通过临时 `router.beforeResolve` 确认离开当前路由的守卫已放行，再调用 `auth.logout()`；登出请求失败时会取消跳转并显示错误，成功后跳转 `/login` 并提示「已退出登录。」。
-- [api.ts](../frontend/src/api.ts) 在非 `/api/auth/me` 请求收到 `code: "unauthorized"` 错误信封时派发 `window` 事件 `session-expired`。`App.vue` 仅当当前路由 `meta.auth` 为真时把 `auth.expired` 置为真，并显示不可通过右上角关闭的「请重新登录」模态框；弹窗内复用 `AuthForm`，登录成功会清除 `expired`，页面与当前输入保留。底部另提供「退出并稍后处理」逃生按钮，执行退出并进入登录页。
+- 全局提示来自 `useNotice`，以 TDesign `Message` 渲染在 `.notice-host`（`role="status"`），带关闭按钮；连续调用 `show()` 会重置 4.5 秒计时器。
+- 顶栏和移动导航的退出逻辑由 `App.vue` 统一处理：先通过临时 `router.beforeResolve` 确认离开当前路由的守卫已放行，再调用 `auth.logout()`；登出请求失败时会取消跳转并显示错误，成功后跳转 `/login` 并提示「已退出登录。」。
+- [api.ts](../frontend/src/api.ts) 在非 `/api/auth/me` 请求收到 `code: "unauthorized"` 错误信封时派发 `window` 事件 `session-expired`。`App.vue` 仅当当前路由 `meta.auth` 为真时把 `auth.expired` 置为真，并显示不可通过右上角关闭的「请重新登录」模态框；弹窗内按需加载 `AuthForm`，登录成功会清除 `expired`，页面与当前输入保留。底部另提供「退出并稍后处理」逃生按钮，执行退出并进入登录页。
 - 模态框、提示和错误展示组件分别见后文「共享组件」一节。
 
 ---
@@ -102,14 +101,13 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 - 默认 `mode: 'login'`，可传入 `initialUsername`。
 - 用户名校验为 `^[A-Za-z0-9_]{3,32}$`；密码长度由 `passwordProblem()` 按 Unicode 标量值 `[...password].length` 校验为 8–128，注册时还需两次输入一致。
 - 注册模式下先调用 `POST /api/auth/register`，成功后置 `registered` 并继续调用 `auth.login()`；若自动登录失败，表单保留「账号已创建」状态，用户名锁定，提供「更换账号重新注册」以重置注册流程。最终成功后清空密码并发出 `success` 事件。
-- 密码输入框提供显示/隐藏切换按钮，`aria-pressed` 同步可见状态。
 
 ### 3.2 账户设置
 
 `SettingsView.vue` 包含三个面板：
 
 1. **个人账户**：展示用户名与账户角色（平台管理员/普通用户），并提供「退出当前登录」。退出失败显示错误，成功则跳转 `/login`。
-2. **外观**：通过共享 `themeOptions('跟随系统')` 渲染浅色、深色、跟随系统三个按钮，当前选项以 `aria-pressed` 标记；点击后更新 `useAppearance`。
+2. **外观**：通过共享 `themeOptions('跟随系统')` 渲染浅色、深色、跟随系统三个选项（TDesign 单选按钮组）；选择后更新 `useAppearance`。
 3. **修改密码**：字段为当前密码、新密码、确认新密码；前端先校验新密码长度与两次输入一致性，再调用 `PUT /api/auth/password`。成功后清空本地 `auth.user` 与 `expired`，显示「密码已修改，所有设备需重新登录。」并跳转 `/login`。表单提供「清空输入」和「更新密码」按钮，处理中禁用输入。
 
 ---
@@ -151,10 +149,10 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 | Store | 状态与职责 |
 | --- | --- |
 | `useAuth` | 持有 `user`、`expired`、`restoreError`；提供 `restore`、`login`、`logout`。`restore()` 内部使用 `initialized` 与共享中的 `restoring` Promise 避免并发重复请求；登录成功清除过期和恢复错误；退出请求成功后才清空用户与过期标记。认证会话只保存在内存中，页面刷新依赖 `/api/auth/me` 恢复。 |
-| `useAppearance` | 持有 `preference`（`light`/`dark`/`system`）与计算值 `dark`；读取/写入 `localStorage` 的 `wenxu-theme`，监听系统深色偏好变化；`setTheme()` 同步 `data-theme`、`meta[name="theme-color"]` 与本地存储，本地存储异常时仍保留内存偏好。 |
+| `useAppearance` | 持有 `preference`（`light`/`dark`/`system`）与计算值 `dark`；读取/写入 `localStorage` 的 `wenxu-theme`，监听系统深色偏好变化；`setTheme()` 同步 `data-theme`、`theme-mode`、`meta[name="theme-color"]` 与本地存储，本地存储异常时仍保留内存偏好。 |
 | `useNotice` | 持有单条 `text`，`show()` 设置提示并重置 4.5 秒自动清除计时器。 |
 
-`themeOptions(systemLabel)` 统一生成浅色/深色/系统三个选项，侧栏传入「系统」，设置页传入「跟随系统」。`passwordProblem(password, confirmation?)` 对登录、注册、改密共享密码长度与确认密码校验。
+`themeOptions(systemLabel)` 统一生成浅色/深色/系统三个选项，顶栏主题菜单传入「系统」，设置页传入「跟随系统」。`passwordProblem(password, confirmation?)` 对登录、注册、改密共享密码长度与确认密码校验。
 
 填报页的草稿与未决提交使用 `FillView` 自身的本地存储逻辑，访问口令仅驻留内存，具体规则见 [受访者填写前端](fill.md)。
 
@@ -178,15 +176,18 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 
 | 组件 | 职责 |
 | --- | --- |
-| `Icons.vue` / `Icon.vue` | `Icons.vue` 在应用根部一次性注入内联 SVG `<symbol>` 集合；`Icon` 通过 `<use href="#i-${name}">` 渲染图标，图标默认 `aria-hidden="true"`，不依赖外部图片资源。 |
-| `Modal.vue` | 基于原生 `<dialog>`，挂载时 `showModal()`，卸载时关闭；支持 `title`、`dismissible`、`wide` 与默认/页脚插槽。`dismissible` 为假时隐藏关闭按钮并阻止 Esc、遮罩点击关闭；页脚使用粘性定位。 |
+| `Icons.vue` / `Icon.vue` | `Icons.vue` 在应用根部一次性注入内联 SVG `<symbol>` 集合；`Icon` 通过 `<use href="#i-${name}">` 渲染图标，图标默认 `aria-hidden="true"`，不依赖外部图片资源；个别界面图标按需取自 `tdesign-icons-vue-next`。 |
+| `Modal.vue` | 基于原生 `<dialog>`，挂载时 `showModal()`，卸载时关闭并归还焦点；支持 `title`、`dismissible`、`wide` 与默认/页脚插槽。`dismissible` 为假时隐藏关闭按钮并阻止 Esc、遮罩点击关闭；页脚使用粘性定位。 |
 | `ErrorNotice.vue` | 以 `role="alert"` 展示错误信息，可选 `retry` 按钮并发出 `retry` 事件。 |
 | `LoadingState.vue` | 以 `role="status"` 展示转圈与「正在加载…」。 |
-| `Pagination.vue` | 根据 `total`、`page`、`pageSize`（默认 20）计算页数，发出 `change` 事件；到达边界或 `disabled` 时禁用翻页按钮。 |
+| `Pagination.vue` | 封装 TDesign `Pagination`，根据 `total`、`page`、`pageSize`（默认 20）计算并夹取页数，发出 `change` 事件；支持键盘 ←/→/Home/End，`disabled` 时禁用翻页并播报当前页。 |
 | `AuthForm.vue` | 登录/注册表单，供 `AuthView` 与会话过期弹窗共用。 |
-| `SearchSelect.vue` | 封装 Element Plus `ElSelect` / `ElOption` 并只引入对应样式；支持过滤搜索，注入 `editorDisabledKey` 与 `disabled` 组合锁定；当前值不在选项列表中时显示「当前引用不可用，请重新选择」的禁用选项。 |
+| `SearchSelect.vue` | 封装 TDesign `TSelect`（ESM 入口自带对应样式）；支持过滤搜索，注入 `editorDisabledKey` 与 `disabled` 组合锁定；当前值不在选项列表中时显示「当前引用不可用，请重新选择」的禁用选项。 |
+| `SurveyTime.vue` | 编辑器与报表筛选共用的北京时间日期时间输入；`640px` 以下使用原生 `datetime-local`，宽屏使用 TDesign `TDatePicker`（`YYYY-MM-DD HH:mm`），外部值保持 `YYYY-MM-DDTHH:mm`。 |
+| `SurveyRowActions.vue` | 工作台表格行与卡片的操作列：编辑/继续编辑、统计链接与「更多操作」弹出菜单（二维码、复制链接、复制问卷、关闭/恢复回收、归档问卷、删除草稿），破坏性操作以分隔线隔开并交由 `SurveyActionDialog` 确认。 |
+| `SurveyTemplatePicker.vue` | 新建与模板弹窗共用的模板卡片网格，加载 `templates.css`；支持可选的“从空白开始”与 5 套预设模板。 |
 | `SurveyActionDialog.vue` | 基于 `Modal` 的问卷生命周期确认框，复用 `survey-actions.ts` 的标题和描述；`busy` 时不可关闭，删除、归档、关闭使用危险按钮样式，发布、恢复使用主按钮样式。 |
-| `QrShareModal.vue` | 工作台与编辑器共用的二维码和分享海报弹窗，使用 `qr.ts`、`downloadBlob`、`format.ts` 的渠道清洗和分享链接；分布与导出细节见 [分发与报表前端](report-ui.md)。 |
+| `QrShareModal.vue` | 工作台与编辑器共用的二维码和分享海报弹窗，加载 `share.css`，使用 `qr.ts`、`downloadBlob`、`format.ts` 的渠道清洗和分享链接；分布与导出细节见 [分发与报表前端](report-ui.md)。 |
 
 编辑器、填写、报表与治理相关的业务组件（如 `QuestionEditor.vue`、`FlowEditor.vue`、`FlowFields.vue`、`SurveyFields.vue`、`QuestionStats.vue`、`CrossTabPanel.vue` 等）由对应模块文档说明。
 
@@ -196,7 +197,7 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 
 ### 6.1 主题与设计令牌
 
-[styles.css](../frontend/src/styles.css) 定义浅色 `:root` 与深色 `:root[data-theme='dark']` 两套 CSS 变量。主要令牌如下：
+[styles.css](../frontend/src/styles.css) 定义浅色 `:root` 与深色 `:root[data-theme='dark'], :root[theme-mode='dark']` 两套 CSS 变量，并映射到 TDesign 的 `--td-*` 令牌。主要令牌如下：
 
 | 类别 | 浅色 | 深色 |
 | --- | --- | --- |
@@ -214,24 +215,28 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 - 字体阶梯：无衬线界面字体 `--font-sans`、中文衬线标题字体 `--font-serif`、等宽数据字体 `--font-mono`（`.mono` 同时启用 `tabular-nums`）。
 - 圆角与阴影令牌 `--radius-*`、`--shadow-card`、`--shadow-float`。
 - `body` 使用 32px 网格线性渐变模拟纸面纹理；`:focus-visible` 使用 `--border-focus` 描边；`::selection` 使用主色浅底。
-- `index.html` 首绘脚本与 `useAppearance` 保持 `wenxu-theme`、`dataset.theme`、`meta[name="theme-color"]` 三者同步。
+- `index.html` 首绘脚本与 `useAppearance` 保持 `wenxu-theme`、`dataset.theme`、`theme-mode` 与 `meta[name="theme-color"]` 同步。
 
 ### 6.2 样式文件与加载方式
 
 | 文件 | 加载位置 | 内容 |
 | --- | --- | --- |
-| `styles.css` | `main.ts` 全局导入 | 设计令牌、基础重置、字体与焦点样式、工作台外壳（侧栏、顶栏、主内容区）、共享按钮/卡片/空态、原生对话框与 toast、响应式规则、减少动效/强制颜色、基础打印排版 |
-| `application.css` | `main.ts` 全局导入 | 表单控件、提示条、面板、分页、搜索框、登录注册页、设置页、工作台与广场、公开填写舞台、报表与交叉分析、治理表格等业务布局；同时包含报表 A4 打印专用规则 |
-| `editor.css` | 由 `DashboardView.vue`、`EditorView.vue`、`ReportsView.vue` 显式导入 | 编辑器顶栏与工作区、回收设置、口令控件、二维码海报、DAG 画布、DSL 控制台、试填预览与报表专属样式 |
+| `styles.css` | `main.ts` 全局导入 | 首行 `@import` TDesign 基础令牌，随后定义设计令牌与 TDesign 令牌映射、基础重置、字体与焦点样式、共享按钮/卡片/空态、原生对话框与提示、响应式规则、减少动效/强制颜色、基础打印排版 |
+| `application.css` | `main.ts` 全局导入 | 表单控件、提示条、面板、搜索框、登录注册页、设置页、广场、公开填写舞台、报表与交叉分析、治理表格等业务布局；同时包含报表 A4 打印专用规则 |
+| `editor.css` | 仅由 `EditorView.vue` 显式导入 | 编辑器顶栏与工作区、回收设置、口令控件、DAG 画布、DSL 控制台与试填预览专属样式 |
+| `templates.css` | 由 `SurveyTemplatePicker.vue` 导入 | 模板卡片网格、分类标签与图标底色（工作台与编辑器模板弹窗共用） |
+| `share.css` | 由 `QrShareModal.vue` 导入 | 二维码与分享海报弹窗布局 |
 | `matrix.css` | 由 `SurveyFields.vue` 导入 | 矩阵单选/量表题样式；宽屏为表格式，窄屏（`<=680px` 或编辑器手机预览）切换为逐行折叠卡片 |
+
+TDesign 组件由正式的 ESM 入口（`tdesign-vue-next/es/<name>/index.mjs`）按需自带对应 CSS，无需在组件内再显式导入样式；`AuthForm` 仅在会话过期弹窗中按需加载。
 
 ### 6.3 响应式、无障碍与打印
 
-- 外壳主要断点为 `1600px`、`1190px`、`980px`、`760px`、`540px`：`1190px` 收窄侧栏并调整工具栏，`980px` 将概览指标改为两列，`760px` 隐藏桌面侧栏并启用移动菜单，`540px` 将问卷卡片改为单列并调整内边距；`application.css` 在 `540px` 以下将表单输入字号提升至 `16px`。
-- 其他模块使用 `900px`、`820px`、`720px`、`680px`、`1100px` 等断点适配编辑器、登录页、矩阵题与报表布局。
+- 外壳断点为 `1120px` 与 `760px`：`1120px` 以下隐藏桌面横向导航并启用移动导航菜单，`760px` 以下收紧顶栏、隐藏账户名与主题文字标签；工作台首页在 `760px` 将四指标改为两列，列表在 `1080px` 以下固定使用卡片（卡片网格两列，`700px` 以下单列），`540px` 以下将表单输入字号提升至 `16px`。
+- 其他模块使用 `1190px`、`1100px`、`900px`、`820px`、`720px`、`680px`、`640px`、`480px` 等断点适配编辑器、登录页、矩阵题、时间控件、分享弹窗与报表布局。
 - 无障碍相关实现包括：跳转到主内容的 `.skip-link`、`.sr-only` 文本、`role="alert"` / `role="status"`、`aria-label` / `aria-pressed` / `aria-expanded`、原生 `<dialog>` 焦点管理、键盘焦点样式。`@media (prefers-reduced-motion: reduce)` 禁用过渡和动画；`@media (forced-colors: active)` 为选中项和按钮补充可见轮廓。
-- 打印样式在 `styles.css` 中定义 `@page { size: A4 portrait; margin: 15mm 14mm; }`，强制使用浅色纸面色盘，隐藏侧栏、顶栏、公共顶栏、提示、工具栏等界面元素；`application.css` 进一步隐藏报表筛选和投屏控件，显示 `.print-masthead` 打印刊头，并对统计卡片、表格行、标题设置避免跨页截断的规则。报表打印细节见 [分发与报表前端](report-ui.md)。
-- 按钮体系区分 `.button`、`.button-primary`、`.button-danger`、`.text-button`、`.icon-button` 等；破坏性按钮默认使用弱文本色，悬停/聚焦时切换为玫瑰色浅底，主按钮使用朱砂填色。模态框页脚与编辑器顶栏使用粘性定位，便于操作入口持续可见。
+- 打印样式在 `styles.css` 中定义 `@page { size: A4 portrait; margin: 15mm 14mm; }`，强制使用浅色纸面色盘，隐藏顶栏、移动导航、跳转链接、提示、工具栏等界面元素；`application.css` 进一步隐藏报表筛选和投屏控件，显示 `.print-masthead` 打印刊头，并对统计卡片、表格行、标题设置避免跨页截断的规则。报表打印细节见 [分发与报表前端](report-ui.md)。
+- 按钮体系以 TDesign `TButton` 为主，并保留 `.button`、`.button-primary`、`.text-button`、`.ghost-danger` 等共享类；破坏性操作使用危险主题或 `.ghost-danger` 弱文本色，主按钮使用朱砂填色。模态框页脚与编辑器顶栏使用粘性定位，便于操作入口持续可见。
 
 ---
 
@@ -242,7 +247,7 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 `frontend/package.json` 声明：
 
 - 运行环境：`node: ^22.18.0 || >=24.12.0`，包管理器 `pnpm@12.9.1`。
-- 核心依赖：`vue` 3.5.47、`vue-router` 4.6.5、`pinia` 3.0.4、`element-plus` 2.14.9（仅 `SearchSelect.vue` 使用 Select/Option）、CodeMirror 6 系列（用于 `DslCodeEditor.vue`）。
+- 核心依赖：`vue` 3.5.47、`vue-router` 4.6.5、`pinia` 3.0.4、`tdesign-vue-next` 1.22.0（正式组件库）与 `tdesign-icons-vue-next` 0.4.12、CodeMirror 6 系列（用于 `DslCodeEditor.vue`）。
 - 开发依赖：`vite` 8.4.2、`@vitejs/plugin-vue` 6.1.1、`typescript` 5.9.3、`vue-tsc` 3.4.1、`prettier` 3.10.2。
 
 `tsconfig.json` 开启 `strict`、`noUncheckedIndexedAccess`、`noUnusedLocals`、`noUnusedParameters`、`verbatimModuleSyntax`、`isolatedModules`、`allowImportingTsExtensions` 与 `noEmit`，模块解析为 `Bundler`，目标 `ES2022`，检查范围为 `src/**/*.ts`、`src/**/*.vue` 与 `vite.config.ts`。Prettier 配置为不使用分号、单引号、`printWidth: 100`、`htmlWhitespaceSensitivity: "ignore"`。

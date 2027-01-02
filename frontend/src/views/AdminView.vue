@@ -1,14 +1,29 @@
 <!-- [入口在哪] 平台管理页的用户/问卷/审计表格；每行操作列就近提供启停、下架、查看题面。 -->
 <!-- [用户在第 1 步后悔了怎么删/退] 治理确认弹窗左侧「取消」可随时退出；长题面弹窗底部固定「关闭」。 -->
-<!-- [主提交通道在哪] 确认弹窗右侧唯一主按钮：破坏性操作使用朱红 button-danger，正向恢复才用 button-primary。 -->
+<!-- [主提交通道在哪] 确认弹窗右侧唯一主按钮：破坏性操作使用低权重 danger 描边按钮，正向恢复才用 primary。 -->
 <!-- 管理员只访问治理接口；不通过此页面读取他人的答卷。 -->
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
+import {
+  Button as TButton,
+  Empty as TEmpty,
+  Input as TInput,
+  Select as TSelect,
+  Table as TTable,
+  Tag as TTag,
+} from 'tdesign-vue-next'
 import { api, message, query } from '../api'
 import { categoryNames, dateTime, statusNames } from '../format'
 import { useResource } from '../resource'
 import { useAuth, useNotice } from '../stores'
-import type { AdminSurvey, AdminUser, Audit, Status, SurveyDocument } from '../types'
+import type {
+  AdminSurvey,
+  AdminUser,
+  Audit,
+  CampusCategory,
+  Status,
+  SurveyDocument,
+} from '../types'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadingState from '../components/LoadingState.vue'
 import Pagination from '../components/Pagination.vue'
@@ -18,6 +33,54 @@ const notice = useNotice()
 const tab = ref<'users' | 'surveys' | 'audits'>('users')
 const labels = { users: '用户管理', surveys: '问卷治理', audits: '操作审计' }
 const statuses: Status[] = ['unpublished', 'collecting', 'closed', 'archived']
+const actionNames: Record<string, string> = {
+  disable_user: '禁用账号',
+  enable_user: '启用账号',
+  take_down: '下架问卷',
+  restore_survey: '恢复问卷',
+}
+const statusOptions = [
+  { label: '全部状态', value: '' },
+  ...statuses.map((status) => ({ label: statusNames[status], value: status })),
+]
+const takenDownOptions = [
+  { label: '全部', value: '' },
+  { label: '已下架', value: 'true' },
+  { label: '未下架', value: 'false' },
+]
+const actionOptions = [
+  { label: '全部操作', value: '' },
+  ...Object.entries(actionNames).map(([value, label]) => ({ label, value })),
+]
+type CategoryTagTheme = 'default' | 'primary' | 'warning' | 'danger' | 'success'
+const categoryThemes: Record<CampusCategory, CategoryTagTheme> = {
+  course_feedback: 'success',
+  event_signup: 'primary',
+  academic_research: 'default',
+  campus_life: 'warning',
+  self_assessment: 'danger',
+}
+const userColumns = [
+  { colKey: 'username', title: '用户 / 账号 ID', width: 320 },
+  { colKey: 'role', title: '角色', width: 110 },
+  { colKey: 'status', title: '状态', width: 100 },
+  { colKey: 'created_at', title: '创建时间', width: 200 },
+  { colKey: 'actions', title: '操作', width: 100 },
+]
+const surveyColumns = [
+  { colKey: 'title', title: '问卷', width: 220 },
+  { colKey: 'owner', title: '发布者账号 ID', width: 320 },
+  { colKey: 'plaza', title: '广场公开 / 分类', width: 200 },
+  { colKey: 'status', title: '回收状态', width: 100 },
+  { colKey: 'taken_down', title: '治理状态', width: 100 },
+  { colKey: 'actions', title: '操作', width: 160 },
+]
+const auditColumns = [
+  { colKey: 'created_at', title: '操作时间', width: 200 },
+  { colKey: 'action', title: '操作', width: 120 },
+  { colKey: 'reason', title: '原因', width: 300 },
+  { colKey: 'target', title: '操作者 / 目标', width: 320 },
+]
 const page = ref(1)
 // 筛选输入与已应用的取值分离，只有点击「应用筛选」才重新请求。
 const surveyTitle = ref('')
@@ -33,6 +96,21 @@ const PAGE_SIZE = 20
 function invalidUuid(value: string) {
   const trimmed = value.trim()
   return trimmed !== '' && !UUID_TEXT.test(trimmed)
+}
+function isStatusFilter(value: unknown): value is Status | '' {
+  return typeof value === 'string' && (value === '' || statuses.some((status) => status === value))
+}
+function setSurveyStatus(value: unknown) {
+  if (isStatusFilter(value)) surveyStatus.value = value
+}
+function isTakenDownFilter(value: unknown): value is '' | 'true' | 'false' {
+  return typeof value === 'string' && (value === '' || value === 'true' || value === 'false')
+}
+function setSurveyTakenDown(value: unknown) {
+  if (isTakenDownFilter(value)) surveyTakenDown.value = value
+}
+function setAuditAction(value: unknown) {
+  if (typeof value === 'string') auditAction.value = value
 }
 const applied = ref({
   title: '',
@@ -189,12 +267,6 @@ async function inspect(id: string) {
     inspecting.value = false
   }
 }
-const actionNames: Record<string, string> = {
-  disable_user: '禁用账号',
-  enable_user: '启用账号',
-  take_down: '下架问卷',
-  restore_survey: '恢复问卷',
-}
 </script>
 <template>
   <div class="page-heading">
@@ -203,13 +275,22 @@ const actionNames: Record<string, string> = {
       <h1>平台管理</h1>
       <p class="heading-note">每一次治理操作，都有据可查。</p>
     </div>
-    <button class="button" :disabled="list.loading.value" @click="list.refresh">刷新</button>
+    <TButton
+      type="button"
+      theme="default"
+      variant="outline"
+      :disabled="list.loading.value"
+      @click="list.refresh"
+    >
+      刷新
+    </TButton>
   </div>
   <div class="toolbar">
     <div class="tabs" role="group" aria-label="管理内容">
       <button
         v-for="(label, key) in labels"
         :key="key"
+        type="button"
         class="tab"
         :aria-pressed="tab === key"
         @click="tab = key"
@@ -222,39 +303,37 @@ const actionNames: Record<string, string> = {
     <template v-if="tab === 'surveys'">
       <label class="field">
         标题关键词
-        <input v-model="surveyTitle" type="search" placeholder="按标题筛选" autocomplete="off" />
+        <TInput v-model="surveyTitle" type="search" placeholder="按标题筛选" autocomplete="off" />
       </label>
       <label class="field">
         回收状态
-        <select v-model="surveyStatus">
-          <option value="">全部状态</option>
-          <option v-for="status in statuses" :key="status" :value="status">
-            {{ statusNames[status] }}
-          </option>
-        </select>
+        <TSelect
+          :model-value="surveyStatus"
+          :options="statusOptions"
+          @update:model-value="setSurveyStatus"
+        />
       </label>
       <label class="field">
         下架状态
-        <select v-model="surveyTakenDown">
-          <option value="">全部</option>
-          <option value="true">已下架</option>
-          <option value="false">未下架</option>
-        </select>
+        <TSelect
+          :model-value="surveyTakenDown"
+          :options="takenDownOptions"
+          @update:model-value="setSurveyTakenDown"
+        />
       </label>
     </template>
     <template v-else>
       <label class="field">
         操作类型
-        <select v-model="auditAction">
-          <option value="">全部操作</option>
-          <option v-for="(label, action) in actionNames" :key="action" :value="action">
-            {{ label }}
-          </option>
-        </select>
+        <TSelect
+          :model-value="auditAction"
+          :options="actionOptions"
+          @update:model-value="setAuditAction"
+        />
       </label>
       <label class="field">
         操作者账号 ID
-        <input
+        <TInput
           v-model="auditActor"
           placeholder="36 位连字符 UUID，留空表示全部"
           autocomplete="off"
@@ -263,7 +342,7 @@ const actionNames: Record<string, string> = {
       </label>
       <label class="field">
         目标 ID
-        <input
+        <TInput
           v-model="auditTarget"
           placeholder="36 位连字符 UUID，留空表示全部"
           autocomplete="off"
@@ -272,125 +351,148 @@ const actionNames: Record<string, string> = {
       </label>
     </template>
     <p v-if="filterError" class="accent hint" style="flex-basis: 100%">{{ filterError }}</p>
-    <button type="button" class="text-button danger-text" @click="resetFilters">重置筛选</button>
-    <button class="button button-primary">应用筛选</button>
+    <TButton type="button" theme="default" variant="text" @click="resetFilters">重置筛选</TButton>
+    <TButton type="submit" theme="primary">应用筛选</TButton>
   </form>
   <ErrorNotice :message="list.error.value" retry @retry="list.refresh" />
   <LoadingState v-if="list.loading.value" />
   <template v-if="list.data.value">
     <div v-if="list.data.value.items.length" class="table-container">
-      <table v-if="tab === 'users'">
-        <thead>
-          <tr>
-            <th>用户 / 账号 ID</th>
-            <th>角色</th>
-            <th>状态</th>
-            <th>创建时间</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="user in users" :key="user.id">
-            <td>
-              <div>{{ user.username }}</div>
-              <code class="hint">{{ user.id }}</code>
-            </td>
-            <td>{{ user.role === 'admin' ? '管理员' : '普通用户' }}</td>
-            <td>{{ user.disabled ? '已禁用' : '正常' }}</td>
-            <td>{{ dateTime(user.created_at) }}</td>
-            <td>
-              <button
-                class="text-button"
-                :class="{ 'danger-text': !user.disabled }"
-                :disabled="user.id === auth.user?.id"
-                @click="choose({ kind: 'users', item: user })"
-              >
-                {{ user.disabled ? '启用' : '禁用' }}
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <table v-else-if="tab === 'surveys'">
-        <thead>
-          <tr>
-            <th>问卷</th>
-            <th>发布者账号 ID</th>
-            <th>广场公开 / 分类</th>
-            <th>回收状态</th>
-            <th>治理状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="survey in surveys" :key="survey.id">
-            <td>{{ survey.title || '无标题问卷' }}</td>
-            <td>
-              <code>{{ survey.owner_id }}</code>
-            </td>
-            <td>
-              <div class="admin-plaza-tags">
-                <span class="plaza-public-tag" :class="survey.is_public ? 'is-public' : 'is-link'">
-                  {{ survey.is_public ? '广场公开' : '仅链接访问' }}
-                </span>
-                <span v-if="survey.category" class="campus-badge" :class="`is-${survey.category}`">
-                  {{ categoryNames[survey.category] }}
-                </span>
-              </div>
-            </td>
-            <td>{{ statusNames[survey.status] }}</td>
-            <td>{{ survey.taken_down ? '已下架' : '正常' }}</td>
-            <td>
-              <div class="actions">
-                <button
-                  class="text-button accent"
-                  :disabled="inspecting"
-                  @click="inspect(survey.id)"
-                >
-                  查看题面
-                </button>
-                <span class="grow" aria-hidden="true"></span>
-                <button
-                  class="text-button"
-                  :class="{ 'danger-text': !survey.taken_down }"
-                  @click="choose({ kind: 'surveys', item: survey })"
-                >
-                  {{ survey.taken_down ? '恢复' : '下架' }}
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <table v-else>
-        <thead>
-          <tr>
-            <th>操作时间</th>
-            <th>操作</th>
-            <th>原因</th>
-            <th>操作者 / 目标</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="audit in audits" :key="audit.id">
-            <td>{{ dateTime(audit.created_at) }}</td>
-            <td>{{ actionNames[audit.action] || audit.action }}</td>
-            <td class="plain-text">{{ audit.reason }}</td>
-            <td>
-              <code>
-                {{ audit.actor_id }}
-                <br />
-                {{ audit.target_id }}
-              </code>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <TTable
+        v-if="tab === 'users'"
+        row-key="id"
+        class="admin-table-users"
+        :data="users ?? []"
+        :columns="userColumns"
+        :disable-data-page="true"
+      >
+        <template #username="{ row }: { row: AdminUser }">
+          <div>{{ row.username }}</div>
+          <code class="hint">{{ row.id }}</code>
+        </template>
+        <template #role="{ row }: { row: AdminUser }">
+          {{ row.role === 'admin' ? '管理员' : '普通用户' }}
+        </template>
+        <template #status="{ row }: { row: AdminUser }">
+          {{ row.disabled ? '已禁用' : '正常' }}
+        </template>
+        <template #created_at="{ row }: { row: AdminUser }">
+          {{ dateTime(row.created_at) }}
+        </template>
+        <template #actions="{ row }: { row: AdminUser }">
+          <TButton
+            type="button"
+            size="small"
+            :theme="row.disabled ? 'default' : 'danger'"
+            variant="text"
+            :disabled="row.id === auth.user?.id"
+            @click="choose({ kind: 'users', item: row })"
+          >
+            {{ row.disabled ? '启用' : '禁用' }}
+          </TButton>
+        </template>
+      </TTable>
+      <TTable
+        v-else-if="tab === 'surveys'"
+        row-key="id"
+        class="admin-table-surveys"
+        :data="surveys ?? []"
+        :columns="surveyColumns"
+        :disable-data-page="true"
+      >
+        <template #title="{ row }: { row: AdminSurvey }">
+          {{ row.title || '无标题问卷' }}
+        </template>
+        <template #owner="{ row }: { row: AdminSurvey }">
+          <code>{{ row.owner_id }}</code>
+        </template>
+        <template #plaza="{ row }: { row: AdminSurvey }">
+          <div class="admin-plaza-tags">
+            <TTag :theme="row.is_public ? 'success' : 'default'" variant="light" size="small">
+              {{ row.is_public ? '广场公开' : '仅链接访问' }}
+            </TTag>
+            <TTag
+              v-if="row.category"
+              :theme="categoryThemes[row.category]"
+              variant="light"
+              size="small"
+            >
+              {{ categoryNames[row.category] }}
+            </TTag>
+          </div>
+        </template>
+        <template #status="{ row }: { row: AdminSurvey }">
+          {{ statusNames[row.status] }}
+        </template>
+        <template #taken_down="{ row }: { row: AdminSurvey }">
+          {{ row.taken_down ? '已下架' : '正常' }}
+        </template>
+        <template #actions="{ row }: { row: AdminSurvey }">
+          <div class="actions">
+            <TButton
+              type="button"
+              size="small"
+              theme="default"
+              variant="text"
+              :disabled="inspecting"
+              @click="inspect(row.id)"
+            >
+              查看题面
+            </TButton>
+            <span class="grow" aria-hidden="true"></span>
+            <TButton
+              type="button"
+              size="small"
+              :theme="row.taken_down ? 'default' : 'danger'"
+              variant="text"
+              @click="choose({ kind: 'surveys', item: row })"
+            >
+              {{ row.taken_down ? '恢复' : '下架' }}
+            </TButton>
+          </div>
+        </template>
+      </TTable>
+      <TTable
+        v-else
+        row-key="id"
+        class="admin-table-audits"
+        :data="audits ?? []"
+        :columns="auditColumns"
+        :disable-data-page="true"
+      >
+        <template #created_at="{ row }: { row: Audit }">
+          {{ dateTime(row.created_at) }}
+        </template>
+        <template #action="{ row }: { row: Audit }">
+          {{ actionNames[row.action] || row.action }}
+        </template>
+        <template #reason="{ row }: { row: Audit }">
+          <span class="plain-text">{{ row.reason }}</span>
+        </template>
+        <template #target="{ row }: { row: Audit }">
+          <code>
+            {{ row.actor_id }}
+            <br />
+            {{ row.target_id }}
+          </code>
+        </template>
+      </TTable>
     </div>
-    <div v-else class="empty-state">
-      <h3>暂无记录</h3>
-      <p>当前列表没有可展示的内容。</p>
-    </div>
+    <TEmpty v-else class="empty-state" type="empty">
+      <template #title>暂无记录</template>
+      <template #description>当前列表没有可展示的内容。</template>
+      <template #action>
+        <TButton
+          type="button"
+          theme="default"
+          variant="outline"
+          :disabled="list.loading.value"
+          @click="list.refresh"
+        >
+          重新加载
+        </TButton>
+      </template>
+    </TEmpty>
     <Pagination
       :page="page"
       :total="list.data.value.total"
@@ -423,13 +525,23 @@ const actionNames: Record<string, string> = {
         />
       </label>
       <div class="actions between">
-        <button type="button" class="button" :disabled="busy" @click="selected = null">取消</button>
-        <button
-          :class="destructive ? 'button button-danger' : 'button button-primary'"
+        <TButton
+          type="button"
+          theme="default"
+          variant="outline"
+          :disabled="busy"
+          @click="selected = null"
+        >
+          取消
+        </TButton>
+        <TButton
+          type="submit"
+          :theme="destructive ? 'danger' : 'primary'"
+          :variant="destructive ? 'outline' : 'base'"
           :disabled="busy || !reason.trim()"
         >
           {{ busy ? '正在处理…' : `确认${operation}` }}
-        </button>
+        </TButton>
       </div>
     </form>
   </Modal>
@@ -447,16 +559,17 @@ const actionNames: Record<string, string> = {
           {{ statusNames[detail.survey.status] }} ·
           {{ detail.survey.taken_down ? '已下架' : '未下架' }}
         </span>
-        <span class="plaza-public-tag" :class="detail.survey.is_public ? 'is-public' : 'is-link'">
+        <TTag :theme="detail.survey.is_public ? 'success' : 'default'" variant="light" size="small">
           {{ detail.survey.is_public ? '广场公开' : '仅链接访问' }}
-        </span>
-        <span
+        </TTag>
+        <TTag
           v-if="detail.survey.category"
-          class="campus-badge"
-          :class="`is-${detail.survey.category}`"
+          :theme="categoryThemes[detail.survey.category]"
+          variant="light"
+          size="small"
         >
           {{ categoryNames[detail.survey.category] }}
-        </span>
+        </TTag>
       </div>
       <template v-if="detail.published_document">
         <p class="plain-text subtle mt">{{ detail.published_document.description }}</p>
@@ -482,8 +595,21 @@ const actionNames: Record<string, string> = {
     <template #footer>
       <div class="actions between">
         <span class="hint">只读查看，不会改变问卷状态。</span>
-        <button type="button" class="button" @click="inspectingId = ''">关闭</button>
+        <TButton type="button" theme="default" variant="outline" @click="inspectingId = ''">
+          关闭
+        </TButton>
       </div>
     </template>
   </Modal>
 </template>
+<style scoped>
+.admin-table-users {
+  min-width: 830px;
+}
+.admin-table-surveys {
+  min-width: 1100px;
+}
+.admin-table-audits {
+  min-width: 940px;
+}
+</style>

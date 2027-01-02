@@ -1,9 +1,10 @@
 <!-- [入口在哪] 规则与跳题工作区顶部切换到「文本 DSL」即进入，左侧编辑、右侧引用速查、下方可展开实时流程拓扑。 -->
 <!-- [用户在第 1 步后悔了怎么删/退] 底部固定栏最左侧常驻低饱和「恢复当前规则文本」幽灵按钮（悬停变红并二次确认），随时丢弃未应用的文本。 -->
-<!-- [主提交通道在哪] 底部固定栏右侧「应用文本规则」是面板内次级提交（class="button"），全局唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
+<!-- [主提交通道在哪] 底部固定栏右侧「应用文本规则」是面板内次级提交（TDesign outline 按钮），全局唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
 <!-- 错误或尚未应用的文本不覆盖草稿；工作区切换保留缓冲区并阻止误保存。 -->
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { Button as TButton, Input as TInput } from 'tdesign-vue-next'
 import type { DocumentLogic, FlowDefinition, Question } from '../types'
 import { downloadBlob, message } from '../api'
 import { encode } from '../json'
@@ -194,6 +195,11 @@ async function importText(event: Event) {
     importError.value = '无法读取文件，请重新选择。'
   }
 }
+function updateQuery(value: unknown) {
+  if (typeof value === 'string') query.value = value
+  else if (typeof value === 'number') query.value = String(value)
+  else if (value == null) query.value = ''
+}
 function updateCursor(line: number, column: number) {
   cursor.value = { line, column }
 }
@@ -223,28 +229,41 @@ onBeforeUnmount(() => {
         <span class="hint">DSL 1</span>
       </div>
       <div class="actions">
-        <button
+        <TButton
           v-if="previewFlow"
           type="button"
-          class="text-button"
+          theme="default"
+          variant="text"
+          size="small"
           :aria-expanded="showTopology"
           @click="showTopology = !showTopology"
         >
           <Icon name="grid" />
           {{ showTopology ? '收起实时流程拓扑' : '展开实时流程拓扑' }}
-        </button>
-        <button type="button" class="text-button" :disabled="disabled" @click="fileInput?.click()">
-          导入文本
-        </button>
-        <button type="button" class="text-button" @click="download">下载文本</button>
-        <button
+        </TButton>
+        <TButton
           type="button"
-          class="text-button"
+          theme="default"
+          variant="text"
+          size="small"
+          :disabled="disabled"
+          @click="fileInput?.click()"
+        >
+          导入文本
+        </TButton>
+        <TButton type="button" theme="default" variant="text" size="small" @click="download">
+          下载文本
+        </TButton>
+        <TButton
+          type="button"
+          theme="default"
+          variant="text"
+          size="small"
           :disabled="disabled || !checked || !!validation"
           @click="format"
         >
           整理文本
-        </button>
+        </TButton>
         <input
           ref="fileInput"
           type="file"
@@ -279,11 +298,14 @@ onBeforeUnmount(() => {
       <aside class="dsl-reference">
         <h3>引用速查</h3>
         <p class="hint">点击插入到光标位置。</p>
-        <input
-          v-model="query"
+        <TInput
+          class="dsl-reference-search"
+          :model-value="query"
           type="search"
           aria-label="搜索 DSL 引用"
           placeholder="搜索题目或别名"
+          clearable
+          @update:model-value="updateQuery"
         />
         <div class="dsl-reference-list">
           <button
@@ -341,21 +363,28 @@ onBeforeUnmount(() => {
         <strong>{{ validation.message }}</strong>
         <p class="hint">{{ validation.path }}</p>
       </div>
-      <button type="button" class="button" @click="source?.focus(validation.offset)">
+      <TButton
+        type="button"
+        theme="default"
+        variant="outline"
+        size="small"
+        @click="source?.focus(validation.offset)"
+      >
         定位问题
-      </button>
+      </TButton>
     </div>
     <div class="dsl-actions">
       <div>
         <div class="actions">
-          <button
+          <TButton
             type="button"
-            class="text-button danger-text"
+            theme="danger"
+            variant="text"
             :disabled="disabled"
             @click="restore"
           >
             恢复当前规则文本
-          </button>
+          </TButton>
           <p :class="pending ? 'accent' : 'hint'" role="status">
             {{
               pending
@@ -369,10 +398,40 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="actions">
-        <button type="button" class="button" :disabled="disabled || !pending" @click="apply">
+        <TButton
+          type="button"
+          theme="default"
+          variant="outline"
+          :disabled="disabled || !pending"
+          @click="apply"
+        >
           应用文本规则
-        </button>
+        </TButton>
       </div>
     </div>
   </div>
 </template>
+<style scoped>
+.dsl-reference-search {
+  width: 100%;
+  margin: 12px 0;
+}
+.dsl-toolbar :deep(.t-button:not(.t-button--theme-danger)),
+.dsl-actions :deep(.t-button:not(.t-button--theme-danger)) {
+  color: #a8a298;
+}
+.dsl-toolbar :deep(.t-button:not(.t-button--theme-danger):hover:not(:disabled)),
+.dsl-actions :deep(.t-button:not(.t-button--theme-danger):hover:not(:disabled)) {
+  color: #ede9df;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+.dsl-toolbar :deep(.t-button[aria-expanded='true']) {
+  color: #ede9df;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+.dsl-actions :deep(.t-button--variant-outline:not(.t-button--theme-danger)) {
+  color: #ede9df;
+  border-color: rgba(255, 255, 255, 0.28);
+  background-color: transparent;
+}
+</style>

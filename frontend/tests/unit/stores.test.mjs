@@ -209,24 +209,27 @@ test('appearance preference degrades safely when local storage read/write throws
   assert.equal(appearance.dark, true)
 })
 
-// setTheme 同步 data-theme、theme-color 与本地存储
-test('setTheme syncs data-theme, theme-color and local storage', (t) => {
+// setTheme 同步 data-theme、TDesign theme-mode、theme-color 与本地存储
+test('setTheme syncs data-theme, theme-mode, theme-color and local storage', (t) => {
   const env = installBrowserEnv(t)
   freshPinia()
   const appearance = useAppearance()
 
   appearance.setTheme('dark')
   assert.equal(env.document.documentElement.dataset.theme, 'dark')
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'dark')
   assert.equal(env.meta.getAttribute('content'), '#121210')
   assert.equal(env.localStorage.getItem('wenxu-theme'), 'dark')
 
   appearance.setTheme('light')
   assert.equal(env.document.documentElement.dataset.theme, 'light')
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'light')
   assert.equal(env.meta.getAttribute('content'), '#f5f2eb')
   assert.equal(env.localStorage.getItem('wenxu-theme'), 'light')
 
   appearance.setTheme('system')
   assert.equal(env.document.documentElement.dataset.theme, 'light')
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'light')
   assert.equal(env.localStorage.getItem('wenxu-theme'), 'system')
 })
 
@@ -239,13 +242,16 @@ test('system dark preference changes apply, while explicit light ignores the sys
 
   env.setSystemDark(true)
   assert.equal(appearance.dark, true)
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'dark')
 
   env.setSystemDark(false)
   assert.equal(appearance.dark, false)
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'light')
 
   appearance.setTheme('light')
   env.setSystemDark(true)
   assert.equal(appearance.dark, false)
+  assert.equal(env.document.documentElement.getAttribute('theme-mode'), 'light')
 })
 
 // 连续 show 重置计时器，只按最后一次提示计时

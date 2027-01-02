@@ -4,6 +4,7 @@
 <!-- 未匹配的路径展示明确出口。 -->
 <script setup lang="ts">
 import { RouterLink, useRouter } from 'vue-router'
+import { Button as TButton } from 'tdesign-vue-next'
 const router = useRouter()
 </script>
 <template>
@@ -12,8 +13,19 @@ const router = useRouter()
     <h1>这个页面不在这里</h1>
     <p>请确认链接是否完整，或返回工作台。</p>
     <div class="actions between">
-      <button type="button" class="button" @click="router.back()">返回上一页</button>
-      <RouterLink class="button button-primary" to="/">返回工作台</RouterLink>
+      <TButton theme="default" variant="outline" size="large" type="button" @click="router.back()">
+        返回上一页
+      </TButton>
+      <RouterLink v-slot="{ href, navigate }" custom to="/">
+        <TButton theme="primary" size="large" tag="a" :href="href" @click="navigate">
+          返回工作台
+        </TButton>
+      </RouterLink>
     </div>
   </section>
 </template>
+<style scoped>
+.empty-state .actions {
+  margin-top: 18px;
+}
+</style>

@@ -1,6 +1,6 @@
 # 受访者填写前端
 
-公开填写入口是 `/s/:id`。该路由命名为 `fill`，带有 `standalone: true`。在 [frontend/src/router.ts:76-82](../frontend/src/router.ts#L76-L82) 中，该路由被声明为懒加载 `FillView.vue`；在 `App.vue` 中，`standalone` 路由使用公共顶栏外壳，不显示工作台侧栏。页面从免登录的问卷说明开始，依次经过定时开放、登录限次和访问口令三种门禁，再显示题面或直接给出终态。填写会话、题面渲染、本地草稿和未决提交分别由 `FlowFields.vue`、`SurveyFields.vue`、`flow-inputs.ts`、`answers.ts`、`pending-submission.ts` 协作完成。
+公开填写入口是 `/s/:id`。该路由命名为 `fill`，带有 `standalone: true`。在 [frontend/src/router.ts:76-82](../frontend/src/router.ts#L76-L82) 中，该路由被声明为懒加载 `FillView.vue`；在 `App.vue` 中，`standalone` 路由使用公共顶栏外壳，不显示工作台顶栏导航与账户操作。页面从免登录的问卷说明开始，依次经过定时开放、登录限次和访问口令三种门禁，再显示题面或直接给出终态。填写会话、题面渲染、本地草稿和未决提交分别由 `FlowFields.vue`、`SurveyFields.vue`、`flow-inputs.ts`、`answers.ts`、`pending-submission.ts` 协作完成。
 
 ## 文件构成
 
@@ -142,6 +142,8 @@
 ## 题面渲染 SurveyFields
 
 `SurveyFields.vue` 接收 `v-model` 的 `Inputs` 镜像，以及 `document`、`errors`、`disabled`、`numbers`、`renderedTitles`、`renderedDescriptions` 属性；emit `change(id, value)` 与 `commit(id)`。[frontend/src/components/SurveyFields.vue:10-27](../frontend/src/components/SurveyFields.vue#L10-L27)
+
+答案输入保留原生问卷控件（`radio`、`checkbox`、`input`、`textarea` 与矩阵结构）；题卡上的清除等通用动作使用 TDesign 按钮。
 
 渲染规则：
 

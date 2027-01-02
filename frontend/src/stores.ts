@@ -69,7 +69,11 @@ export const useAppearance = defineStore('appearance', () => {
     () => preference.value === 'dark' || (preference.value === 'system' && systemDark.value),
   )
   function apply() {
-    document.documentElement.dataset.theme = dark.value ? 'dark' : 'light'
+    const root = document.documentElement
+    const mode = dark.value ? 'dark' : 'light'
+    root.dataset.theme = mode
+    // TDesign 设计令牌与数据属性共用同一份深浅偏好。
+    root.setAttribute('theme-mode', mode)
     document
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute('content', dark.value ? CANVAS_COLORS.dark : CANVAS_COLORS.light)

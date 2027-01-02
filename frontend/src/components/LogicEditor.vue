@@ -4,7 +4,20 @@
 <!-- 可视化配置和文本共用统一模型，未应用的文本在工作区切换时继续保留。 -->
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import type { DocumentLogic, Question, QuestionRule } from '../types'
+import {
+  Button as TButton,
+  Checkbox as TCheckbox,
+  RadioButton as TRadioButton,
+  RadioGroup as TRadioGroup,
+  Select as TSelect,
+} from 'tdesign-vue-next'
+import type {
+  ComputedVariable,
+  DocumentLogic,
+  LogicValueType,
+  Question,
+  QuestionRule,
+} from '../types'
 import { useEditorDraft } from '../editor-context'
 import { documentDiagnostic } from '../editor-logic'
 import { editWithPiping } from '../documents'
@@ -37,13 +50,22 @@ const ruleFields = {
   },
   validate: { title: '答案约束', description: '回答需要满足此条件，可引用本题的答案。' },
 } as const
-const types = {
-  boolean: '布尔',
-  number: '数字',
-  text: '文本',
-  choice: '单选值',
-  choices: '多选值',
-} as const
+const typeOptions: { value: LogicValueType; label: string }[] = [
+  { value: 'boolean', label: '布尔' },
+  { value: 'number', label: '数字' },
+  { value: 'text', label: '文本' },
+  { value: 'choice', label: '单选值' },
+  { value: 'choices', label: '多选值' },
+]
+function isLogicValueType(value: unknown): value is LogicValueType {
+  return typeOptions.some((option) => option.value === value)
+}
+function setVariableType(variable: ComputedVariable, value: unknown) {
+  if (isLogicValueType(value)) variable.value_type = value
+}
+function setSection(value: unknown) {
+  if (value === 'rules' || value === 'variables' || value === 'flow') section.value = value
+}
 const availableQuestions = computed(() =>
   props.questions.filter(
     (question) => !logic.value?.rules.some((rule) => rule.question_id === question.id),
@@ -145,21 +167,36 @@ function discardText() {
         <p class="hint">根据回答显示问题、计算结果，并安排填写路径。</p>
       </div>
       <div v-if="logic" class="actions">
-        <button
+        <TButton
           type="button"
-          class="text-button danger-text"
+          theme="danger"
+          variant="text"
           :disabled="disabled || textPending"
           @click="disable"
         >
           移除全部逻辑
-        </button>
+        </TButton>
         <div class="view-control" role="group" aria-label="规则编辑方式">
-          <button type="button" class="button" :aria-pressed="!textMode" @click="textMode = false">
+          <TButton
+            type="button"
+            theme="default"
+            variant="text"
+            size="small"
+            :aria-pressed="!textMode"
+            @click="textMode = false"
+          >
             可视化配置
-          </button>
-          <button type="button" class="button" :aria-pressed="textMode" @click="openText">
+          </TButton>
+          <TButton
+            type="button"
+            theme="default"
+            variant="text"
+            size="small"
+            :aria-pressed="textMode"
+            @click="openText"
+          >
             文本 DSL
-          </button>
+          </TButton>
         </div>
       </div>
     </div>
@@ -181,10 +218,10 @@ function discardText() {
           <p class="hint">用分页与条件分支组织不同的填写路径。</p>
         </div>
       </div>
-      <button type="button" class="button" :disabled="disabled" @click="enable">
+      <TButton type="button" theme="default" variant="outline" :disabled="disabled" @click="enable">
         <Icon name="plus" />
         开始配置规则
-      </button>
+      </TButton>
     </div>
     <template v-else>
       <p v-if="textPending && !textMode" class="notice">
@@ -207,25 +244,37 @@ function discardText() {
             <p v-if="diagnostic" class="hint">{{ diagnostic.path }}</p>
             <p v-else class="hint">可随时试填，检查规则实际生效的结果。</p>
           </div>
-          <button v-if="diagnostic" type="button" class="button" @click="locate">定位配置</button>
-        </div>
-        <div class="logic-tabs" role="group" aria-label="可视化配置分类">
-          <button type="button" :aria-pressed="section === 'rules'" @click="section = 'rules'">
-            题目规则
-            <span>{{ logic.rules.length }}</span>
-          </button>
-          <button
+          <TButton
+            v-if="diagnostic"
             type="button"
-            :aria-pressed="section === 'variables'"
-            @click="section = 'variables'"
+            theme="default"
+            variant="outline"
+            size="small"
+            @click="locate"
           >
-            计算变量
-            <span>{{ logic.variables.length }}</span>
-          </button>
-          <button type="button" :aria-pressed="section === 'flow'" @click="section = 'flow'">
-            页面流程
-            <span>{{ logic.flow?.nodes.length ?? 0 }}</span>
-          </button>
+            定位配置
+          </TButton>
+        </div>
+        <div class="logic-tabs">
+          <TRadioGroup
+            :value="section"
+            variant="outline"
+            aria-label="可视化配置分类"
+            @change="setSection"
+          >
+            <TRadioButton value="rules">
+              题目规则
+              <span class="logic-tab-count">{{ logic.rules.length }}</span>
+            </TRadioButton>
+            <TRadioButton value="variables">
+              计算变量
+              <span class="logic-tab-count">{{ logic.variables.length }}</span>
+            </TRadioButton>
+            <TRadioButton value="flow">
+              页面流程
+              <span class="logic-tab-count">{{ logic.flow?.nodes.length ?? 0 }}</span>
+            </TRadioButton>
+          </TRadioGroup>
         </div>
         <fieldset :disabled="disabled" style="border: 0; padding: 0; margin: 0; min-width: 0">
           <div v-if="section === 'rules'" class="form-stack">
@@ -234,23 +283,30 @@ function discardText() {
                 <h3>题目规则</h3>
                 <p class="hint">先选择一道题，再设置它在什么情况下显示或必填。</p>
               </div>
-              <button
+              <TButton
                 type="button"
-                class="button"
-                :disabled="!availableQuestions.length"
+                theme="default"
+                variant="outline"
+                :disabled="disabled || !availableQuestions.length"
                 @click="addRule()"
               >
                 <Icon name="plus" />
                 添加规则
-              </button>
+              </TButton>
             </div>
             <div v-if="!logic.rules.length" class="logic-empty">
               <Icon name="document" />
               <h3>每位填写者，只回答相关的问题</h3>
               <p class="hint">例如：选中“其他”后显示补充说明，或在评分较低时追问原因。</p>
-              <button type="button" class="button" :disabled="!questions.length" @click="addRule()">
+              <TButton
+                type="button"
+                theme="default"
+                variant="outline"
+                :disabled="disabled || !questions.length"
+                @click="addRule()"
+              >
                 创建第一条规则
-              </button>
+              </TButton>
             </div>
             <section
               v-for="(rule, index) in logic.rules"
@@ -278,14 +334,17 @@ function discardText() {
                     />
                   </label>
                 </div>
-                <button
+                <TButton
                   type="button"
-                  class="icon-button danger-text"
+                  theme="danger"
+                  variant="text"
+                  shape="square"
+                  :disabled="disabled"
                   :aria-label="`删除规则 ${index + 1}`"
                   @click="logic.rules.splice(index, 1)"
                 >
                   <Icon name="trash" />
-                </button>
+                </TButton>
               </div>
               <div
                 v-for="(details, field) in ruleFields"
@@ -293,17 +352,18 @@ function discardText() {
                 class="rule-field"
                 :class="{ enabled: rule[field] != null }"
               >
-                <label class="rule-toggle">
-                  <input
-                    type="checkbox"
+                <div class="rule-toggle">
+                  <TCheckbox
                     :checked="rule[field] != null"
+                    :disabled="disabled"
                     @change="toggleRule(rule, field)"
-                  />
-                  <span>
-                    <strong>{{ details.title }}</strong>
-                    <span class="hint">{{ details.description }}</span>
-                  </span>
-                </label>
+                  >
+                    <span class="rule-toggle-copy">
+                      <strong>{{ details.title }}</strong>
+                      <span class="hint">{{ details.description }}</span>
+                    </span>
+                  </TCheckbox>
+                </div>
                 <ConditionBuilder
                   v-if="rule[field] != null"
                   v-model="rule[field]"
@@ -319,15 +379,16 @@ function discardText() {
                 <h3>计算变量</h3>
                 <p class="hint">复用评分或判断结果。变量会按依赖顺序自动计算。</p>
               </div>
-              <button
+              <TButton
                 type="button"
-                class="button"
+                theme="default"
+                variant="outline"
                 :disabled="disabled || logic.variables.length >= 100"
                 @click="addVariable"
               >
                 <Icon name="plus" />
                 添加变量
-              </button>
+              </TButton>
             </div>
             <div v-if="!logic.variables.length" class="logic-empty">
               <Icon name="chart" />
@@ -346,21 +407,25 @@ function discardText() {
                   变量 {{ index + 1 }}
                   <code class="hint">v{{ index + 1 }}</code>
                 </strong>
-                <button
+                <TButton
                   type="button"
-                  class="text-button danger-text"
+                  theme="danger"
+                  variant="text"
+                  :disabled="disabled"
                   @click="removeVariable(index)"
                 >
                   删除变量
-                </button>
+                </TButton>
               </div>
               <label class="field">
                 值类型
-                <select v-model="variable.value_type">
-                  <option v-for="(label, type) in types" :key="type" :value="type">
-                    {{ label }}
-                  </option>
-                </select>
+                <TSelect
+                  :model-value="variable.value_type"
+                  :options="typeOptions"
+                  :disabled="disabled"
+                  :aria-label="`变量 ${index + 1} 的值类型`"
+                  @update:model-value="setVariableType(variable, $event)"
+                />
               </label>
               <ExpressionEditor
                 v-model="variable.expression"
@@ -391,3 +456,22 @@ function discardText() {
     </template>
   </section>
 </template>
+<style scoped>
+.logic-tab-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+}
+.rule-toggle-copy {
+  display: grid;
+  gap: 4px;
+}
+.rule-toggle :deep(.t-checkbox) {
+  align-items: flex-start;
+}
+</style>

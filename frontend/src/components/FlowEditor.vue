@@ -3,8 +3,9 @@
 <!-- [主提交通道在哪] 流程编辑不设主按钮，修改即时写回；顶部唯一主按钮仍是编辑器固定栏的「发布问卷」。 -->
 <!-- 页面顺序和出口由作者显式配置，结构变化后保留失效引用供定位修复。 -->
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useEditorDraft } from '../editor-context'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Button as TButton, Select as TSelect, Textarea as TTextarea } from 'tdesign-vue-next'
+import { editorDisabledKey, useEditorDraft } from '../editor-context'
 import { flowErrorNodeIds, pipingCandidates } from '../editor-logic'
 import type { PipingCandidate } from '../editor-logic'
 import {
@@ -23,6 +24,7 @@ import type {
   FlowBranch,
   FlowDefinition,
   FlowNode,
+  FlowOutcome,
   Question,
   SurveyDocument,
 } from '../types'
@@ -35,10 +37,16 @@ import Icon from './Icon.vue'
 const flow = defineModel<FlowDefinition | null | undefined>({ required: true })
 const props = defineProps<{ questions: Question[]; variables: ComputedVariable[] }>()
 const getDraft = useEditorDraft()
+const locked = inject(editorDisabledKey, ref(false))
 const overviewMode = ref<'dag' | 'list'>('dag')
 const openEndPipingNodeId = ref<string | null>(null)
-const endMessageInputs = new Map<string, HTMLTextAreaElement>()
+const endMessageFields = new Map<string, HTMLElement>()
 const rootRef = ref<HTMLElement>()
+type EndNode = Extract<FlowNode, { type: 'end' }>
+const outcomeOptions: { value: FlowOutcome; label: string }[] = [
+  { value: 'complete', label: '完成填写，允许确认提交' },
+  { value: 'screen_out', label: '筛选结束（落库为甄别记录，计入总收卷）' },
+]
 
 const errorNodeIds = computed(() =>
   flow.value
@@ -58,8 +66,11 @@ function endPipingOptions(nodeId: string): PipingCandidate[] {
 }
 
 function setEndMessageRef(nodeId: string, el: unknown) {
-  if (el instanceof HTMLTextAreaElement) endMessageInputs.set(nodeId, el)
-  else endMessageInputs.delete(nodeId)
+  if (el instanceof HTMLElement) endMessageFields.set(nodeId, el)
+  else endMessageFields.delete(nodeId)
+}
+function endMessageTextarea(nodeId: string) {
+  return endMessageFields.get(nodeId)?.querySelector('textarea') ?? null
 }
 
 function handleDocumentPointerDown(event: PointerEvent) {
@@ -193,15 +204,15 @@ function removeFlow() {
     })
   }
 }
-function updateEndMessage(node: Extract<FlowNode, { type: 'end' }>, value: string) {
+function updateEndMessage(node: EndNode, value: string) {
   if (value === '') delete node.message
   else node.message = value
 }
-async function insertEndPiping(
-  node: Extract<FlowNode, { type: 'end' }>,
-  candidate: PipingCandidate,
-) {
-  const textarea = endMessageInputs.get(node.id)
+function updateOutcome(node: EndNode, value: unknown) {
+  if (value === 'complete' || value === 'screen_out') node.outcome = value
+}
+async function insertEndPiping(node: EndNode, candidate: PipingCandidate) {
+  const textarea = endMessageTextarea(node.id)
   const current = node.message ?? ''
   const startPos = textarea?.selectionStart ?? current.length
   const endPos = textarea?.selectionEnd ?? startPos
@@ -211,7 +222,7 @@ async function insertEndPiping(
   )
   openEndPipingNodeId.value = null
   await nextTick()
-  const nextInput = endMessageInputs.get(node.id)
+  const nextInput = endMessageTextarea(node.id)
   if (nextInput) {
     const caret = startPos + candidate.snippet.length
     nextInput.focus()
@@ -226,21 +237,40 @@ async function insertEndPiping(
         <h3>页面流程</h3>
         <p class="hint">组织填写步骤，让不同的回答走向合适的问题。</p>
       </div>
-      <button v-if="flow" type="button" class="text-button danger-text" @click="removeFlow">
+      <TButton
+        v-if="flow"
+        type="button"
+        theme="danger"
+        variant="text"
+        :disabled="locked"
+        @click="removeFlow"
+      >
         移除页面流程
-      </button>
+      </TButton>
     </div>
     <div v-if="!flow" class="logic-empty">
       <span class="template-icon teal"><Icon name="grid" /></span>
       <h3>把问卷分成轻松的几个步骤</h3>
       <p class="hint">目前全部可见题目在同一页。可以先分页，再添加条件分支。</p>
       <div class="actions">
-        <button type="button" class="button" :disabled="!questions.length" @click="start(true)">
+        <TButton
+          type="button"
+          theme="default"
+          variant="outline"
+          :disabled="locked || !questions.length"
+          @click="start(true)"
+        >
           每题一页
-        </button>
-        <button type="button" class="button" :disabled="!questions.length" @click="start()">
+        </TButton>
+        <TButton
+          type="button"
+          theme="default"
+          variant="outline"
+          :disabled="locked || !questions.length"
+          @click="start()"
+        >
           从一个页面开始
-        </button>
+        </TButton>
       </div>
     </div>
     <template v-else>
@@ -249,22 +279,28 @@ async function insertEndPiping(
           点击图中或列表节点平滑定位对应配置；出口只能前往后续节点，多路出口可汇合至同一页。
         </p>
         <div class="view-control" role="group" aria-label="流程概览视图">
-          <button
+          <TButton
             type="button"
-            class="button"
+            theme="default"
+            variant="text"
+            size="small"
+            :disabled="locked"
             :aria-pressed="overviewMode === 'dag'"
             @click="overviewMode = 'dag'"
           >
             DAG 拓扑图
-          </button>
-          <button
+          </TButton>
+          <TButton
             type="button"
-            class="button"
+            theme="default"
+            variant="text"
+            size="small"
+            :disabled="locked"
             :aria-pressed="overviewMode === 'list'"
             @click="overviewMode = 'list'"
           >
             紧凑列表
-          </button>
+          </TButton>
         </div>
       </div>
       <FlowDagGraph
@@ -322,33 +358,40 @@ async function insertEndPiping(
             {{ nodeTypeNames[node.type] }}
           </h3>
           <div class="actions">
-            <button
+            <TButton
               type="button"
-              class="icon-button"
-              :disabled="index === 0"
+              theme="default"
+              variant="text"
+              shape="square"
+              :disabled="locked || index === 0"
               :aria-label="`上移节点 ${index + 1}`"
               @click="move(index, -1)"
             >
               <Icon name="up" />
-            </button>
-            <button
+            </TButton>
+            <TButton
               type="button"
-              class="icon-button"
-              :disabled="index === flow.nodes.length - 1"
+              theme="default"
+              variant="text"
+              shape="square"
+              :disabled="locked || index === flow.nodes.length - 1"
               :aria-label="`下移节点 ${index + 1}`"
               @click="move(index, 1)"
             >
               <Icon name="down" />
-            </button>
-            <button
+            </TButton>
+            <TButton
               type="button"
-              class="icon-button danger-text"
+              theme="danger"
+              variant="text"
+              shape="square"
               style="margin-left: 8px"
+              :disabled="locked"
               :aria-label="`删除节点 ${index + 1}`"
               @click="removeNode(index)"
             >
               <Icon name="trash" />
-            </button>
+            </TButton>
           </div>
         </div>
         <template v-if="node.type === 'page'">
@@ -364,20 +407,22 @@ async function insertEndPiping(
               空页面，请在题目归属中分配题目。
             </span>
           </div>
-          <button
+          <TButton
             v-for="id in node.question_ids.filter(
               (id) => !questions.some((question) => question.id === id),
             )"
             :key="id"
             type="button"
-            class="text-button danger-text"
+            theme="danger"
+            variant="text"
+            :disabled="locked"
             @click="node.question_ids = node.question_ids.filter((questionId) => questionId !== id)"
           >
             移除失效题目引用
-          </button>
+          </TButton>
           <label class="field">
             填写后前往
-            <FlowTarget v-model="node.next" :nodes="flow.nodes" :index="index" />
+            <FlowTarget v-model="node.next" :nodes="flow.nodes" :index="index" label="填写后前往" />
           </label>
         </template>
         <template v-else-if="node.type === 'branch'">
@@ -390,22 +435,24 @@ async function insertEndPiping(
             <div class="actions between">
               <strong>条件 {{ branchIndex + 1 }}</strong>
               <div class="actions">
-                <button
+                <TButton
                   type="button"
-                  class="text-button"
-                  :disabled="branchIndex === 0"
+                  theme="default"
+                  variant="text"
+                  :disabled="locked || branchIndex === 0"
                   @click="raiseBranch(node.branches, branchIndex)"
                 >
                   提高优先级
-                </button>
-                <button
+                </TButton>
+                <TButton
                   type="button"
-                  class="text-button danger-text"
-                  :disabled="node.branches.length <= 1"
+                  theme="danger"
+                  variant="text"
+                  :disabled="locked || node.branches.length <= 1"
                   @click="node.branches.splice(branchIndex, 1)"
                 >
                   删除条件
-                </button>
+                </TButton>
               </div>
             </div>
             <ConditionBuilder
@@ -415,32 +462,46 @@ async function insertEndPiping(
             />
             <label class="field">
               成立时前往
-              <FlowTarget v-model="branch.target" :nodes="flow.nodes" :index="index" />
+              <FlowTarget
+                v-model="branch.target"
+                :nodes="flow.nodes"
+                :index="index"
+                label="成立时前往"
+              />
             </label>
           </section>
-          <button
+          <TButton
             type="button"
-            class="text-button accent"
-            :disabled="node.branches.length >= 16"
+            theme="default"
+            variant="text"
+            :disabled="locked || node.branches.length >= 16"
             @click="
               node.branches.push({ when: { op: 'boolean', value: true }, target: node.otherwise })
             "
           >
             <Icon name="plus" />
             添加分支条件
-          </button>
+          </TButton>
           <label class="field">
             以上条件均不成立时
-            <FlowTarget v-model="node.otherwise" :nodes="flow.nodes" :index="index" />
+            <FlowTarget
+              v-model="node.otherwise"
+              :nodes="flow.nodes"
+              :index="index"
+              label="以上条件均不成立时"
+            />
           </label>
         </template>
         <template v-else>
           <label class="field">
             结束方式
-            <select v-model="node.outcome">
-              <option value="complete">完成填写，允许确认提交</option>
-              <option value="screen_out">筛选结束（落库为甄别记录，计入总收卷）</option>
-            </select>
+            <TSelect
+              :model-value="node.outcome"
+              :options="outcomeOptions"
+              :disabled="locked"
+              :aria-label="`结束节点 ${index + 1} 的结束方式`"
+              @update:model-value="updateOutcome(node, $event)"
+            />
           </label>
           <p v-if="node.outcome === 'screen_out'" class="hint">
             筛选结束同样返回回执并计入总收卷，但不计入各题统计与分母。
@@ -482,19 +543,22 @@ async function insertEndPiping(
                 </div>
               </div>
             </div>
-            <textarea
-              :id="`end-message-${node.id}`"
-              :ref="(el) => setEndMessageRef(node.id, el)"
-              :value="node.message ?? ''"
-              rows="2"
-              maxlength="1000"
-              :placeholder="
-                node.outcome === 'screen_out'
-                  ? '抱歉，本次调研仅面向大二选课同学，感谢参与。'
-                  : '留空则使用问卷默认结束语，例如：感谢完成问卷，请凭回执编号领取纪念品。'
-              "
-              @input="updateEndMessage(node, ($event.target as HTMLTextAreaElement).value)"
-            />
+            <div :ref="(el) => setEndMessageRef(node.id, el)">
+              <TTextarea
+                :id="`end-message-${node.id}`"
+                :model-value="node.message ?? ''"
+                :disabled="locked"
+                :maxlength="1000"
+                :autosize="{ minRows: 2, maxRows: 6 }"
+                :placeholder="
+                  node.outcome === 'screen_out'
+                    ? '抱歉，本次调研仅面向大二选课同学，感谢参与。'
+                    : '留空则使用问卷默认结束语，例如：感谢完成问卷，请凭回执编号领取纪念品。'
+                "
+                :aria-label="`结束节点 ${index + 1} 的自定义结束语`"
+                @update:model-value="updateEndMessage(node, $event)"
+              />
+            </div>
           </div>
           <p class="hint">
             留空时自动回退到{{
@@ -508,22 +572,30 @@ async function insertEndPiping(
           <span class="hint">
             {{ insertionExit(node) ? '在后面插入' : '先为此节点设置出口，才能在后面插入' }}
           </span>
-          <button
+          <TButton
             v-for="(label, type) in nodeTypeShortNames"
             :key="type"
             type="button"
-            class="text-button"
-            :disabled="flow.nodes.length >= 256 || !insertionExit(node)"
+            theme="default"
+            variant="text"
+            :disabled="locked || flow.nodes.length >= 256 || !insertionExit(node)"
             @click="addNode(index, type)"
           >
             <Icon name="plus" />
             {{ label }}
-          </button>
+          </TButton>
         </div>
       </section>
-      <button v-if="!flow.nodes.length" type="button" class="button" @click="start()">
+      <TButton
+        v-if="!flow.nodes.length"
+        type="button"
+        theme="default"
+        variant="outline"
+        :disabled="locked"
+        @click="start()"
+      >
         重新建立流程
-      </button>
+      </TButton>
     </template>
   </div>
 </template>
