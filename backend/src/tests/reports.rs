@@ -474,10 +474,8 @@ fn number_statistics_exclude_missing_but_treat_zero_as_valid() {
     }
 }
 
-/// 评分统计按分值升序给出分布与均值
-#[test]
-fn rating_statistics_report_distribution_in_ascending_order_with_mean() {
-    let 题 = 题目(
+fn 评分题目() -> Question {
+    题目(
         Uuid::new_v4(),
         "评分题",
         QuestionKind::Rating {
@@ -486,7 +484,13 @@ fn rating_statistics_report_distribution_in_ascending_order_with_mean() {
             min_label: "很差".to_owned(),
             max_label: "很好".to_owned(),
         },
-    );
+    )
+}
+
+/// 评分统计按分值升序给出分布与均值
+#[test]
+fn rating_statistics_report_distribution_in_ascending_order_with_mean() {
+    let 题 = 评分题目();
     let 时间 = 时刻("2026-10-20T00:00:00Z");
     let rows = vec![
         单题行(时间, 题.id, Some(json!(5)), AnswerState::Answered),
@@ -519,6 +523,35 @@ fn rating_statistics_report_distribution_in_ascending_order_with_mean() {
     }
 }
 
+/// 无有效评分时分布为空且均值缺失
+#[test]
+fn rating_statistics_without_answered_values_keep_empty_distribution_and_no_mean() {
+    let 题 = 评分题目();
+    let 时间 = 时刻("2026-10-20T00:00:00Z");
+    let rows = vec![
+        单题行(时间, 题.id, None, AnswerState::Unanswered),
+        单题行(时间, 题.id, None, AnswerState::Skipped),
+    ];
+    let 统计 = summarize_question(&题, &rows).expect("统计成功");
+    assert_eq!(统计.answered_count, 0);
+    assert_eq!(统计.applicable_count, 1);
+    assert_eq!(统计.unanswered_count, 1);
+    assert_eq!(统计.skipped_count, 1);
+    match 统计.statistics {
+        QuestionStatisticsData::Rating {
+            min,
+            max,
+            distribution,
+            mean,
+        } => {
+            assert_eq!((min, max), (1, 5));
+            assert!(distribution.is_empty(), "无有效评分时分布必须为空");
+            assert_eq!(mean, None, "无有效评分时均值缺失");
+        }
+        _ => panic!("评分题必须返回评分统计"),
+    }
+}
+
 /// 空样本集返回零计数与空统计
 #[test]
 fn empty_sample_set_returns_zero_counts_and_empty_statistics() {
@@ -533,16 +566,7 @@ fn empty_sample_set_returns_zero_counts_and_empty_statistics() {
         },
     );
     let 数字 = 数字题目("数字");
-    let 评分 = 题目(
-        Uuid::new_v4(),
-        "评分",
-        QuestionKind::Rating {
-            min: 1,
-            max: 5,
-            min_label: String::new(),
-            max_label: String::new(),
-        },
-    );
+    let 评分 = 评分题目();
     let 文本 = 题目(
         Uuid::new_v4(),
         "文本",

@@ -1627,7 +1627,7 @@ fn summarize_complete_question<R: ReportRow>(
         }
         QuestionKind::Rating { min, max, .. } => {
             let mut distribution = BTreeMap::<i32, u64>::new();
-            let mut sum = 0.0;
+            let mut sum: i128 = 0;
             for &row in rows {
                 if let Some(value) = observe_row(
                     row,
@@ -1637,9 +1637,9 @@ fn summarize_complete_question<R: ReportRow>(
                     &mut skipped_count,
                 )? {
                     // 写入前已校验整数与 i32 范围；规范化 JSON 可能保存为 0.0。
-                    let value = value.as_f64().ok_or_else(invalid_stored_answer)?;
-                    *distribution.entry(value as i32).or_default() += 1;
-                    sum += value;
+                    let value = value.as_f64().ok_or_else(invalid_stored_answer)? as i32;
+                    *distribution.entry(value).or_default() += 1;
+                    sum += i128::from(value);
                 }
             }
             QuestionStatisticsData::Rating {
@@ -1649,7 +1649,11 @@ fn summarize_complete_question<R: ReportRow>(
                     .into_iter()
                     .map(|(value, count)| RatingFrequency { value, count })
                     .collect(),
-                mean: (answered_count > 0).then_some(sum / answered_count as f64),
+                mean: if answered_count == 0 {
+                    None
+                } else {
+                    Some(sum as f64 / answered_count as f64)
+                },
             }
         }
         QuestionKind::MatrixSingle {
