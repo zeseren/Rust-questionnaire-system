@@ -132,16 +132,18 @@ impl VersionCache {
 
     fn get(&self, key: (Uuid, Uuid)) -> Option<Arc<PublishedVersion>> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = entries.iter().position(|(cached, _)| *cached == key)?;
-        let entry = entries.remove(index);
-        let version = Arc::clone(&entry.1);
-        entries.push(entry);
+        let index = entries.iter().rposition(|(cached, _)| *cached == key)?;
+        let version = Arc::clone(&entries[index].1);
+        if index + 1 != entries.len() {
+            let entry = entries.remove(index);
+            entries.push(entry);
+        }
         Some(version)
     }
 
     fn put(&self, key: (Uuid, Uuid), version: Arc<PublishedVersion>) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = entries.iter().position(|(cached, _)| *cached == key) {
+        if let Some(index) = entries.iter().rposition(|(cached, _)| *cached == key) {
             entries.remove(index);
         } else if entries.len() >= Self::CAPACITY {
             entries.remove(0);
@@ -358,4 +360,36 @@ pub(crate) fn ensure_collecting(
         return Err(AppError::conflict("collection_closed", "问卷已关闭回收"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PublishedVersion, VersionCache};
+    use crate::{domain::PreparedDocument, tests::support::survey_document};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// 反复命中最早条目后，新问卷只应挤掉次早条目；同一版本号不能跨问卷命中。
+    #[test]
+    fn version_cache_promotes_hits_and_isolates_surveys() {
+        let cache = VersionCache::new();
+        let version = Arc::new(PublishedVersion {
+            id: Uuid::new_v4(),
+            number: 1,
+            prepared: PreparedDocument::new(survey_document()).expect("最小题面应可编译"),
+        });
+        let key = |survey| (Uuid::from_u128(survey), version.id);
+        let capacity = VersionCache::CAPACITY as u128;
+        for survey in 1..=capacity {
+            cache.put(key(survey), Arc::clone(&version));
+        }
+        assert!(cache.get(key(1)).is_some());
+        assert!(cache.get(key(1)).is_some());
+        let new_key = key(capacity + 1);
+        assert!(cache.get(new_key).is_none());
+        cache.put(new_key, Arc::clone(&version));
+        assert!(cache.get(key(1)).is_some());
+        assert!(cache.get(key(2)).is_none());
+        assert!(cache.get(new_key).is_some());
+    }
 }

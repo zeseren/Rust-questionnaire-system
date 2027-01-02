@@ -265,7 +265,7 @@ pub(crate) fn admit_bucket<K: Copy + Eq + Hash>(
 ) -> AppResult<()> {
     let mut buckets = buckets.lock().unwrap_or_else(PoisonError::into_inner);
     // 只有新键才需要腾位置：已存在的键继续按自己的窗口计数，不会被淘汰重置。
-    if !buckets.contains_key(&key) && buckets.len() >= capacity {
+    if buckets.len() >= capacity && !buckets.contains_key(&key) {
         buckets.retain(|_, window| now.saturating_duration_since(window.started) < WINDOW);
         // 60 秒内仍被活跃键占满（大量随机 IPv6 或问卷 ID）时淘汰最早开始的窗口，
         // 既保持映射不突破上限，也不重置其它仍在生效的计数。

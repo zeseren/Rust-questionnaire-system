@@ -22,5 +22,5 @@ mod pg_integration;
 mod reports;
 mod security_and_router;
 mod stats_math;
-mod support;
+pub(super) mod support;
 mod surveys_and_submissions;
