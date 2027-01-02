@@ -78,7 +78,7 @@ CREATE INDEX sessions_expiry ON sessions(expires_at);
 
 - 非 UTF-8 的 `Cookie` 头单独跳过，不影响其他头中的合法会话。
 - 用 `Cookie::split_parse` 解析每条头，只识别名为 `session` 的 Cookie。
-- 秘密必须恰好 64 位且全部为 ASCII 十六进制字符。
+- 秘密必须恰好 64 位且全部为 ASCII 十六进制字符（经 `cookie.value_raw()` 读取原始值，不做百分号解码；`is_ascii_hexdigit()` 允许大小写十六进制，而 `new_session_token()` 仅生成小写）。
 - 同名 `session` Cookie 重复出现（同头或跨头）或任意 `session` 值格式非法时，整体返回 `None`，不选取其中任意一个作为身份。
 
 ### 认证提取器
@@ -102,7 +102,7 @@ authenticate(headers, &state.db).await
 | 方法与路径 | 认证要求 | 限流桶 | 成功响应 | 主要失败 |
 | --- | --- | --- | --- | --- |
 | `POST /api/auth/register` | 无 | 认证桶 | `201 UserProfile`，不建立会话 | `409 username_taken`、`422 validation_failed`、`403 csrf_rejected`、`429 rate_limited` |
-| `POST /api/auth/login` | 无 | 认证桶 | `200 UserProfile` + `Set-Cookie: session=...` | `401 invalid_credentials`、`403 csrf_rejected`、`429 rate_limited` |
+| `POST /api/auth/login` | 无 | 认证桶 | `200 UserProfile` + `Set-Cookie: session=...` | `401 invalid_credentials`、`403 csrf_rejected`、`429 rate_limited`（OpenAPI 亦标注 `422`，但 handler 将用户名/密码格式错误统一映射为 `401 invalid_credentials`） |
 | `POST /api/auth/logout` | 不要求有效会话 | 无限流 | `204` + 清除 Cookie | `403 csrf_rejected` |
 | `GET /api/auth/me` | `AuthUser` | 无限流 | `200 UserProfile` | `401 unauthorized` |
 | `PUT /api/auth/password` | `AuthUser` | 无限流 | `204` + 清除 Cookie，撤销全部会话 | `401 invalid_credentials` / `unauthorized`、`422 validation_failed`、`403 csrf_rejected` |
@@ -166,7 +166,7 @@ authenticate(headers, &state.db).await
 
 认证模块只负责确认“当前是谁”，资源级授权分布在各自业务模块：
 
-- **问卷管理**（`surveys.rs`）所有路由使用 `AuthUser`，业务查询与写入以 `owner_id = user.id` 为条件；非本人问卷表现为 `404 not_found`。
+- **问卷管理**（`surveys.rs`）所有路由使用 `AuthUser`，业务查询与写入以 `owner_id = user.id` 为条件；非本人问卷表现为 `404 not_found`。写路径对本人元数据行加 `FOR UPDATE` 锁，只读复制（`copy_survey`）与版本列表（`list_versions`）使用 `RepeatableRead + ReadOnly` 快照。
 - **报表与导出**（`reports.rs`）同样使用 `AuthUser` 并以所有者身份查询问卷。
 - **平台治理**（`admin.rs`）所有路由在使用 `AuthUser` 后调用 `require_admin`，非管理员返回 `403 forbidden`（“没有执行此操作的权限”）。治理操作约束、禁用账号删除会话与审计记录的完整链路见 [governance.md](governance.md)。
 - **禁用账号**：管理员禁用用户时，在同一事务中更新 `disabled = true` 并删除该用户全部会话、写入审计；管理员不能修改自己的状态。被禁用账号的既有 Cookie 立即失效。
@@ -181,7 +181,7 @@ authenticate(headers, &state.db).await
 
 1. 合并 `auth`、`surveys`、`submissions`、`plaza`、`reports`、`admin` 子路由与 `/health`，由 `OpenApiRouter` 生成文档并加入 `/api/openapi.json` 路由。
 2. 设置 `fallback` 返回 `404 not_found`，`method_not_allowed_fallback` 返回 `405 method_not_allowed`（“不支持此请求方法”）。
-3. 挂载 `DefaultBodyLimit::max(1 MiB)`；公开提交路由自身另有更小的答卷体上限。
+3. 挂载 `DefaultBodyLimit::max(1 MiB)`（`DEFAULT_BODY_LIMIT`）；`surveys::router()` 对 `list, create` 路由组与 `save_draft` 放宽至 `MAX_DRAFT_BYTES = 8 MiB`；`submissions::router()` 显式挂载 `domain::MAX_SUBMISSION_BYTES = 1 MiB`（与全局默认值相同）。
 4. 最外层挂载 `security::guard`。
 
 `guard` 调用 `security::check(&state, &request)`：
@@ -213,7 +213,7 @@ authenticate(headers, &state.db).await
 | 桶字段 | 键 | 上限 | 触发条件 |
 | --- | --- | --- | --- |
 | `auth` | 当日加盐盲化客户端 IP 摘要 | `AUTH_REQUESTS_PER_MINUTE`（默认 60） | 非安全方法且路径精确等于 `/api/auth/login` 或 `/api/auth/register` |
-| `submissions` | （盲化客户端 IP 摘要，问卷 UUID） | `SUBMISSIONS_PER_MINUTE`（默认 600） | `POST` 且路径匹配 `/api/public/surveys/{id}/responses` |
+| `submissions` | （盲化客户端 IP 摘要，问卷 UUID） | `SUBMISSIONS_PER_MINUTE`（默认 600） | `POST` 且路径以 `/api/public/surveys/` 开头并以 `/responses` 结尾 |
 | `access_codes` | （盲化客户端 IP 摘要，问卷 UUID） | 常量 `ACCESS_CODE_ATTEMPTS_PER_MINUTE = 20` | 业务 handler 调用 `security::admit_access_code` |
 
 共同规则：
@@ -282,7 +282,7 @@ authenticate(headers, &state.db).await
 - 不可解码（非 UTF-8）的环境变量视为非法文本并点名对应变量。
 - 仓库根目录的 [.env.example](../.env.example) 列出了这些配置项的示例值与默认说明。
 
-`Config` 中的 `auth_requests_per_minute` 注释写作“整个单实例每分钟允许的注册/登录请求数”，当前实现实际按盲化客户端 IP 分桶计数，桶存储在单实例内存中。
+`Config` 中的 `auth_requests_per_minute` 与 `submissions_per_minute` 注释均写作“整个单实例每分钟允许的……请求数”，当前实现实际分别按盲化客户端 IP、以及（盲化客户端 IP，问卷 UUID）分桶计数，桶存储在单实例内存中。
 
 ## 前端消费
 
@@ -348,10 +348,10 @@ authenticate(headers, &state.db).await
 后端测试位于 `backend/src/tests/`，除门控的集成测试外均为纯内存运行，不需要 PostgreSQL：
 
 - [backend/src/tests/auth_and_admin.rs](../backend/src/tests/auth_and_admin.rs)：用户名大小写与 3—32 位边界、密码 8—128 字符边界（含 Emoji 按字符计数）、Argon2id 加盐与验证、损坏摘要返回内部错误且不泄露原文、会话秘密为 64 位小写十六进制且每次不同、SHA-256 摘要确定性、`session_token` 对单 Cookie/多 Cookie/重复同名/长度与十六进制非法的处理、`session_cookie` 固定属性与清除 Cookie、`UserProfile` 仅含 `id/username/role`、`require_admin` 拒绝普通用户，以及治理原因与筛选参数校验。
-- [backend/src/tests/security_and_router.rs](../backend/src/tests/security_and_router.rs)：`GET/HEAD/OPTIONS` 免 CSRF 与限流、写方法缺少或错误 `Origin`/`X-CSRF-Protection` 返回 `403 csrf_rejected`、CSRF 失败不消耗配额、认证桶与提交桶独立、登录与注册共用桶、退出与改密不受认证限流、`TRUST_PROXY` 开启时按最后一条转发头最右有效项分桶、关闭时忽略转发头、提交桶按问卷独立、普通写路径不入桶、60 秒窗口边界重置、桶满淘汰最早窗口、互斥锁中毒后恢复、OpenAPI 路由表与 `cookieAuth` 方案、404/405、健康检查 503、统一安全响应头与无 CORS、访问口令 20 次/分钟限流及按问卷加域的常量时间核验。
+- [backend/src/tests/security_and_router.rs](../backend/src/tests/security_and_router.rs)：`GET/HEAD/OPTIONS` 免 CSRF 与限流、写方法缺少或错误 `Origin`/`X-CSRF-Protection` 返回 `403 csrf_rejected`、CSRF 失败不消耗配额、认证桶与提交桶独立、登录与注册共用桶、退出与改密不受认证限流、`TRUST_PROXY` 开启时按最后一条转发头最右有效项分桶、关闭时忽略转发头、提交桶按问卷独立、普通写路径不入桶、60 秒窗口边界重置、桶满淘汰最早窗口、互斥锁中毒后恢复、OpenAPI 32 条核心路由表与 `cookieAuth` 方案、404/405、健康检查 503、统一安全响应头与无 CORS、访问口令 20 次/分钟限流及按问卷加域的常量时间核验。
 - [backend/src/tests/config.rs](../backend/src/tests/config.rs)：仅设置 `DATABASE_URL` 时的默认值、`DATABASE_URL` 必填与协议校验、`PUBLIC_ORIGIN` 裸 origin 校验、本机 `http` 放行与非本机 `http` 需 `ALLOW_INSECURE_HTTP=true`、HTTPS 与 `COOKIE_SECURE` 一致性、布尔值严格解析、`LISTEN_ADDR` 格式、会话有效期与限流次数边界、不可解码环境变量的报错文案。
 - [backend/src/tests/error_and_http.rs](../backend/src/tests/error_and_http.rs)：非法 JSON、未知字段（含注册附带 `role`）、缺失内容类型映射为 `400 invalid_json`，超过请求体上限映射为 `413 body_too_large`，内部错误响应不泄露原始输入且带 `x-error-id`。
-- 其余测试（`surveys_and_submissions.rs`、`reports.rs`、`stats_math.rs`）覆盖业务与权限相关校验；`pg_integration.rs` 在设置 `TEST_DATABASE_URL` 时运行真实 PostgreSQL 隔离 schema 测试，其中通过 `auth::new_session_token()`、`auth::hash_secret()` 直接向 `sessions` 表写入会话并携带 `Cookie: session=...` 发起真实 HTTP 请求，写请求固定附带同源 `Origin` 与 `X-CSRF-Protection: 1`。
+- 其余测试（`surveys_and_submissions.rs`、`reports.rs`、`stats_math.rs`）覆盖业务与权限相关校验（其中 `surveys_and_submissions.rs` 另外验证 `GET /api/public/plaza` 免 `cookieAuth`）；`pg_integration.rs` 在设置 `TEST_DATABASE_URL` 时运行三个真实 PostgreSQL 隔离 schema 集成测试，其中 HTTP 测试通过 `auth::new_session_token()`、`auth::hash_secret()` 直接向 `sessions` 表写入会话并携带 `Cookie: session=...` 发起真实 HTTP 请求，写请求固定附带同源 `Origin` 与 `X-CSRF-Protection: 1`。
 
 前端测试位于 `frontend/tests/unit/`：
 

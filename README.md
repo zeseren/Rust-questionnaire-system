@@ -29,7 +29,7 @@
 | Rust / Cargo | stable ≥ 1.94，Rust 2024 edition | 三个 Rust 包均声明 `rust-version = "1.94"`、`edition = "2024"`；根目录 `Cargo.lock` 锁定依赖，仓库内命令使用 `--locked` |
 | 原生构建工具链 | 平台 C 编译工具与本机链接器 | 部分依赖需要编译本地代码（如 `ring`）；Windows 通常需要 MSVC Build Tools 与 Windows SDK，Unix 使用系统 GCC/Clang |
 | PostgreSQL | PostgreSQL 18 | `compose.yaml` 使用 `postgres:18`；`start.ps1` 使用本机 PostgreSQL 18 的 `initdb`、`pg_ctl`、`psql`、`createdb` 工具；无 SQLite 或内存数据库回退 |
-| Node.js | `^22.18.0 || >=24.12.0` | 定义于 `frontend/package.json` 的 `engines.node` |
+| Node.js | `^22.18.0 \|\| >=24.12.0` | 定义于 `frontend/package.json` 的 `engines.node` |
 | pnpm | `12.9.1` | 定义于 `frontend/package.json` 的 `packageManager`；依赖锁文件为 `frontend/pnpm-lock.yaml` |
 | PowerShell | 5.1+ | `start.ps1` 开头声明 `#Requires -Version 5.1`；该脚本用于本地 Windows 开发启动 |
 | wasm-pack 与 `wasm32-unknown-unknown` | 仅在重建 WASM 时需要 | `frontend/package.json` 的 `wasm:build` 直接调用 `wasm-pack`，未锁定其版本；`logic-wasm/Cargo.toml` 的 `wasm-pack` 元数据说明了 wasm-pack 0.15 的兼容设置并禁用默认 `wasm-opt` |
@@ -46,8 +46,8 @@
 | --- | --- | --- |
 | `DATABASE_URL` | 必填 | PostgreSQL 连接串，只接受 `postgres://` 或 `postgresql://`；缺失、格式错误或协议不符合都会导致启动失败 |
 | `LISTEN_ADDR` | 默认 `127.0.0.1:3000` | 必须是 `IP:端口` 形式的 `SocketAddr`，不接受主机名 |
-| `PUBLIC_ORIGIN` | 默认 `http://localhost:3000` | 必须是规范化后的裸 `http(s)` origin：无路径、查询串、末尾 `/`；HTTPS 时必须同时设置 `COOKIE_SECURE=true`；`http://` 且非 localhost/127.0.0.1/[::1] 时必须显式允许 `ALLOW_INSECURE_HTTP` |
-| `COOKIE_SECURE` | 默认 `false` | 仅接受 `true` / `false`；决定会话 Cookie 是否带 `Secure`；必须与 `PUBLIC_ORIGIN` 的协议一致 |
+| `PUBLIC_ORIGIN` | 默认 `http://localhost:3000` | 必须是规范化后的裸 `http(s)` origin：无路径、查询串、末尾 `/`；HTTPS 时必须设置 `COOKIE_SECURE=true`，HTTP 时禁止设置 `COOKIE_SECURE=true`；`http://` 且非 localhost/127.0.0.1/[::1] 时必须显式允许 `ALLOW_INSECURE_HTTP` |
+| `COOKIE_SECURE` | 默认 `false` | 仅接受 `true` / `false`；决定会话 Cookie 是否带 `Secure`；必须与 `PUBLIC_ORIGIN` 的协议严格匹配（HTTPS 必为 `true`，HTTP 必为 `false`） |
 | `ALLOW_INSECURE_HTTP` | 默认 `false` | 设为 `true` 时允许非本机明文 HTTP 启动，并记录告警；默认拒绝 |
 | `TRUST_PROXY` | 默认 `false` | 设为 `true` 时，限流用的客户端地址从最后一个 `X-Forwarded-For` 头的最后一项、或 `X-Real-IP` 读取；否则只使用 TCP 连接对端地址 |
 | `SESSION_TTL_SECONDS` | 默认 `86400` | 整数秒，允许范围 `1..=2592000`；用于会话过期时间和 Cookie `Max-Age` |
@@ -241,7 +241,7 @@ pnpm run build
 - 只有确认后端部署在可信反向代理之后时才设置 `TRUST_PROXY=true`；否则限流应使用 TCP 对端地址，避免客户端伪造 `X-Forwarded-For`。该开关只影响限流客户端地址提取，不改变 CSRF 的 `Origin` 校验。
 - 非本机 HTTP 只有在 `ALLOW_INSECURE_HTTP=true` 时才允许启动，并会记录告警；默认拒绝。
 - 后端每次启动都连接 `DATABASE_URL` 指向的数据库并执行迁移与结构指纹校验，因此该数据库角色需要能够访问迁移记录并完成首次/变更时的结构操作。结构指纹与 `schema.sql` 不一致且未设置 `SCHEMA_REBASELINE=1` 时服务拒绝启动。
-- 后端自身的请求体上限为：业务接口默认 1 MiB；问卷列表/创建与草稿保存路由 8 MiB；公开提交接口 1 MiB。反向代理层的请求体上限低于这些值时会在到达后端前拒绝请求。
+- 后端自身的请求体上限为：业务接口默认 1 MiB；问卷创建（与 `GET /api/surveys` 列表共挂该层）与草稿保存路由 8 MiB；公开提交接口 1 MiB。反向代理层的请求体上限低于这些值时会在到达后端前拒绝请求。
 - `/health` 会实际执行数据库 `ping`；后端返回 `503` 表示当前不可用，可用作就绪探针。
 - 限流计数、访问口令计数与已发布版本缓存仅存在于单个进程内；多实例部署时各实例独立计数和缓存。会话与业务数据均存储在 PostgreSQL。
 
@@ -261,10 +261,10 @@ cargo fmt --all -- --check
 
 测试目录当前包括：
 
-- `backend/src/tests/`：配置、错误与 HTTP、CSRF/限流/路由、账号与治理、问卷与提交、报表、统计、PostgreSQL 集成测试。
-- `logic-core/src/tests/` 与 `logic-core/tests/`：领域规则单元测试及与 `fixtures/survey-logic/` 共读的契约集成测试。
+- `backend/src/tests/`：`config`、`error_and_http`、`security_and_router`、`auth_and_admin`、`surveys_and_submissions`、`reports`、`stats_math`（双题交叉列联与卡方精度）、`pg_integration`（PostgreSQL 集成测试）。
+- `logic-core/src/tests/` 与 `logic-core/tests/`：领域规则单元测试（含 `piping` 动态文本插值）及与 `fixtures/survey-logic/` 共读的契约集成测试。
 - `logic-wasm/tests/smoke.rs`：WASM 边界 JSON 信封测试。
-- `frontend/tests/{contract,unit,integration}/`：前端契约、单元与集成测试，使用同一份 `fixtures/survey-logic/` 夹具。
+- `frontend/tests/{contract,unit,integration}/`：前端契约（3 份）、单元（21 个模块）与集成（2 份）测试，使用同一份 `fixtures/survey-logic/` 夹具。
 
 ### 前端
 

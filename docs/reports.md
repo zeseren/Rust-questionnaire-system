@@ -8,13 +8,13 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [`backend/src/reports.rs`](../backend/src/reports.rs) | 路由注册、查询参数校验、版本与归属校验、答卷读取、统计汇总、交叉分析读取、两类 CSV 编码和公式注入防护 |
-| [`backend/src/stats_math.rs`](../backend/src/stats_math.rs) | 双题交叉分析纯数学引擎：题目边界校验、三态样本归类、列联表与占比、分组数值摘要、Pearson 卡方、Cramér's V、卡方分布尾概率 |
+| [`backend/src/reports.rs`](../backend/src/reports.rs) | 路由注册、查询参数校验、版本与归属校验、答卷读取、基于 `ReportRow` 特征的零分配统计汇总（按是否含规则切换列投影）、两类 CSV 编码与公式注入防护 |
+| [`backend/src/stats_math.rs`](../backend/src/stats_math.rs) | 双题交叉分析纯数学引擎：`CrossTabPlan` 预检与预建索引、三态一致性校验与样本归类、列联表与占比、分组数值摘要、Pearson 卡方、Cramér's V 与卡方尾概率 |
 | [`backend/src/entities.rs`](../backend/src/entities.rs) | `responses` 与 `versions` 等 SeaORM 实体；`Outcome` 取值为 `complete` 或 `screen_out` |
-| [`backend/src/schema.sql`](../backend/src/schema.sql) | `responses` 表约束与 `(survey_id, version_id, ...)` 查询索引 |
-| [`backend/src/repository.rs`](../backend/src/repository.rs) | 问卷归属校验 `owned_survey_meta` 与发布版本加载、缓存 `load_version` |
+| [`backend/src/schema.sql`](../backend/src/schema.sql) | `responses` 表约束与 `(survey_id, version_id, ...)` 四条查询索引（时间、结果、部分渠道、耗时） |
+| [`backend/src/repository.rs`](../backend/src/repository.rs) | 问卷归属校验 `owned_survey_meta` 与发布版本加载、缓存 `load_version`（写入 `AppState.versions` 有界 LRU `VersionCache`，缓存 `PreparedDocument`） |
 
-`responses` 记录包含 `survey_id`、`version_id`、规范化答案对象 `answers`、每题三态对象 `question_states`、流程终点 `outcome`、可选渠道 `channel`、可选耗时 `duration_ms` 与 `submitted_at`。数据库约束要求 `outcome` 只能是 `complete` 或 `screen_out`，`answers` 与 `question_states` 必须是 JSON 对象，`channel` 非空时长度受限且不能包含控制字符，`duration_ms` 非空时范围为 `0..=604800000` 毫秒。
+`responses` 记录包含 `survey_id`、`version_id`、规范化答案对象 `answers`、每题三态对象 `question_states`、流程终点 `outcome`、可选渠道 `channel`、可选耗时 `duration_ms` 与 `submitted_at`。数据库约束要求 `outcome` 只能是 `complete` 或 `screen_out`，`answers` 与 `question_states` 必须是 JSON 对象，`channel` 非空时长度受限（`varchar(32)`）且去空白后非空、不能包含控制字符，`duration_ms` 非空时范围为 `0..=604800000` 毫秒。对应查询索引为 `responses_version_time`、`responses_version_outcome_time`、`responses_version_channel_time`（`WHERE channel IS NOT NULL` 部分索引）与 `responses_version_duration_time`。
 
 报表接口显式投影所需列，不返回 `respondent_id`、`scope`、`key_hash` 或 `payload_hash`。单条答卷详情只选择答卷 ID、版本、提交时间、答案、题状态、流程终点、渠道与耗时字段。
 
@@ -98,7 +98,7 @@
 
 ### 单条答卷详情
 
-`response_detail` 先校验问卷归属，再按 `receipt_id` 与 `survey_id` 加载单条答卷，只投影以下字段：`id`、`version_id`、`submitted_at`、`answers`、`question_states`、`outcome`、`channel`、`duration_ms`。随后根据答卷绑定的 `version_id` 加载对应发布版本。
+`response_detail` 先校验问卷归属，再按 `receipt_id` 与 `survey_id` 加载单条答卷，只投影以下字段：`id`、`version_id`、`submitted_at`、`answers`、`question_states`、`outcome`、`channel`、`duration_ms`。随后通过 `repository::load_version` 根据答卷绑定的 `version_id` 加载对应发布版本（`version.prepared.document_arc()`）；若因外键不变量破坏而缺失该版本，返回 `500` 内部错误（`response version is missing`）。
 
 详情不检查当前问卷是否仍处于发布、回收、关闭或归档状态，也不以当前发布版本替换历史版本。返回内容包括：
 
@@ -117,13 +117,13 @@
 
 处理步骤：
 
-1. 校验分页、时间、最短耗时与渠道过滤；
+1. 校验分页、时间与最短耗时过滤；
 2. 校验问卷归属并解析版本；
 3. 加载版本，在发布文档中查找 `question_id`；不存在返回 `404`，存在但不是 `text` 或 `textarea` 返回 `422`；
-4. 构造答卷查询时固定 `outcome = Some(Complete)`，并附加时间、渠道、最短耗时过滤；
+4. 解析渠道筛选参数，构造答卷查询时固定 `outcome = Some(Outcome::Complete)`，并附加时间、渠道、最短耗时过滤（忽略请求传入的 `filter.outcome`）；
 5. 在 PostgreSQL 中追加 `"responses"."answers" ? $1` 条件，要求 `answers` JSON 对象包含以题目 UUID 为键的字段；
-6. 统计总数，按 `submitted_at ASC, id ASC` 分页读取 `id`、`submitted_at`、`answers`；
-7. 从答案对象中取出该题字符串值，构造 `TextResponse { receipt_id, submitted_at, value }`。
+6. 统计总数，按 `submitted_at ASC, id ASC` 分页仅读取三列：`id`、`submitted_at` 以及 JSONB 单键投影 `"responses"."answers" -> $1 AS answer`（不把整份 `answers` JSON 搬回内存）；
+7. 校验该值为字符串后，构造 `TextResponse { receipt_id, submitted_at, value }`。
 
 该接口返回 `Page<TextResponse>`，不包含 `ReportSelection`。正文保持原始文本，不判断情感或有效性。若持久化答案不是对象，或对应题目的值不是字符串，返回 `500` 内部错误，不回显答案内容。
 
@@ -132,9 +132,11 @@
 `statistics` 不应用 `filter.outcome`，因此统计响应始终保留筛选范围内的完整完成与甄别漏斗。请求应用 `version_id`、`from`、`to`、`channel` 与 `min_duration_seconds`；统计入口先读取时间、耗时和渠道参数，校验归属并解析版本，然后执行两类查询：
 
 1. 在启用最短耗时过滤时，统计“因耗时不足被排除”的数量 `excluded_fast_count`：使用同样的版本、时间和渠道范围，不应用耗时过滤，也不应用 `outcome`，条件为 `duration_ms IS NULL OR duration_ms < min_duration_ms`。
-2. 读取通过全部筛选条件的答卷，投影 `STORED_COLUMNS`：`id`、`submitted_at`、`answers`、`question_states`、`outcome`、`channel`、`duration_ms`，按 `submitted_at ASC, id ASC` 排序。
+2. 按发布版本是否含逻辑（`with_states = document.logic.is_some()`）选择最小列投影，按 `submitted_at ASC, id ASC` 排序：
+   - 有规则版本投影 `STORED_COLUMNS`（7 列：`id`、`submitted_at`、`answers`、`question_states`、`outcome`、`channel`、`duration_ms`）至 `StoredResponseRow`；
+   - 无规则版本投影 `PLAIN_STORED_COLUMNS`（6 列，**不拉取也不解析 `question_states`**）至 `PlainStoredRow`。
 
-投影后的行在同一个 `spawn_blocking` 任务中完成 JSON 解码和 `summarize_report` 汇总，避免在一次请求中重复切换阻塞线程。未启用最短耗时过滤时，`excluded_fast_count` 为 `0`。
+两类行均实现 `ReportRow` 特征，在同一个 `spawn_blocking` 任务中直接借用 JSONB 对象完成 `summarize_report` 汇总，避免整行重建 `BTreeMap` 及重复切换阻塞线程。未启用最短耗时过滤时，`excluded_fast_count` 为 `0`。
 
 ### 总数、完成数与比率
 
@@ -196,7 +198,12 @@
 - `applicable_count + skipped_count = complete_count`；
 - `unanswered_count = applicable_count - answered_count`。
 
-`observe_row` 在统计每题时先检查持久化三态是否为 `skipped` 并累加 `skipped_count`，再从 `answers` 映射取该题答案；只要存在答案值就累加 `answered_count`，否则返回 `None`。`QuestionStatistics` 包含 `question_id`、`title`、上述四个计数以及按题型展开的统计字段。
+`observe_row` 按行是否显式携带三态表（`row.has_states()`）处理：
+
+- 有规则生产行（`StoredResponseRow`）与单元测试夹具（`SnapshotRow`）的 `has_states()` 为 `true`：严格校验持久化 `(state, answer)` 一致性，仅允许 `(Skipped, None)`、`(Unanswered, None)`、`(Answered, Some(value))`；任何缺失状态键、非法状态字符串或矛盾组合（例如 `(Skipped, Some(_))`、`(Answered, None)`）都直接返回 `500` 内部错误。
+- 无规则生产行（`PlainStoredRow`）的 `has_states()` 为 `false`：直接按 `answers` 对象中是否存在该题键区分已答与未答，不计入 `skipped_count`。
+
+`QuestionStatistics` 包含 `question_id`、`title`、上述四个计数以及按题型展开的统计字段。
 
 ### 七种题型的统计输出
 
@@ -205,19 +212,19 @@
 | 题型 | 返回内容与口径 |
 | --- | --- |
 | `single_choice` | `options`：按题目选项顺序返回每个选项的 `option_id`、`label`、`count`、`proportion`。`count` 为选择该选项的完成答卷数，`proportion = count / answered_count`；`answered_count = 0` 时为 `null` |
-| `multiple_choice` | 与单选相同的 `options` 和占比口径，额外包含固定说明 `proportion_note`：“各选项频次除以本题有效回答数，占比合计可以超过 100%”。答案必须是选项 UUID 数组，每选择一个选项计一次；多选选项不互斥，占比之和可超过 1 |
-| `text` | 仅返回 `{ "type": "text" }`；正文不内联，需通过文本答案分页接口读取 |
-| `textarea` | 仅返回 `{ "type": "textarea" }`；正文不内联 |
-| `number` | `mean`、`min`、`max`。缺失不参与；合法 `0` 参与。`answered_count = 0` 时三个值均为 `null`。均值使用 `update_mean` 的增量公式 `mean += value / n - mean / n` |
+| `multiple_choice` | 与单选相同的 `options` 和占比口径，额外包含固定说明 `proportion_note`：“各选项频次除以本题有效回答数，占比合计可以超过 100%”。答案必须是非空选项 UUID 数组且不含重复选项（空数组、重复项或未知选项均返回 `500`）；每选择一个选项计一次，占比之和可超过 1 |
+| `text` | 仅返回 `{ "type": "text" }`；统计时校验已存答案值必须是字符串（否则返回 `500`），正文不内联，需通过文本答案分页接口读取 |
+| `textarea` | 仅返回 `{ "type": "textarea" }`；同样校验已存答案值必须是字符串，正文不内联 |
+| `number` | `mean`、`min`、`max`。缺失不参与；合法 `0` 参与。`answered_count = 0` 时三个值均为 `null`。均值使用 `update_mean` 的增量公式 `mean += value / n - mean / n`（先各自除以 `n` 再相减，防止大数中间总和溢出且保证重复同值不发生舍入漂移） |
 | `rating` | `min`、`max` 为发布配置；`distribution` 只返回实际出现过的评分分值，按分值升序；`mean` 为有效回答的算术均值，无回答时为 `null` |
 | `matrix_single` | `columns` 返回量表列 `option_id`、`label`、`score`；`rows` 按子行返回 `row_id`、`label`、`answered_count`、`unanswered_count`、`options`、`mean`；`overall_mean` 为所有非空子行均值的算术平均，无有效回答时为 `null` |
 
 矩阵题的细节：
 
 - 整题 `answered_count` 只要求答案对象存在，按完成答卷计数。
-- 每个子行的 `answered_count` 是该子行在答案对象中出现的次数；`unanswered_count = applicable_count - 子行已答数`，使用饱和减法。
+- 每个子行的 `answered_count` 是该子行在答案对象中出现的次数；`unanswered_count = applicable_count - 子行已答数`，使用 `checked_sub`，若出现 `子行已答数 > applicable_count` 的损坏数据直接返回 `500`。
 - 每个子行选项的 `proportion = 该选项频次 / 该子行已答数`；子行已答数为 0 时为 `null`。
-- 子行 `mean = Σ(量表列分値 × 该列频次) / 子行已答数`；没有子行回答时为 `null`。
+- 子行 `mean = Σ(量表列分值 × 该列频次) / 子行已答数`，分子使用 `i128` 累加防止溢出；没有子行回答时为 `null`。
 - `overall_mean` 只对 `mean` 非空的子行求算术平均，不把空子行当作 0。
 - 已存矩阵答案不是对象、包含未知子行键或未知量表列值时，返回 `500` 内部错误，不回显原始答案。
 
@@ -253,11 +260,11 @@
 
 1. 校验时间、最短耗时、渠道、归属和版本，加载发布版本文档。
 2. 写入 UTF-8 BOM，再写入一次表头。
-3. 以 `(submitted_at, id)` 为键集游标，每批最多读取 `EXPORT_BATCH_ROWS = 500` 行：
+3. 以 `(submitted_at, id)` 为键集游标，通过 `fetch_export_batch` 每批最多读取 `EXPORT_BATCH_ROWS = 500` 行：
    - 查询条件为 `submitted_at ASC, id ASC`；
    - 存在游标时，附加 `submitted_at > last_time OR (submitted_at = last_time AND id > last_id)`，避免同一时间点的记录被跳过或重复；
-   - 每批只投影 `id`、`submitted_at`、`answers`、`question_states`、`outcome`、`channel`、`duration_ms`。
-4. 每批在 `spawn_blocking` 任务中解码 JSON 并调用 `encode_csv_rows`，批次编码结果追加到响应字节缓冲区。
+   - 按 `with_states = document.logic.is_some()` 区分 `ExportBatch::WithStates`（投影 `STORED_COLUMNS` 7 列）与 `ExportBatch::Plain`（投影 `PLAIN_STORED_COLUMNS` 6 列，不查询 `question_states`）。
+4. 每批在 `spawn_blocking` 任务中直接借用 JSONB 对象并调用 `encode_csv_rows`，批次编码结果追加到响应字节缓冲区（`encode_csv_header` 复用 `header_buf`，`encode_csv_rows` 复用 `id_buf`、`question_key_buf`、`duration_buf`、`json_buf`）。
 5. 当某批返回行数少于 500 时结束循环。
 
 因此数据库读取和单批编码是有界的，但所有批次编码后的 CSV 仍先拼装在内存 `Vec<u8>` 中，随后一次性作为响应体返回。文件名固定为 `survey-{survey_id}-{version_id}.csv`，不使用问卷标题。
@@ -298,8 +305,8 @@ receipt_id,outcome,channel,duration_ms,version_id,version_number,submitted_at (A
 - 答案是字符串时直接写入字符串值，包括单选选项 UUID、文本正文；
 - 非字符串答案序列化为 JSON 文本后写入，例如多选答案保持 JSON 数组 `["uuid", ...]`，数字题写入 JSON 数字文本，评分题写入整数文本；多选不用逗号拼接，以保留集合边界；
 - 矩阵题答案缺失时每个子行列留空；
-- 矩阵题答案对象存在时，对每个矩阵子行按键查找：子行缺失则留空，值为字符串时写入量表列 UUID，值类型不符则返回 `500`；
-- 答案值类型不符合当前题型时返回 `500`。
+- 矩阵题答案对象存在时，对每个矩阵子行按键查找：子行缺失则留空，值为字符串时写入量表列 UUID，答案不是对象或子行值不是字符串则返回 `500`；
+- 非矩阵题的 CSV 编码不再重复校验 JSON 值是否匹配具体题型，而是直接写字符串或通过 `serde_json::to_writer` 输出 JSON 文本。
 
 带状态列时，读取该答卷的 `question_states` 中对应题目的状态，映射为：
 
@@ -320,38 +327,37 @@ receipt_id,outcome,channel,duration_ms,version_id,version_number,submitted_at (A
 
 交叉分析不使用 `filter.outcome`，固定只读取 `outcome = complete` 的答卷，并应用版本、时间、渠道和最短耗时筛选。
 
-### 题目类型与边界校验
+### 题目类型与边界校验（`CrossTabPlan::parse`）
 
-`validate_cross_tab_questions` 在查询答卷前校验两题是否属于选定发布版本、题型及矩阵子行约束。未知题目返回 `404`，类型或组合非法返回 `422 validation_failed`。
+`load_cross_tab` 在查询答卷前调用 `CrossTabPlan::parse`，一次性校验两题是否属于选定发布版本、题型及矩阵子行约束，并预建桶下标 `HashMap<String, usize>` 与题目元信息。未知题目返回 `404`，类型或组合非法返回 `422 validation_failed`。
 
 | 位置 | 允许的题型 | 约束 |
 | --- | --- | --- |
-| 分组行题 | 单选题、多选题、矩阵单选的子行、评分题 | 题必须存在于发布版本；矩阵题必须提供存在的 `row_sub_id`；非矩阵题不能提供子行 ID；评分题要求 `max - min <= 20`；数字题、文本题、多行文本题不可作为行题 |
-| 统计列题 | 单选题、多选题、矩阵单选的子行、评分题、数字题 | 矩阵题必须提供存在的 `col_sub_id`；非矩阵题不能提供子行 ID；评分题要求 `max - min <= 20`；文本题、多行文本题不可作为列题 |
+| 分组行题 | 单选题、多选题、矩阵单选的子行、评分题 | 题必须存在于发布版本；矩阵题必须提供存在的 `row_sub_id`；非矩阵题不能提供子行 ID；评分题要求 `0 <= max - min <= 20`；数字题、文本题、多行文本题不可作为行题 |
+| 统计列题 | 单选题、多选题、矩阵单选的子行、评分题、数字题 | 矩阵题必须提供存在的 `col_sub_id`；非矩阵题不能提供子行 ID；评分题要求 `0 <= max - min <= 20`；文本题、多行文本题不可作为列题 |
 
 同一题目自身交叉时：
 
-- 非矩阵题不允许行题与列题为同一道题；
+- 非矩阵题不允许行题与列题为同一道题（返回 `422`：“行题与列题不能为同一道题”）；
 - 矩阵题允许同一矩阵题的不同子行互相交叉；
-- 矩阵题不允许同一题同一子行自交叉。
+- 矩阵题不允许同一题同一子行自交叉（返回 `422`：“同一矩阵题不能对同一个子行自身进行交叉分析”）。
 
 题目元信息 `CrossTabQuestionMeta` 包含 `question_id`、`title`、`type`、`multiple`。矩阵题使用子行时，标题拼接为 `"{题目标题} · {子行标签}"`；`multiple` 仅在多选题时为 `true`。评分题作为离散轴时生成 `min..=max` 的全部评分桶，键为分数字符串，标签为 `"{分数} 分"`。
 
 ### 样本三态与恒等式
 
-`load_cross_tab` 只投影 `answers` 与 `question_states` 两列，逐条构造 `CrossTabSample`：
+`load_cross_tab` 按发布版本是否含逻辑（`with_states = version.prepared.document().logic.is_some()`）选择最小列投影：
 
-- 行题、列题的 `state` 从 `question_states` 中按题目 UUID 解析；缺失状态记为 `None`；
-- 行题、列题的答案从 `answers` 中按题目 UUID 读取；缺失为 `None`；
-- 非法状态值或非对象持久化结构返回 `500`。
+- 无规则版本：仅投影 `response::Column::Answers` 单列（`into_tuple::<Value>()`），不读取 `question_states`，直接按行/列题答案键是否存在构造 `AnswerState::Answered` 或 `AnswerState::Unanswered`；
+- 有规则版本：投影 `answers` 与 `question_states` 两列（`CrossTabStoredRow`），通过 `parse_stored_answer_state` 严格解析对应题目的三态；持久化结构非对象、缺少状态键或状态值非法一律返回 `500`。
 
-`compute_cross_tab` 对每条完成样本依次判断：
+每条 `CrossTabSample` 的 `row_state` 与 `col_state` 均为强类型 `AnswerState`（非 `Option`）。`CrossTabPlan::compute` 对每条完成样本依次执行：
 
-1. 行题或列题任一状态为 `Skipped`：计入 `excluded_skipped_count`，不进入任何未答或占比分母；
-2. 任一状态为 `Unanswered`：计入 `unanswered_either_count`；
-3. 任一答案值缺失：计入 `unanswered_either_count`；
-4. 尝试按行题和列题轴提取桶下标与数值；
-5. 若行题没有命中离散桶，或列题存在离散轴但没有命中桶（例如空多选数组、未包含指定子行的矩阵对象）：计入 `unanswered_either_count`；
+1. 调用 `check_sample_axis` 严格校验 `(state, answer)` 一致性：仅允许 `(Skipped, None)`、`(Unanswered, None)`、`(Answered, Some(value))`，任何矛盾（例如已答但无值、跳过但有值）一律返回 `500`；
+2. 行题或列题任一为 `Skipped`：计入 `excluded_skipped_count`，不进入任何未答或占比分母；
+3. 任一为 `Unanswered`：计入 `unanswered_either_count`；
+4. 两者均为 `Answered` 时，调用行/列 `AxisSpec::extract` 提取桶下标与可选数值；
+5. 若任一轴返回 `AxisExtract::UnansweredSubRow`（矩阵题整体已答但当前指定子行未作答）：计入 `unanswered_either_count`；
 6. 其余样本计入 `joint_answered_count`，并更新行合计、列合计、列联矩阵及分组数值。
 
 最终满足：
@@ -367,8 +373,8 @@ receipt_id,outcome,channel,duration_ms,version_id,version_number,submitted_at (A
 `AxisSpec` 按题型实现以下提取规则：
 
 - 单选题：每个选项一个桶；答案必须是匹配选项 UUID 的字符串；未匹配或非字符串返回 `500`；
-- 多选题：每个选项一个桶；答案必须是字符串数组；同一选项的重复命中只保留一个桶下标；空数组按未答处理；
-- 矩阵题子行：以指定子行为键，在答案对象中查找其列 UUID；桶对应矩阵列，同时返回该列的 `score`；对象缺少该子行时返回空命中；未知列或非字符串返回 `500`；
+- 多选题：每个选项一个桶；答案必须是非空字符串数组且不含重复选项（空数组、重复项、非字符串或未知选项均返回 `500`）；
+- 矩阵题子行：以指定子行为键，在答案对象中查找其列 UUID；桶对应矩阵列，同时返回该列的 `score`；对象缺少该子行时返回 `AxisExtract::UnansweredSubRow`；答案非对象、未知列或非字符串返回 `500`；
 - 评分题：创建 `min..=max` 的桶；答案必须是有限且为整数的评分值，范围必须在配置区间内；同时返回评分数值；
 - 数字题：仅作为数值列题使用，没有离散桶；答案必须是有限 `f64`，否则返回 `500`。
 
@@ -417,7 +423,7 @@ receipt_id,outcome,channel,duration_ms,version_id,version_number,submitted_at (A
 
 ### Pearson 卡方独立性检验
 
-`compute_cross_tab` 根据轴类型和样本情况决定是否计算卡方：
+`CrossTabPlan::compute` 根据轴类型和样本情况决定是否计算卡方：
 
 1. 行题或列题为多选题：不计算，`chi_square = null`，说明为“包含多选题（选项不互斥），不适用 Pearson 卡方独立性检验”；
 2. 列题为数字题（无离散列桶）：不计算，`chi_square = null`，说明列出数字题不适用卡方且已计算分组数值统计；
@@ -576,13 +582,15 @@ CSV 依次包含四个部分：
 - 统计区分 `complete` 与 `screen_out`，题目统计只使用完成样本；
 - 单选、多选、文本、数字、评分与矩阵题的计数、占比、均值、分布和总体均分；
 - 空统计、三态恒等式 `applicable + skipped = complete`；
+- 损坏答案与三态不一致（缺失三态键、状态与答案矛盾、多选空数组/重复项）返回 `500` 且不回显正文；
+- `update_mean` 在异号大数、重复同值与双 `f64::MAX` 下不溢出且不漂移；
 - `min_duration_seconds` 查询串抽取、范围校验与毫秒换算；
 - 耗时摘要只统计完成样本的非空耗时，奇数与偶数中位数处理；
 - 渠道筛选解析、非法渠道拒绝、渠道统计排序与 `null` 直达渠道；
-- 答卷 CSV 的固定列、题目列、矩阵子行展开、规则状态列、多选 JSON 数组、空值留空；
+- 答卷 CSV 的固定列、六类基础题与矩阵子行展开、规则状态列、多选 JSON 数组、空值留空；
 - CSV 表头与数据行拆分、批次不含重复表头；
 - 公式注入防护覆盖常见前缀、BOM 与前导不可见字符；
-- 交叉分析 CSV 的过滤说明、列联表、分组数值和卡方摘要；
+- 交叉分析查询矩阵子行参数解析与交叉分析 CSV 的过滤说明、列联表、分组数值和卡方摘要；
 - 交叉分析 JSON 与 CSV 路由出现在 OpenAPI 文档中。
 
 `tests/stats_math.rs` 覆盖的主要行为包括：
@@ -597,7 +605,7 @@ CSV 依次包含四个部分：
 - 评分列题与数字列题的分组均值、样本标准差、中位数和最值；
 - 大偏置、极端数量级、异号极值与标准差溢出处理；
 - 行题、列题、矩阵子行及自身交叉的边界校验；
-- 损坏已存答案返回内部错误且不泄露值；
+- 损坏已存答案、三态与答案矛盾、多选空数组及重复选项返回内部错误且不泄露值；
 - 同一矩阵题不同子行交叉的列联卡方与李克特分值分组均值。
 
 另有相关断言分布在 [`backend/src/tests/pg_integration.rs`](../backend/src/tests/pg_integration.rs)（`duration_ms` 约束与 `>=`、`IS NULL OR <` 过滤口径）和 [`backend/src/tests/security_and_router.rs`](../backend/src/tests/security_and_router.rs)（OpenAPI 中报表路由及方法声明）。

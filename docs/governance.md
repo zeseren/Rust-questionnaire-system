@@ -57,20 +57,18 @@ s.is_public = true
 AND s.status = 'collecting'
 AND s.taken_down = false
 AND u.disabled = false
-AND s.category IS NOT NULL
-AND s.mode IS NOT NULL
 AND (s.deadline IS NULL OR s.deadline > $1)
 AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 ```
 
-查询从 `surveys s` 内连接 `versions v`（`v.survey_id = s.id AND v.id = s.current_version_id`）与 `users u`（`u.id = s.owner_id`）。`$1` 为服务端当前时间 `repository::now_micros()`。
+查询从 `surveys s` 内连接 `versions v`（`v.survey_id = s.id AND v.id = s.current_version_id`）与 `users u`（`u.id = s.owner_id`）。`$1` 为服务端当前时间 `repository::now_micros()`。数据库 CHECK 约束已保证公开且非未发布问卷必有非空的 `category` 与 `mode`，因此 SQL 不再冗余判断 `s.category IS NOT NULL` / `s.mode IS NOT NULL`。
 
 需要注意的边界行为：
 
 - 未到 `open_at` 的问卷仍会出现在广场中；`open_at` 不参与 SQL 过滤，前端据此显示开放倒计时并进入填写页。
 - 已到期、已满额、已关闭、已下架、发布者已禁用、未开启公开收录或未设置分类的问卷不会出现在结果中。
 - 标题和简介摘录只取当前已发布版本 `versions.document` 的 `title`、`description`，不读取 `surveys.draft`。
-- 名称关键词只匹配当前已发布版本的标题：`strpos(lower(COALESCE(v.document ->> 'title', '')), lower($n)) > 0`。因此 `%` 等字符按字面匹配，不会作为 SQL 通配符，也不会匹配未发布草稿。
+- 名称关键词只匹配当前已发布版本的标题：`strpos(lower(v.document ->> 'title'), lower($n)) > 0`（已发布文档结构由边界保证，不使用 `COALESCE`）。因此 `%` 等字符按字面匹配，不会作为 SQL 通配符，也不会匹配未发布草稿。
 - 不投影 `owner_id`、用户名、密码摘要、访问口令摘要或草稿字段；只返回 `(s.access_code_hash IS NOT NULL)` 作为布尔标志。
 
 读取在 `RepeatableRead` + `ReadOnly` 事务中完成，总数查询与分页投影共享同一快照，不加 `FOR UPDATE` 或 `FOR SHARE` 行锁。排序子句由固定白名单函数返回，不拼接外部输入：
@@ -88,9 +86,9 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 | 字段 | 来源或计算方式 |
 | --- | --- |
 | `id` | `surveys.id` |
-| `title` | 当前发布版本 `document.title`，缺失时为 `''` |
-| `description_excerpt` | 当前发布版本 `document.description` 的 `left(..., 160)`，缺失时为 `''` |
-| `question_count` | `COALESCE(jsonb_array_length(document->'questions'), 0)` |
+| `title` | 当前发布版本 `v.document ->> 'title'` |
+| `description_excerpt` | 当前发布版本 `left(v.document ->> 'description', 160)` |
+| `question_count` | `jsonb_array_length(v.document -> 'questions')::int` |
 | `category`、`mode` | `surveys` 列，均非空 |
 | `open_at`、`deadline` | `surveys` 列 |
 | `max_responses`、`complete_count` | `surveys` 列 |
@@ -118,7 +116,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 - 页面从 `server_now` 计算服务端与本机时钟的偏移 `clockOffsetMs`，用校准后的时间驱动倒计时。只有当前页至少一条问卷包含 `open_at` 或 `deadline` 时，才启动每秒更新的定时器，并在组件卸载时清理。
 - 每张卡片展示：分类徽标、题目数量、填写模式（`anonymous` 显示「匿名填写」，否则显示「登录限次」）、口令保护标记、标题、简介摘录、时间/名额信息、发布时间和进入 `/s/{id}` 的 CTA。
 - 时间状态：`open_at` 在未来时显示「距开放」倒计时，CTA 为「查看开放倒计时」；否则有 `deadline` 时显示「距截止」，剩余不超过 24 小时时标记为紧急，已到/超过时显示「即将截止」；两者都未设置时显示「采集中 · 暂未设截止时间」。倒计时由 `formatCountdown` 格式化，超过一天时附带天数。
-- 名额信息仅在 `max_responses != null` 且大于 0 时显示：优先使用 `remaining_responses`，否则回退为 `max_responses - complete_count` 且不小于 0；进度条使用完成数占上限的百分比并限制在 0–100%；剩余不超过 10 份或比例不超过 20% 时标记为「名额紧俏」。
+- 名额信息在 `max_responses !== null` 时显示（数据库 CHECK 保证上限 `>= 1`）：优先使用 `remaining_responses`，否则回退为 `max_responses - complete_count` 且不小于 0；进度条使用完成数占上限的百分比并限制在 0–100%；剩余不超过 10 份或比例不超过 20% 时标记为「名额紧俏」。
 - 卡片底部使用 `RouterLink` 指向 `/s/{id}`。加载、请求错误（可重试）、空列表（区分有筛选与无筛选，未登录时提供登录并发布入口）和分页组件均有对应呈现。
 
 ### 2.5 发布者侧公开收录配置
@@ -144,7 +142,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 `reason` 函数对 `PATCH /api/admin/users/{id}` 和 `PATCH /api/admin/surveys/{id}` 的原因字段统一校验：
 
 - 包含 NUL 字符 → `422 validation_failed`，消息「治理原因不能包含 NUL 字符」。
-- 去除首尾空白后为空或 Unicode 字符数超过 500 → `422 validation_failed`，消息「治理原因须为 1..=500 个字符且不能全为空白」。
+- 去除首尾空白后为空，或原字符串的 Unicode 字符数超过 500（`value.trim().is_empty() || value.chars().count() > 500`）→ `422 validation_failed`，消息「治理原因须为 1..=500 个字符且不能全为空白」。
 
 请求体结构均使用 `#[serde(deny_unknown_fields)]`，额外字段会导致 JSON 提取失败。后端保存传入的原始 `reason` 字符串；前端提交前会去除首尾空白。
 
@@ -162,11 +160,11 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 - 成功返回 `204 No Content`。
 - 流程：
   1. 校验管理员身份和 `reason`。
-  2. 开启事务，按 `FOR NO KEY UPDATE` 锁定目标用户行；目标不存在返回 `404 not_found`。
+  2. 开启事务，按 `FOR NO KEY UPDATE` 锁定目标用户行（不阻塞审计外键的 `KEY SHARE`，避免管理员交叉治理互锁）；目标不存在返回 `404 not_found`。
   3. 目标 ID 等于当前管理员 ID 时返回 `422`，消息「不能修改自己的账号状态」；允许管理员修改其他管理员账号的禁用状态，代码中未额外限制目标角色。
   4. 目标当前 `disabled` 与请求值相同则返回 `422`，消息「账号状态未变化」，不写审计。
   5. 更新 `users.disabled`；当请求为禁用（`disabled = true`）时，在同一事务中删除该用户的全部会话记录。
-  6. 在同一事务中插入 `audits` 记录：动作 `disable_user` 或 `enable_user`，记录操作者、目标、原因与创建时间。
+  6. 在同一事务中插入 `audits` 记录：动作 `disable_user` 或 `enable_user`，记录操作者、目标、原因与创建时间（`Utc::now()`）。
   7. 提交事务。
 - 启用账号不会自动恢复旧会话；被禁用的账号不会因启用而获得新会话。
 
@@ -184,8 +182,8 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 #### `GET /api/admin/surveys/{id}`
 
 - 返回 `GovernanceDetail`：
-  - `survey`：与列表相同字段结构的 `SurveyItem`，状态按读取时刻物化。
-  - `published_document`：若 `current_version_id` 存在，按版本 ID 与问卷 ID 联合查询对应版本并将 `versions.document` 反序列化为 `Document`；若不存在则为 `null`。若当前版本记录不存在则返回 `404`。
+  - `survey`：与列表相同字段结构的 `SurveyItem`，状态按读取时刻（`Utc::now()`）物化。
+  - `published_document`：若 `current_version_id` 存在，通过 `repository::load_version(&state.db, &state.versions, id, version_id)`（复用进程内有界 LRU `VersionCache`）加载对应版本并返回 `Arc<Document>`（`version.prepared.document_arc()`）；若不存在则为 `null`。若 `current_version_id` 非空但对应版本记录缺失，则返回 `500` 内部错误（「当前发布版本缺失」）。
 - 仅使用治理列表查询投影与已发布版本，不返回草稿完整内容、分享链接或口令摘要。
 - 治理列表和详情中的 `survey.title` 仍为草稿标题；`published_document.title` 是发布版本题目标题，二者可能不同。
 
@@ -197,8 +195,8 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
   1. 校验管理员身份和 `reason`。
   2. 开启事务，通过 `repository::lock_survey_meta` 对目标问卷元数据行加 `FOR UPDATE` 行锁；目标不存在返回 `404 not_found`。
   3. 当前 `taken_down` 与请求值相同则返回 `422`，消息「问卷状态未变化」，不写审计。
-  4. 更新 `surveys.taken_down` 与 `updated_at`。
-  5. 在同一事务中写入审计记录，动作 `take_down` 或 `restore_survey`，并记录管理员、目标、原因和时间。
+  4. 更新 `surveys.taken_down` 与 `updated_at`（`update_without_returning`）。
+  5. 在同一事务中写入审计记录，动作 `take_down` 或 `restore_survey`，并与问卷更新时间共用同一个 `repository::now_micros()` 时间戳。
   6. 提交事务。
 - 该操作只改变 `taken_down` 治理标志，不修改 `status`；恢复问卷不会把 `closed` 或 `archived` 自动改回 `collecting`。前端确认弹窗也明确提示这一点。
 
@@ -246,12 +244,12 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
 - 点击用户行的启用/禁用或问卷行的下架/恢复后打开 `Modal`，根据当前状态计算操作名：「禁用账号」「启用账号」「下架问卷」「恢复问卷」。
 - 破坏性操作（禁用正常账号、下架未下架问卷）使用危险按钮样式；正向操作使用主按钮样式。
 - 必须填写非空原因；提交前调用 `PATCH /api/admin/users/{id}` 或 `PATCH /api/admin/surveys/{id}`，请求体为切换后的布尔值加去除首尾空白的原因。当前管理员对自身行发起禁用时，提交逻辑会直接返回（后端也有同样的自身限制）。
-- 成功后关闭弹窗、提示「操作已记录」、刷新列表，并在总页数减少时将当前页码收敛到最后一页。失败时在弹窗内显示错误。
+- 成功后关闭弹窗、提示 `${operation}成功，操作已记录。`、刷新列表，并在总页数减少时将当前页码收敛到最后一页。失败时在弹窗内显示错误。
 
 #### 问卷治理详情弹窗
 
 - 点击「查看题面」请求 `GET /api/admin/surveys/{id}`，加载期间展示加载状态，失败时显示错误。
-- 弹窗展示：草稿标题 `survey.title`、发布者账号 ID、回收状态与下架状态、公开收录标签、分类徽标；若 `published_document` 存在，还展示其 `description`、`purpose` 以及题目列表（含选项题选项文本、矩阵题子问题与量表列分值）；若不存在则显示「尚无发布版本，暂无公开题面。」。
+- 弹窗展示：草稿标题 `survey.title`、发布者账号 ID、回收状态与下架状态、公开收录标签、分类徽标；若 `published_document` 存在，还展示其 `description`、`purpose` 以及题目列表（含选项题选项文本、矩阵题 `子问题：…` 与 `量表等级：标签(分值分)`）；若不存在则显示「尚无发布版本，暂无公开题面。」。
 - 弹窗底部固定「关闭」按钮，提示只读查看不会改变问卷状态。
 
 ## 4. 现有测试覆盖
@@ -265,7 +263,7 @@ AND (s.max_responses IS NULL OR s.complete_count < s.max_responses)
   - `admin_list_materializes_status_by_deadline_and_preserves_fields`：验证治理列表 DTO 按截止时间和满额上限物化状态并保留公开/分类/下架等字段。
 - [backend/src/tests/surveys_and_submissions.rs](../backend/src/tests/surveys_and_submissions.rs)
   - `public_listing_requires_campus_category_validation`：验证公开收录必须设置分类。
-  - `plaza_filters_bounds_keyword_and_sort_sql_contract`：验证广场默认分页、上限、非法分页、关键词归一化与 NUL 拒绝、查询提取、未知排序 `400`、三种排序 SQL、收录条件 SQL、只读 SQL 不含行锁/草稿/用户名/发布者 ID。
+  - `plaza_filters_bounds_keyword_and_sort_sql_contract`：验证广场默认分页、上限、非法分页、关键词归一化与 NUL 拒绝、查询提取、未知排序 `400`、三种排序 SQL、收录条件 SQL，并显式断言 SQL 不含 `COALESCE`、`s.category IS NOT NULL`、`s.mode IS NOT NULL`、行锁、草稿、用户名与发布者 ID 投影。
   - `plaza_item_and_page_serialization_matches_contract_and_hides_private_fields`：验证广场卡片与分页响应的精确字段集合及隐藏字段。
   - `openapi_includes_public_plaza_route_without_cookie_auth`：验证开放文档登记广场路由且不要求 Cookie 认证。
   - 枚举序列化测试覆盖四个 `AuditAction` 值和五个 `CampusCategory` 值；`ensure_collecting` 测试覆盖下架问卷返回 `409 taken_down`。

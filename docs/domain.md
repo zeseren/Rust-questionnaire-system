@@ -10,8 +10,8 @@
 
 - `parse(raw: &str) -> Option<Uuid>`：仅接受长度恰好为 36 字符、仅由 ASCII 十六进制数字与 `-` 组成的标准连字符 UUID，并拒绝 Nil UUID（全零）。十六进制大小写等价，解析与序列化输出统一为小写标准格式。花括号、URN、无连字符、下划线、首尾空白、非法十六进制字符均被拒绝。
 - `deserialize`：用于单个身份字段的 `serde` 反序列化；非字符串输入报出“非零的标准连字符 UUID 字符串”，非法取值报出统一文案 `身份 ID 必须是非零的标准连字符 UUID`（`identity::INVALID_ID`）。
-- `deserialize_vec`：逐元素校验身份数组，保留数组元素顺序及重复项（重复语义交给下游领域校验处理）。
-- `deserialize_map`：校验以身份字符串为键的对象，解析为 `BTreeMap<Uuid, V>`，从而按身份排序。
+- `deserialize_vec`：逐元素校验身份数组，保留数组元素顺序及重复项（重复语义交给下游领域校验处理）；非数组输入报错“非零的标准连字符 UUID 数组”。
+- `deserialize_map`：校验以身份字符串为键的对象，解析为 `BTreeMap<Uuid, V>`，从而按身份排序；非对象输入报错“以题目 UUID 为键的答案对象”（同样被 `DocumentLogic.aliases` 复用）。
 - 模块同时再导出 `uuid::Uuid`，下游无需另行声明同一依赖版本。
 
 该严格身份规则被 `domain`、`flow`、`logic`、`logic_document`、`logic_text`、`piping` 各模块复用；`domain` 内部解析矩阵答案键和选项答案值、`logic_document` 重写引用、`logic` 解析规则引用时均调用 `identity::parse`。
@@ -20,7 +20,7 @@
 
 ### Document
 
-`Document`（[logic-core/src/domain.rs:70-129](../logic-core/src/domain.rs#L70-L129)）表示草稿或发布版本中的完整问卷内容，字段包括：
+`Document`（[logic-core/src/domain.rs:70-130](../logic-core/src/domain.rs#L70-L130)）表示草稿或发布版本中的完整问卷内容，字段包括：
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -35,17 +35,17 @@
 
 ### Question 与 QuestionKind
 
-`Question`（[logic-core/src/domain.rs:133-175](../logic-core/src/domain.rs#L133-L175)）包含：
+`Question`（[logic-core/src/domain.rs:132-176](../logic-core/src/domain.rs#L132-L176)）包含：
 
 - `id: Uuid`：问卷内唯一且非空的稳定题目 ID，修改内容或排序不变，复制时重建。
 - `title: String`：题目标题，最多 500 个 Unicode 标量值；发布时不能为空白。
-- `description: String`：题目补充说明，最多 1000 个 Unicode 标量值；空字符串在 JSON 序列化时省略字段以保持既有文档兼容，反序列化默认空串。
+- `description: String`：题目补充说明，最多 1000 个 Unicode 标量值；空字符串在 JSON 序列化时省略字段，反序列化默认空串。
 - `required: bool`：是否必须作答；空答案不会自动转换为零分或默认选项。
 - `kind: QuestionKind`：通过 `#[serde(flatten)]` 与公共字段位于同一 JSON 层。
 
 `Question` 的自定义反序列化使用内部 `Wire` 直接读取公共字段，其余字段交给严格题型枚举，避免先将整道题物化为 `serde_json::Value`；公共层级与题型层级的未知字段都会被拒绝，缺失公共字段同样报错。
 
-`QuestionKind`（[logic-core/src/domain.rs:182-233](../logic-core/src/domain.rs#L182-L233)）使用 `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` 定义七种题型，JSON 中只允许所选题型自己的配置项：
+`QuestionKind`（[logic-core/src/domain.rs:178-233](../logic-core/src/domain.rs#L178-L233)）使用 `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` 定义七种题型，JSON 中只允许所选题型自己的配置项：
 
 | `type` | 字段 | 说明 |
 | --- | --- | --- |
@@ -57,9 +57,9 @@
 | `rating` | `min: i32`, `max: i32`, `min_label: String`, `max_label: String` | 评分题，答案为闭区间内整数；端点说明最多 100 字符 |
 | `matrix_single` | `rows: Vec<MatrixRow>`, `columns: Vec<MatrixColumn>` | 矩阵单选/李克特量表，答案为以行 ID 为键、列 ID 为值的对象 |
 
-`QuestionKind::options()` 与 `options_mut()` 仅为两类选择题返回选项切片或可变选项列表，其他题型返回 `None`（[logic-core/src/domain.rs:237-258](../logic-core/src/domain.rs#L237-L258)）。
+`QuestionKind::options()` 与 `options_mut()` 仅为两类选择题返回选项切片或可变选项列表，其他题型返回 `None`（[logic-core/src/domain.rs:236-259](../logic-core/src/domain.rs#L236-L259)）。
 
-`Choice`（[logic-core/src/domain.rs:264-274](../logic-core/src/domain.rs#L264-L274)）、`MatrixRow`（[logic-core/src/domain.rs:277-285](../logic-core/src/domain.rs#L277-L285)）、`MatrixColumn`（[logic-core/src/domain.rs:288-298](../logic-core/src/domain.rs#L288-L298)）均使用 `deny_unknown_fields`：
+`Choice`（[logic-core/src/domain.rs:261-271](../logic-core/src/domain.rs#L261-L271)）、`MatrixRow`（[logic-core/src/domain.rs:273-283](../logic-core/src/domain.rs#L273-L283)）、`MatrixColumn`（[logic-core/src/domain.rs:285-297](../logic-core/src/domain.rs#L285-L297)）均使用 `deny_unknown_fields`：
 
 - `Choice { id, label }`：选项 ID 在整份问卷内全局唯一且非空；选项文字可重复，最多 500 字符。
 - `MatrixRow { id, label }`：子行 ID 在整份问卷内全局唯一且非空；子问题题干最多 500 字符。
@@ -68,7 +68,7 @@
 ### Answer 与 ValidationError
 
 - `Answer`（[logic-core/src/domain.rs:299-309](../logic-core/src/domain.rs#L299-L309)）为单题答案，`question_id` 经严格身份反序列化，`value` 为任意 JSON 值，`null` 表示未回答；启用 `deny_unknown_fields`。一次提交以 `Vec<Answer>` 传入，重复题目由领域校验识别而非在反序列化阶段被对象键覆盖。
-- `ValidationError`（[logic-core/src/domain.rs:311-318](../logic-core/src/domain.rs#L311-L318)）包含 `question_id: Option<Uuid>` 与面向用户的中文 `message`，错误显示即为 `message`。问卷整体错误的 `question_id` 为 `None`；涉及题目的错误保留题目 ID（包括未知或重复提交的 ID）以便定位。
+- `ValidationError`（[logic-core/src/domain.rs:311-321](../logic-core/src/domain.rs#L311-L321)）包含 `question_id: Option<Uuid>` 与面向用户的中文 `message`，错误显示即为 `message`。问卷整体错误的 `question_id` 为 `None`；涉及题目的错误保留题目 ID（包括未知或重复提交的 ID）以便定位。
 
 ## 容量与长度上限
 
@@ -100,15 +100,15 @@
 | 结束语 `thank_you` | 1000 |
 | 结束节点自定义文案 `FlowNode::End.message` | 1000 |
 
-所有长度检查在一个循环内同时检测字符数与 U+0000，超限即提前返回（[logic-core/src/domain.rs:1121-1146](../logic-core/src/domain.rs#L1121-L1146)）。
+所有长度检查在一个循环内同时检测字符数与 U+0000，超限即提前返回（[logic-core/src/domain.rs:1117-1141](../logic-core/src/domain.rs#L1117-L1141)）。
 
 ## 草稿校验与发布校验
 
-`domain` 通过同一套字段校验同时产出草稿错误与编译诊断：内部 `check_draft_inputs` 返回带 `LogicErrorCode`、字段路径与 `question_id` 的 `LocatedInputError`，可无损映射为 `ValidationError` 或带路径的 `LogicError`（[logic-core/src/domain.rs:330-375](../logic-core/src/domain.rs#L330-L375)、[logic-core/src/domain.rs:402-639](../logic-core/src/domain.rs#L402-L639)）。成功路径不分配字段路径字符串；失败路径保留形如 `$.questions[0].description` 的 JSON 路径，规则编译错误则由规则模块附带 `$.logic.rules[i]...` 路径。
+`domain` 通过同一套字段校验同时产出草稿错误与编译诊断：内部 `check_draft_inputs` 返回带 `LogicErrorCode`、字段路径与 `question_id` 的 `LocatedInputError`，可无损映射为 `ValidationError` 或带路径的 `LogicError`（[logic-core/src/domain.rs:329-372](../logic-core/src/domain.rs#L329-L372)、[logic-core/src/domain.rs:402-639](../logic-core/src/domain.rs#L402-L639)）。成功路径不分配字段路径字符串；失败路径保留形如 `$.questions[0].description` 的 JSON 路径，规则编译错误则由规则模块附带 `$.logic.rules[i]...` 路径。
 
 ### `validate_draft`
 
-`Document::validate_draft`（[logic-core/src/domain.rs:376-384](../logic-core/src/domain.rs#L376-L384)）仅执行字段与容量校验，不修改内容、不自动生成或修复重复 ID，并允许以下未完成状态：
+`Document::validate_draft`（[logic-core/src/domain.rs:374-400](../logic-core/src/domain.rs#L374-L400)）仅执行字段与容量校验，不修改内容、不自动生成或修复重复 ID，并允许以下未完成状态：
 
 - 空题目列表、空白标题、空白收集目的、暂缺选项或矩阵行。
 - 尚未写完或暂不能编译的规则与流程（`logic`/`flow` 不参与草稿编译）。
@@ -129,7 +129,7 @@
 
 ### `validate_publish`
 
-`validate_publish`（[logic-core/src/domain.rs:667-753](../logic-core/src/domain.rs#L667-L753)）先执行字段校验并编译规则与插值模板，再补充完整性检查：
+`validate_publish`（[logic-core/src/domain.rs:666-755](../logic-core/src/domain.rs#L666-L755)）先执行字段校验并编译规则与插值模板，再补充完整性检查：
 
 - 问卷标题与收集目的经 `trim()` 后非空。
 - 至少一道题目；每道题目标题经 `trim()` 后非空。
@@ -144,12 +144,13 @@
 
 ### 规则与插值编译
 
-- `Document::compile_logic`（[logic-core/src/domain.rs:640-654](../logic-core/src/domain.rs#L640-L654)）：先复用 `check_draft_inputs`（把错误映射为带路径的 `LogicError`），再编译文档逻辑与动态插值模板。配置了 `logic` 时调用 `DocumentLogic::compile_with_thank_you(&questions, Some(&thank_you))`，返回 `Option<CompiledDocumentLogic>`；未配置 `logic` 时仍编译题目题面与结束语的普通插值模板，并通过 `compile_plain_document` 返回 `None` 与 `CompiledPiping`，因此无规则文档也无法带着错误插值发布。
-- 内部 `validate_compiled` 将上述编译失败折叠为 `ValidationError`，供发布校验与 `PreparedDocument::new` 共用。
+- `Document::compile_logic`（[logic-core/src/domain.rs:640-652](../logic-core/src/domain.rs#L640-L652)）：公开入口，先复用 `check_draft_inputs`（把错误映射为带路径的 `LogicError`），再调用内部 `compile_logic_and_piping`（[logic-core/src/domain.rs:654-664](../logic-core/src/domain.rs#L654-L664)）并只返回 `Option<CompiledDocumentLogic>`。
+- `compile_logic_and_piping`（`pub(crate)`）：配置了 `logic` 时调用 `DocumentLogic::compile_with_thank_you(&self.questions, Some(&self.thank_you))`，返回 `(Some(compiled), CompiledPiping::default())`（流程与插值编译产物已挂在 `CompiledDocumentLogic` 内）；未配置 `logic` 时调用 `compile_plain_document` 校验题目题面与结束语的普通插值模板，返回 `(None, piping)`，因此无规则文档也无法带着错误插值发布。
+- 内部 `validate_compiled`（[logic-core/src/domain.rs:385-395](../logic-core/src/domain.rs#L385-L395)）将上述编译失败折叠为 `ValidationError`，供发布校验与 `PreparedDocument::new` 共用。
 
 ## 答案规范化与校验
 
-`Document::validate_answers(answers: Vec<Answer>) -> Result<BTreeMap<Uuid, Value>, ValidationError>`（[logic-core/src/domain.rs:798-829](../logic-core/src/domain.rs#L798-L829)）先执行草稿字段校验并编译逻辑与插值，再构造 `CompiledPlan` 执行答案校验；不校验发布态文案（标题、说明等由发布流程保证）。返回值是按题目 UUID 排序的规范化答案映射，用于持久化与幂等比较。
+`Document::validate_answers(answers: Vec<Answer>) -> Result<BTreeMap<Uuid, Value>, ValidationError>`（[logic-core/src/domain.rs:799-827](../logic-core/src/domain.rs#L799-L827)）先执行草稿字段校验并编译逻辑与插值，再构造 `CompiledPlan` 执行答案校验；不校验发布态文案（标题、说明等由发布流程保证）。返回值是按题目 UUID 排序的规范化答案映射，用于持久化与幂等比较。
 
 ### 缺失语义
 
@@ -160,12 +161,12 @@
 
 ### 各题型规范化规则
 
-`Question::normalize_answer`（[logic-core/src/domain.rs:942-1090](../logic-core/src/domain.rs#L942-L1090)）与 `validate_answers` 共享同一套规则：
+`Question::normalize_answer`（[logic-core/src/domain.rs:942-1115](../logic-core/src/domain.rs#L942-L1115)）与 `validate_answers` 共享同一套规则：
 
 | 题型 | 接受的输入 | 规范化输出与拒绝条件 |
 | --- | --- | --- |
 | `single_choice` | 选项 UUID 字符串（大小写十六进制均可） | 输出小写标准 UUID 字符串；非字符串、非标准格式或 Nil 报“选项 ID 必须是合法的 UUID 字符串”；不在本题选项内报“选项不属于此版本的当前题目” |
-| `multiple_choice` | 选项 UUID 数组 | 空数组视为未回答；数量不在 `min_choices..=max_choices` 报“请选择 X 到 Y 个选项”；拒绝非数组、非法 ID、重复选项、不属于本题的选项；输出按选项 UUID 升序、无重复的小写 UUID 数组 |
+| `multiple_choice` | 选项 UUID 数组 | 空数组视为未回答；非数组报“多选答案必须是选项 ID 数组”；数量不在 `min_choices..=max_choices` 报“请选择 X 到 Y 个选项”；拒绝非法 ID、重复选项、不属于本题的选项；输出按选项 UUID 升序、无重复的小写 UUID 数组 |
 | `text` / `textarea` | 字符串 | 长度按 Unicode 标量计数超限报“文本答案最多允许 N 个 Unicode 字符”；拒绝 U+0000；单行题拒绝七个换行码点（`\n`、`\r`、U+000B、U+000C、U+0085、U+2028、U+2029）报“单行文本不能包含换行字符”；非字符串报“文本答案必须是字符串”；纯空白归一为未回答 |
 | `number` | 有限 JSON 数字（不接受字符串、布尔值、非有限值） | 非有限或非数字报“答案必须是有限的 JSON 数字（例如 3 或 -1.5）”；`integer: true` 时要求 `fract() == 0.0`（`2` 与 `2.0` 等价），否则报“此题只接受整数”；超出闭区间按实际存在的一侧报“数值必须在 X 到 Y 之间”“数值不能小于 X”或“数值不能大于 Y”；结果统一为有限 `f64` JSON 数字，`-0.0` 归一为 `0.0` |
 | `rating` | 有限 JSON 数字 | 必须为 `min..=max` 之间的整数，否则报“评分必须是 X 到 Y 之间的整数”；结果统一为有限 `f64` JSON 数字并归一负零 |
@@ -175,7 +176,7 @@
 
 ### PreparedDocument 与复用编译计划
 
-`PreparedDocument`（[logic-core/src/domain.rs:833-940](../logic-core/src/domain.rs#L833-L940)）是已完成字段/发布校验、规则编译、流程构建与题目索引的不可变文档，内部持有 `Arc<Document>` 与只构建一次的 `CompiledPlan`：
+`PreparedDocument`（[logic-core/src/domain.rs:835-940](../logic-core/src/domain.rs#L835-L940)）是已完成字段/发布校验、规则编译、流程构建与题目索引的不可变文档，内部持有 `Arc<Document>` 与只构建一次的 `CompiledPlan`：
 
 - `PreparedDocument::new(document)`：执行 `validate_compiled`（草稿字段 + 规则/插值编译），不要求发布态文案完整。
 - `PreparedDocument::publish(document)` / `Document::prepare_publish(self)`：执行完整发布校验后构建。
@@ -184,14 +185,14 @@
 - `evaluate_stored_states(answers: &BTreeMap<Uuid, Value>)`：从已存规范化答案重算三态与适用性，跳过路径分配；路径未到达结束节点属于领域错误，筛选结束不再视为错误。
 - `evaluate_submission(answers)`：一次返回规范化答案、三态与终点结果（`EvaluatedResponse` / `FlowOutcome`）。
 
-`PreparedDocument::new` 在加载已存问卷时被后端仓储层使用（[backend/src/repository.rs:191](../backend/src/repository.rs#L191)）；发布草稿在 [backend/src/surveys.rs:980](../backend/src/surveys.rs#L980) 经 `prepare_publish()` 校验并生成发布版本。
+`PreparedDocument::new` 在加载已存问卷时被后端仓储层使用（[backend/src/repository.rs:192](../backend/src/repository.rs#L192)）；发布草稿在 [backend/src/surveys.rs:1015](../backend/src/surveys.rs#L1015) 经 `prepare_publish()` 校验并生成发布版本。
 
 ## 复制与身份重写
 
-`Document::renew_ids(&mut self)`（[logic-core/src/domain.rs:756-796](../logic-core/src/domain.rs#L756-L796)）用于复制问卷，为所有实体生成新的 UUIDv7 并重写规则引用；除身份外，内容、规则与显示顺序保持不变。普通保存和题目排序不得调用该方法。具体行为：
+`Document::renew_ids(&mut self)`（[logic-core/src/domain.rs:757-797](../logic-core/src/domain.rs#L757-L797)）用于复制问卷，为所有实体生成新的 UUIDv7 并重写规则引用；除身份外，内容、规则与显示顺序保持不变。普通保存和题目排序不得调用该方法。具体行为：
 
 1. 为每道题目、每个选择题选项、每个矩阵子行、每个矩阵列分别生成 `Uuid::now_v7()`，同时记录旧身份到新身份的映射；矩阵列与选择题选项共用同一张 `option_ids` 映射（二者都作为“选项值”被表达式引用）。
-2. 若存在 `DocumentLogic`，调用 `renew_references(&question_ids, &option_ids, &row_ids)`（实现位于 [logic-core/src/logic_document.rs:559-612](../logic-core/src/logic_document.rs#L559-L612)）：
+2. 若存在 `DocumentLogic`，调用 `renew_references(&question_ids, &option_ids, &row_ids)`（实现位于 [logic-core/src/logic_document.rs:530-582](../logic-core/src/logic_document.rs#L530-L582)）：
    - 为每个计算变量生成新的 UUIDv7，并重写变量表达式中的 `question_id`、`option_id`、`row_id`、`variable_id` 与 `option_ids` 数组引用。
    - 重写每条规则的 `question_id` 以及 `visible_if`、`required_if`、`validate` 表达式中的身份引用。
    - 通过 `FlowDefinition::renew_ids` 重写流程的入口、页面题目列表、分支条件与跳转目标、结束节点身份，保持节点拓扑顺序和索引对应关系，结束节点的自定义文案保持不变。

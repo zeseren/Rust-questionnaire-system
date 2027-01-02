@@ -8,7 +8,7 @@
 | --- | --- |
 | [`logic-core/src/flow.rs`](../logic-core/src/flow.rs) | 流程定义 DTO、编译与结构检查、支配集分析、`FlowEvent` / `FlowSession` 状态机、`FlowEvaluator` 与提交重建、答案三态与快照 |
 | [`logic-core/src/piping.rs`](../logic-core/src/piping.rs) | 动态插值模板解析、别名与前向引用检查、支配性安全检查、运行时纯文本渲染、`piping_can_be_empty` 与 `rewrite_piping_aliases` |
-| [`logic-core/src/domain.rs`](../logic-core/src/domain.rs) | 再导出流程类型与插值工具；`Document::compile_logic` / `compile_logic_and_piping`、`PreparedDocument` 封装编译计划 |
+| [`logic-core/src/domain.rs`](../logic-core/src/domain.rs) | 再导出流程类型与插值工具；`Document::compile_logic`、`pub(crate)` 的 `compile_logic_and_piping`、`PreparedDocument` 封装编译计划 |
 | [`logic-core/src/logic_document.rs`](../logic-core/src/logic_document.rs) | 编译顺序：先编译规则与计算变量，再编译流程得到 `FlowStructure`，最后编译动态插值与 `thank_you` |
 | [`logic-core/src/logic.rs`](../logic-core/src/logic.rs) | 表达式求值、错误代码与信息、`required_reads` 守卫感知读取集合、计算变量缓存淘汰 |
 | [`logic-core/src/logic_text.rs`](../logic-core/src/logic_text.rs) | 别名绑定与解析（自定义别名优先，默认位置名 `q1`、`q1_r1` 等），供插值复用 |
@@ -69,6 +69,8 @@
 | `next` | 无 | 校验当前页面后前进 |
 | `previous` | 无 | 回到当前有效历史的上一页 |
 
+> 说明：领域层 `FlowEvent` 只有上述三种事件；前端 [`FlowInputs.commit`](../frontend/src/flow-inputs.ts) 是失焦时结算数字过渡前缀的本地方法，内部仍映射为 `change` 事件派发。
+
 一次求值的结果保存在内部 `Projection`：文档下标路径 `path`（只含页面与结束节点）、各分支节点已选出口下标 `branch_exits`（默认出口等于条件数）、题面渲染结果、`piping_error`、当前路径可见题目 `visible`、当前可见且必填题目 `required`、已校验答案 `answers`、可见题目错误码 `errors` 与具体说明 `error_messages`、路径末端未决错误 `route_error`。同一题多次失败按“先到先得”保留首个错误码；错误转成 `LogicError` 时路径固定为 `$.answers`，并附带 `question_id` 与已有的具体说明。
 
 `Projection` 从入口节点开始单遍推进：页面节点记录路径并按题目顺序投影；分支节点按声明顺序求值条件，取首个 `true` 分支，全部为 `false` 走 `otherwise`，遇到非布尔结果记录 `UnknownCondition` 并停止，遇到求值错误记录该错误码并停止；结束节点记录路径后结束。投影过程中共享一份按需求值的计算变量缓存；某题因校验失败被撤销答案时，仅淘汰传递依赖该题的计算变量缓存。路径结束后对当前可见题目执行动态文本渲染，渲染失败记录为 `piping_error`。
@@ -79,7 +81,7 @@
 
 1. `visible_if`：缺省为 `true`；为 `true` 时进入可见集合；为非布尔值或缺失值时不进入可见集合；求值报错时题目仍加入可见集合并记录该错误码，不再继续规范化与校验。
 2. `required_if`：静态 `required = true` 直接必填；否则求值 `required_if`。结果为 `true` 时加入 `required`；结果为 `false` 或缺失值时不要求；求值报错时记录错误码并停止本题后续处理。未知的动态必填按不必填处理，不阻断填写。
-3. 答案规范化：使用题目自身的 `normalize_answer`。规范化失败记录 `invalid_answer`（若尚未有更早错误）并保存具体说明；说明只含格式与限制，不回显答案原文。
+3. 答案规范化：使用题目自身的 `normalize_answer`。规范化失败直接记录 `invalid_answer` 并保存具体说明后返回（前两步出错已提前返回）；说明只含格式与限制，不回显答案原文。
 4. 必填检查：必填且答案缺失记录 `required_answer`；必填矩阵题只填写部分子行记录 `required_answer` 与固定说明“请完成矩阵中的所有子项”，且不写入答案；选填矩阵允许部分作答。
 5. 自定义 `validate`：在答案写入上下文后求值；`true` 通过，缺失记录 `unknown_condition`，其他布尔值记录 `constraint_failed`，求值错误记录其错误码。若本题已有任意错误，则撤销已写入的答案。
 6. 隐藏或不可见题目不会保留错误与答案；矩阵整题 `null` 等缺失值不写入答案。
@@ -89,7 +91,7 @@
 [`FlowSession`](../logic-core/src/flow.rs) 持有求值器、原始输入表、访问历史下标、当前投影、渲染后的结束语与本轮清除题目列表；不能从客户端反序列化历史。创建空会话时从空输入执行一次投影，历史为 `[0]`。
 
 - `change`：当前节点必须是页面，且题目属于当前页面并在投影 `visible` 中，否则返回 `InvalidEvent`（路径 `$.event`）且不修改状态。写入原始输入后重新投影；投影 `visible` 之外的既有输入被裁剪，题目标识写入 `cleared`；历史保留仍存在于新计算路径上的节点；更新投影。答案值本身不合法不会让 `change` 失败，而是体现在快照的 `errors` / `error_messages` 中，供用户修正。
-- `next`：当前节点必须是页面；先按当前页面题目逐题检查投影错误，任一错误直接以该错误返回。随后在当前计算路径中查找下一个满足条件的节点：包含至少一道可见题目的页面，或结束节点；分支节点与所有题目均不可见的页面被跳过。若不存在后续节点，返回 `route_error` 或 `UnknownCondition`（路径 `$.route`）。存在题面插值错误时：若下一节点是页面，且失败题目属于当前页面或下一页面则阻止前进；若下一节点是结束节点则阻止前进。抵达结束节点时先渲染最终结束语（失败则事件返回错误且不推进历史），成功后压入历史并清空 `cleared`。
+- `next`：当前节点必须是页面；先按当前页面题目逐题检查投影错误，任一错误直接以该错误返回。随后在当前计算路径中查找下一个满足条件的节点：包含至少一道可见题目的页面，或结束节点；分支节点与所有题目均不可见的页面被跳过。若不存在后续节点，投影不变量保证此时必有 `route_error`，直接以 `route_error` 返回（路径 `$.route`）。存在题面插值错误时：若下一节点是页面，且失败题目属于当前页面或下一页面则阻止前进；若下一节点是结束节点则阻止前进。抵达结束节点时先渲染最终结束语（失败则事件返回错误且不推进历史），成功后压入历史并清空 `cleared`。
 - `previous`：历史长度不足 2 返回 `InvalidEvent`；否则弹出最后一页，清空 `rendered_end_message` 与 `cleared`。回退不恢复已被清除的答案。
 - 到达结束节点后 `next` 与 `change` 均被拒绝，`previous` 可退回上一页面；失败事件不修改任何会话状态。
 
@@ -134,7 +136,8 @@
 2. 题面插值错误 `piping_error`，保留模板路径与题目身份。
 3. 路线错误 `route_error`，路径 `$.route`。
 4. 输入中任何不在可见集合内的题目（包括 `null`）返回 `InapplicableAnswer`，路径 `$.answers`。
-5. 路径末端必须是结束节点，否则返回 `UnknownCondition`，路径 `$.route`。
+
+通过上述检查后，内部不变量保证投影路径末端必为结束节点（`route_error` 为空时不可能未抵达终点）。
 
 题目三态覆盖全部文档题目：不在可见集合为 `skipped`，可见且存在规范化答案为 `answered`，否则 `unanswered`。`EvaluatedResponse` 返回规范化答案、三态、按最终答案重建的节点身份路径、`outcome` 与渲染后的 `end_message`（节点文案优先，仅 `complete` 且节点文案为空或展开为空时回退问卷 `thank_you`；两者均为空时为 `None`，由回执使用系统默认文案）。`screen_out` 同样正常返回并可由调用方按 `outcome` 持久化。
 
@@ -205,7 +208,7 @@
 ### 编辑器辅助函数
 
 - `piping_can_be_empty(source)`：当 `source` 为空，或包含 `{{` 且解析结果全部为占位符片段（无字面量片段）时返回 `true`，否则（含解析失败）返回 `false`。编辑器用它判断结束节点文案是否可能展开为空从而让问卷结束语生效。
-- `rewrite_piping_aliases(source, changes)`：仅替换占位符内的别名，保留空白、转义字面量、兜底 JSON 原文、未闭合占位符与其他文本；反斜杠转义后的 `{{` 不参与替换，解析失败的占位符被跳过并继续处理后续独立引用。
+- `rewrite_piping_aliases(source, changes)`：仅替换占位符内的别名，保留空白、转义字面量、兜底 JSON 原文、未闭合占位符与其他文本；前缀带 `\` 的 `{{` 不参与替换（`source[..open].ends_with('\\')`），解析失败的占位符被跳过并继续处理后续独立引用。
 
 两个函数通过 `domain` 再导出，并由 [`logic-wasm/src/lib.rs`](../logic-wasm/src/lib.rs) 作为 JSON 信封导出。
 
@@ -250,7 +253,7 @@
 
 ## 与周边模块的接口
 
-- **文档编译**：`Document::compile_logic_and_piping` 在配置 `logic` 时调用 `DocumentLogic::compile_with_thank_you`，先完成变量拓扑、规则、流程编译并保留 `FlowStructure` 供插值使用；未配置 `logic` 时调用 `compile_plain_document`，仅用默认别名校验题面与 `thank_you` 模板。
+- **文档编译**：`Document::compile_logic_and_piping`（`pub(crate)`）在配置 `logic` 时调用 `DocumentLogic::compile_with_thank_you`，先完成变量拓扑、规则、流程编译并保留 `FlowStructure` 供插值使用；未配置 `logic` 时调用 `compile_plain_document`，仅用默认别名校验题面与 `thank_you` 模板。
 - **发布与提交**：`PreparedDocument` 包装共享 `Arc<Document>` 与 `CompiledPlan`；服务端提交入口使用 `evaluate_submission` 得到规范化答案、三态、`outcome` 与结束语。
 - **填写前端**：`logic-wasm` 的 `FlowSession` 构造时接管 `Document`，`dispatch` 接收事件 JSON，`snapshot` 输出 `FlowSnapshot` JSON 信封；前端据此渲染题目、错误、动态题干与结束语。
 - **报表**：`evaluate_stored_states` 按已存答案重算规范化答案与 `AnswerState`，跳过路径分配，供统计与导出按三态归类。

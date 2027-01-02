@@ -32,7 +32,7 @@ ReportsView（/surveys/:id/reports）
 
 ## 分享链接与渠道参数
 
-`frontend/src/format.ts:98-124` 定义渠道清洗与链接拼接：
+`frontend/src/format.ts:97-122` 定义渠道清洗与链接拼接（`sanitizeChannel` 位于 97–105 行，`formatCountdown` 位于 107–117 行，`shareLink` 位于 118–122 行）：
 
 - `sanitizeChannel(raw)`：若输入为数组，则取其中第一个字符串元素；随后以 `hasLoneSurrogate` 拒绝孤立代理项。清洗步骤为 `trim()`，丢弃空串与保留直达标记 `__direct__`，拒绝匹配 `/\p{Cc}/u` 的控制字符，按 Unicode 标量值计数校验不超过 32 个字符，返回合法渠道字符串或 `null`。
 - `shareLink(id, channel?)`：以当前 `location.origin` 拼接 `/s/${encodeURIComponent(id)}`；当 `sanitizeChannel(channel)` 非空时追加 `?ch=${encodeURIComponent(clean)}`。
@@ -41,8 +41,8 @@ ReportsView（/surveys/:id/reports）
 
 入口分布：
 
-- `frontend/src/views/EditorView.vue:1155-1178`：回收设置侧栏的“填写链接”只读输入框，提供“二维码与海报”“复制链接”“打开填写页”操作；`openQr()` 拉取已发布标题后设置 `qrModal`，弹窗传入 `survey` 的 `open_at`、`deadline`、`has_access_code`、`max_responses`、`complete_count`。
-- `frontend/src/views/DashboardView.vue:143-162, 518-529`：问卷卡片通过 `openQr(survey)` 打开同一弹窗；卡片另提供复制无渠道参数的 `shareLink(survey.id)`。
+- `frontend/src/views/EditorView.vue:1153-1174`（回收设置侧栏“填写链接”）：只读输入框配“二维码与海报”“复制链接”“打开填写页”操作；`openQr()`/`closeQr()`（`595-613`）使用 `qrRequest` 序号守卫丢弃过期响应，拉取已发布标题后打开 `<QrShareModal>`（`1229-1239`），传入 `survey` 的 `open_at`、`deadline`、`has_access_code`、`max_responses`、`complete_count`。
+- `frontend/src/views/DashboardView.vue:145-169, 518-528`：问卷卡片通过 `openQr(survey)`（同样使用 `qrRequest` 序号守卫）打开同一弹窗；卡片另提供复制无渠道参数的 `shareLink(survey.id)`。
 - 填写页 `FillView.vue` 使用 `sanitizeChannel(route.query.ch)` 读取渠道参数。
 
 ---
@@ -88,7 +88,7 @@ ReportsView（/surveys/:id/reports）
 - “下载高清海报 PNG”：在 `<canvas>` 上以宽度 420、`scale = 3` 绘制，标题用 `wrapCanvasText` 按实测宽度换行（最多 3 行，超长以省略号截断），按标题行数、渠道胶囊、元信息行数动态计算画布高度；绘制宣纸底色与网格、双线边框、朱砂眉题“WENXU · 校园问卷邀约”、宋体标题、渠道胶囊、二维码画框与整数模块边长墨点（保持至少 4 模块静区）、底部元信息（含“口令”的行使用朱砂色）及扫码指引；通过 `canvas.toBlob` 导出并经 `downloadBlob` 保存为 `wenxu-{id 前 8 位}[-渠道]-poster.png`。导出前冻结标题、渠道与元信息，避免异步导出期间输入变化。
 - 弹窗关闭通过 `Modal` 的关闭按钮、Esc（`@cancel.prevent`）或点击遮罩完成，底部另有“关闭”按钮。
 
-样式位于 `frontend/src/editor.css:1136-1273`（`.qr-share-layout`、`.qr-poster-card`、`.qr-poster-title` 三行截断、`.qr-code-frame`、`.qr-error-box`、`.qr-preset-chip` 等）。
+样式位于 `frontend/src/editor.css:1136-1316`（`.qr-share-layout`、`.qr-poster-card`、`.qr-poster-title` 三行截断、`.qr-code-frame`、`.qr-error-box`、`.qr-preset-chip`、`.qr-modal-footer` 及响应式与 `forced-colors` 规则）。
 
 ---
 
@@ -110,7 +110,7 @@ ReportsView（/surveys/:id/reports）
 
 ### 顶栏操作与状态
 
-- “课堂投屏”：在 `presentationStats` 存在时打开 `PresentationOverlay`。
+- “课堂投屏”：在 `presentationStats` 存在时打开 `PresentationOverlay`；注意页面标题、`print-masthead` 与 `PresentationOverlay` 均直接读取 `metadata.data.value.survey.draft.title`（与 `QrShareModal` 经 `fetchPublishedTitle` 获取已发布标题不同）。
 - “打印 / 导出 PDF”：`printReport()` 先记录 `printedAt`（当前北京时间 `dateTime`），`nextTick` 后调用 `window.print()`。
 - “刷新数据”：触发 `refresh()`。
 - “查看问卷”：跳转 `/surveys/{id}/edit`。
@@ -145,7 +145,7 @@ ReportsView（/surveys/:id/reports）
 
 ### 静默轮询与投屏挂载
 
-- `silentRefreshStatistics()` 使用 `silentRefreshing` 防重入与 `silentRequestSeq` 丢弃过期响应，直接请求统计接口并更新 `statistics.data.value` 与 `liveStatistics`；失败时静默保留上次数据。
+- `silentRefreshStatistics()` 使用 `silentRefreshing` 防重入与 `silentRequestSeq` 丢弃过期响应，直接请求统计接口并写入 `statistics.data.value` 与 `liveStatistics`（赋值 `statistics.data.value` 会同步触发 `watch(statistics.data)` 更新 `crossTabSnapshot` 与 `knownChannels`）；失败时静默保留上次数据。
 - `presentationStats = statistics.data.value ?? liveStatistics`：当资源刷新期间数据暂空时仍保留最近快照，使投屏舞台不闪烁、不卸载；打印刊头同样依赖该值。
 - `PresentationOverlay` 于 `presenting && presentationStats && metadata.data` 时挂载，接收问卷标题、`statistics`、`refreshing`、开放/截止时间、限额、口令标记与 `selection`，监听 `close` 与 `refresh`。
 
@@ -188,7 +188,7 @@ ReportsView（/surveys/:id/reports）
 
 ### 展示区块
 
-- **三态样本漏斗**：显示 `sample_summary` 中的 `complete_count`、`excluded_skipped_count`、`unanswered_either_count`、`joint_answered_count`；漏斗条按完成数为基数计算三段宽度；底部给出恒等核验公式说明，并表明规则跳过样本严格剔除。
+- **三态样本漏斗**：页面展示 `sample_summary` 中的 `complete_count`、`excluded_skipped_count`、`unanswered_either_count`、`joint_answered_count` 四项指标卡（接口另返回的 `both_applicable_count` 在界面漏斗中隐含）；漏斗条按完成数为基数计算三段宽度；底部给出恒等核验公式说明，并表明规则跳过样本严格剔除。
 - **列联热力交叉矩阵**：仅 `data.columns.length > 0` 时展示。表头列出列标签与“行有效样本”列；表格行首为行标签，单元格主副文案随口径切换：
   - 口径按钮组 `metricMode`：`row` 行占比、`col` 列占比、`total` 总占比、`count` 频次（主文案为频次时副文案显示行占比，其余口径副文案显示份数）。
   - 热力等级 `cellHeatLevel` 按当前口径比例（频次模式按 `count / maxCellCount`）分 0–5 级，映射为 `is-heat-N` 类名；`cellTooltip` 汇总频次、行/列/总占比及期望频次。
@@ -209,21 +209,21 @@ ReportsView（/surveys/:id/reports）
 
 ### 生命周期与轮询
 
-- 挂载时记录 `window.scrollY` 与 `document.body.style.overflow`，锁定页面滚动并聚焦舞台；卸载时恢复滚动条样式与滚动位置。
+- 挂载时记录 `window.scrollY` 与 `document.body.style.overflow`，锁定页面滚动并聚焦舞台；卸载时停止轮询、递增 `textRequestSeq` 丢弃在途请求、移除键盘监听并恢复滚动条样式与滚动位置。
 - 常量 `POLL_INTERVAL_MS = 5000`；`autoRefresh` 默认为开，`syncPolling()` 在开启时每 5 秒发出 `refresh`，关闭或卸载时清除定时器。父页面通过 `silentRefreshStatistics` 拉取最新统计，避免整页请求态闪烁。
 - `watch(props.statistics)` 更新 `lastUpdatedAt`（`zh-CN` 24 小时制时间），题目数量收缩时修正 `currentIndex`，若主观文本区处于展开状态且当前题已揭晓则重新加载文本样本。
 
 ### 键盘与交互
 
 - 全局 `keydown`：`Escape` 关闭投屏；在输入控件内忽略其余快捷键；`ArrowLeft` / `ArrowRight` 翻题；`Space` 切换当前题揭晓/隐藏；`R` 触发立即刷新（无 Ctrl/Meta/Alt 修饰）。
-- 顶部栏：左侧“退出投屏（Esc）”；中间显示版本标签、问卷标题（空时“未命名问卷”）与“第 n / N 题”进度；右侧提供“自动刷新 5s：开/关”切换（带状态圆点）、“刷新（R）”（同步中禁用）与主按钮“揭晓本题分布（Space）/ 隐藏结果防跟风（Space）”。
+- 顶部栏：左侧“退出投屏（Esc）”；中间显示版本标签、问卷标题（空时“未命名问卷”）与“第 n / N 题”进度；右侧提供“自动刷新 5s：开/关”切换（带状态圆点）、“刷新（R）”（同步中禁用）与主按钮“揭晓本题分布（Space）/ 隐藏结果防跟风（Space）”（隐藏结果时会同时折叠主观文本区）。
 - 底部栏：上一题 / 下一题按钮（边界禁用），中间列出快捷键提示。
 - **防跟风遮罩**：`revealedIds` 为已揭晓题目 ID 集合，默认为空；切至新题自动进入遮罩态。遮罩显示等待作答说明与本题已收到的 `answered_count`。
 
 ### 左侧栏
 
 - 实时扫码卡片：基于 `shareLink(surveyId, cleanQrChannel)` 生成二维码 SVG（`QR_MARGIN = 4`，失败显示错误文案）；可选投屏渠道标签输入框（`maxlength="32"`，初始值取当前筛选渠道，筛选为 `__direct__` 或空时留空）；启用口令保护时显示锁定提示。
-- 实时态势卡片：大字 `complete_count`；副信息显示总收卷、完成率（`formatRate`）与甄别数（仅大于 0 时显示）；若设置 `maxResponses > 0`，根据 `complete_count` 计算剩余名额与进度条；展示开放/截止时间与最近同步时间。
+- 实时态势卡片：大字 `complete_count`；副信息显示总收卷、完成率（`formatRate`）与甄别数（仅大于 0 时显示）；当 `maxResponses != null && remainingQuota != null` 时（不额外检查 `> 0`，由数据库约束保证上限 `>= 1`），根据 `complete_count` 计算剩余名额与进度条；展示开放/截止时间与最近同步时间。
 
 ### 单题专注舞台
 
@@ -235,7 +235,7 @@ ReportsView（/surveys/:id/reports）
 - 矩阵量表：整题总均分、量表区间、维度数量；维度按均值降序排列（无均值排后）并显示排名标签、均分、有效份数及按量表区间计算的条形，首位且有均值时加 `is-top` 样式。
 - 主观文本（`text` / `textarea`）：默认折叠，显示隐私说明与“展开匿名文本精选（前 10 条）/ 折叠文本回答”按钮；展开时调用 `GET /api/surveys/{id}/questions/{question_id}/responses`（携带 `selection`、`page=1`、`page_size=10`），仅提取 `value` 字段与总数 `total`，不保留 `receipt_id` 或提交时间，以“匿名回答 #n”展示；通过 `textRequestSeq` 丢弃过期响应；切换题目时强制折叠并清空样本与错误。
 
-投屏样式位于 `frontend/src/application.css:2276` 起的 `.present-*` 区块，包含网格背景、顶部栏、双栏布局（1100px 以下缩为 260px 侧栏，820px 以下单栏并隐藏底部快捷键提示）等响应式规则。
+投屏样式位于 `frontend/src/application.css:2277` 起的 `.present-*` 区块（区块注释位于 2276 行），包含网格背景、顶部栏、双栏布局（1100px 以下缩为 260px 侧栏，820px 以下单栏并隐藏底部快捷键提示）等响应式规则。
 
 ---
 
@@ -243,8 +243,8 @@ ReportsView（/surveys/:id/reports）
 
 打印样式分布在两个样式文件：
 
-- `frontend/src/styles.css:1549-1645`：定义 `@page { size: A4 portrait; margin: 15mm 14mm; }`；`@media print` 下强制浅色设计令牌（覆盖 `[data-theme='dark']`）、全局 `print-color-adjust: exact`、白底黑字与 11.5pt 正文；隐藏 `.sidebar`、`.desktop-sidebar`、`.mobile-nav-dialog`、`.topbar`、`.public-header`、`.skip-link`、`.toast`、`.toolbar`、`.no-print`，并取消 `.app` 左边距与 `.main-content` 宽度/内边距限制。
-- `frontend/src/application.css:2626-2809`：`.print-masthead` 默认 `display: none`，仅打印时显示；打印态隐藏报表页标题区 `.reports-screen-heading`、筛选表单 `.report-filter`、`.pagination`、`.present-overlay`、各类操作按钮、`.crosstab-controls`、口径切换组与矩阵排序切换等交互控件；刊头采用双横线、宋体标题与 2 列元信息网格；面板与表格去除阴影并固定边框与白底，`.table-container` 与 `.trend-chart` 取消溢出裁剪；对 `.stat-question`、`.crosstab-section`、`.channel-panel`、`.matrix-mean-section`、`.matrix-heat-section`、`.report-summary` 设置 `break-inside: avoid`，对标题与区块头设置 `break-after: avoid`，`thead` 设为表头重复组，`tr` 避免行内分页。
+- `frontend/src/styles.css:1544-1629`：`1544-1547` 行定义 `@page { size: A4 portrait; margin: 15mm 14mm; }`；`1549-1629` 行 `@media print` 下强制浅色设计令牌（覆盖 `[data-theme='dark']`）、全局 `print-color-adjust: exact`、白底黑字与 11.5pt 正文；隐藏 `.sidebar`、`.desktop-sidebar`、`.mobile-nav-dialog`、`.topbar`、`.public-header`、`.skip-link`、`.toast`、`.toolbar`、`.no-print`，并取消 `.app` 左边距与 `.main-content` 宽度/内边距限制。
+- `frontend/src/application.css:2626, 2695-2809`：`.print-masthead`（2626 行）默认 `display: none`，仅打印时显示；`2695-2809` 行 `@media print` 下隐藏报表页标题区 `.reports-screen-heading`、筛选表单 `.report-filter`、`.pagination`、`.present-overlay`、各类操作按钮、`.crosstab-controls`、口径切换组与矩阵排序切换等交互控件；刊头采用双横线、宋体标题与 2 列元信息网格；面板与表格去除阴影并固定边框与白底，`.table-container` 与 `.trend-chart` 取消溢出裁剪；对 `.stat-question`、`.crosstab-section`、`.channel-panel`、`.matrix-mean-section`、`.matrix-heat-section`、`.report-summary` 设置 `break-inside: avoid`，对标题与区块头设置 `break-after: avoid`，`thead` 设为表头重复组，`tr` 避免行内分页。
 
 CSV 下载统一经 `frontend/src/api.ts` 的 `download(path, filename)`：使用带超时清理的 `send` 请求获取响应并转为 `Blob`（读取失败提示网络错误），再由 `downloadBlob` 创建对象 URL、触发 `<a download>` 点击并延迟 1 秒回收 URL。
 
@@ -265,7 +265,7 @@ CSV 下载统一经 `frontend/src/api.ts` 的 `download(path, filename)`：使�
 | `GET /api/surveys/{id}/export.csv` | `ReportsView` | 答卷与统计 CSV 导出 |
 | `GET /api/surveys/{id}/cross-tab.csv` | `CrossTabPanel` | 交叉表多段 CSV 导出 |
 
-相关响应类型定义于 `frontend/src/types.ts:191-377`，包括 `ReportSelection`、`ReportFilter`、`ResponseSummary`、`ResponseDetail`、`OptionFrequency`、`MatrixRowStatistics`、`QuestionStatistics`、`TextResponse`、`DailyCount`、`ChannelCount`、`DurationSummary`、`Statistics`、`CrossTabQuery`、`CrossTabSampleSummary`、`CrossTabResponse` 等。
+相关响应类型定义于 `frontend/src/types.ts:189-377`，包括 `ReportSelection`、`ReportFilter`、`ResponseSummary`、`ResponseDetail`、`OptionFrequency`、`MatrixRowStatistics`、`QuestionStatistics`、`TextResponse`、`DailyCount`、`ChannelCount`、`DurationSummary`、`Statistics`、`CrossTabQuery`、`CrossTabSampleSummary`、`CrossTabResponse` 等。
 
 ---
 
@@ -274,7 +274,7 @@ CSV 下载统一经 `frontend/src/api.ts` 的 `download(path, filename)`：使�
 | 测试文件 | 覆盖内容 |
 | --- | --- |
 | `frontend/tests/unit/qr.test.mjs` | BCH 格式/版本信息与 ISO 18004 参考值；定位图案、分隔区、时序线几何不变量；Version 1–12 边界长度选择及通过独立解码器还原 UTF-8、逐块校验 RS 伴随式；超出 `MAX_QR_BYTES` 抛错；`renderQrSvg` 单 `<path>`、`viewBox`、标题转义、自定义颜色与透明背景 |
-| `frontend/tests/unit/format.test.mjs:107-138` | `shareLink` 基于 `location.origin` 拼接并转义身份、合法渠道附加 `?ch=`、拒绝空白/换行/孤立代理项/保留直达标记；`sanitizeChannel` 的去空白、数组取首字符串、32 标量上限、控制字符拦截 |
-| `frontend/tests/unit/api.test.mjs:376` | `download` 在响应体读取失败时抛出中文网络错误并清理超时定时器 |
+| `frontend/tests/unit/format.test.mjs:108-151` | `shareLink` 基于 `location.origin` 拼接并转义身份、合法渠道附加 `?ch=`、拒绝空白/换行/孤立代理项/保留直达标记；`sanitizeChannel` 的去空白、数组取首字符串、32 标量上限、控制字符拦截 |
+| `frontend/tests/unit/api.test.mjs:360-395` | `download` 在 409 错误响应与响应体读取失败（`376-395`）时正确抛错、不触发下载并清理超时定时器 |
 
 仓库现有测试目录中未见针对 `ReportsView`、`QuestionStats`、`CrossTabPanel`、`PresentationOverlay`、`QrShareModal` 的组件级测试。

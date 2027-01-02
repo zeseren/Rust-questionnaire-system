@@ -42,7 +42,7 @@
 - 非整数版本在反序列化/版本检查阶段返回 `invalid_syntax`；整数但不等于 `1` 返回 `unsupported_version`，错误路径为 `$`。
 - 表达式节点使用 `op` 字段区分，所有节点均拒绝未知字段。
 - 节点反序列化前先经过原始预算检查 `check_raw_budget`：最多 `256` 个节点、深度最多 `16`；超限返回 `limit_exceeded`，路径 `$.expression`。
-- 数字字面量以字符串保存，原始文本最多 `64` 字节；必须是 removal前无空白的 JSON 数字，接受有限 `binary64` 数值，`-0` 归一为正零。`1e400`、`+1`、`01`、带换行或超长原文均被拒绝。
+- 数字字面量以字符串保存，原始文本最多 `64` 字节；必须是首尾无空白的合法 JSON 数字，接受有限 `binary64` 数值，`-0` 归一为正零。`1e400`、`+1`、`01`、带换行或超长原文均被拒绝。
 - 文本字面量拒绝 U+0000，最多 `MAX_TEXT_LENGTH`（5000）个 Unicode 标量。
 - 正则模式最多 `256` 个 Unicode 标量；先在编译期以 `1 MiB` 的 regex 大小上限单独验证，再用 `^(?:pattern)$` 编译为整串匹配。
 
@@ -109,7 +109,7 @@
 
 - `not`、`all`、`any`、`if` 的条件必须是 `boolean`；`all` / `any` 的空列表返回 `invalid_syntax`。
 - `compare` 两侧类型必须相同，且只能是 `boolean`、`number`、`text`、`choice`；非 `eq`/`ne` 的大小比较仅允许 `number`。
-- 两侧都带单选身份域且来自不同题目时拒绝比较，返回 `type_mismatch`；`row_answer` 与同题矩阵列 `option` 字面量共享矩阵题身份域，可安全比较。
+- 两侧都带单选身份域且来自不同题目时拒绝比较，返回 `type_mismatch`；只有标量单选题的 `answer` 与矩阵题的 `row_answer` 携带所属题目身份域（`option` 字面量携带所属选项/矩阵列所在题目身份域），计算变量（即使类型为 `choice`）不携带身份域；`row_answer` 与同题矩阵列 `option` 字面量共享矩阵题身份域，可安全比较。
 - `coalesce` 两侧类型必须相同；若两侧均带相同身份域则结果保留该域，否则域为空。
 - `if` 条件固定为布尔，两分支类型必须相同；结果域仅在两分支域相同且非空时保留。
 - `length` 只接受 `text` 或 `choices`，返回 `number`。
@@ -145,7 +145,7 @@
 - `negate`、`length`、`contains`、`starts_with`、`matches`、`round`/`floor`/`ceil`、`arithmetic` 在操作数为 `Missing` 时返回 `Missing`。
 - 算术除零、有限操作数运算上溢产生非有限结果、舍入缩放溢出均返回 `arithmetic_error`。
 - 数组长度按元素个数，文本 `length` 按 Unicode 标量个数计数，不按字节数。
-- `matches` 使用整串锚定匹配；模式在编译期验证，运行期不重新编译。
+- `matches` 使用整串锚定匹配；编译期先单独校验原文正则（防止 `a)|(b` 类不平衡模式被包裹掩盖），再编译为 `^(?:pattern)$`，两次均受 `1 MiB` 内存上限约束，运行期不重新编译。
 - `round` 按十进制缩放后取整再缩回；`floor`/`ceil` 对已经位于目标精度的值（如 `0.29`）保留原值，避免二进制缩放误差造成额外跳位。负数 `round` 按远离零方向舍入。
 - 矩阵 `matrix_score` 对全部已作答行按列分值的 `i64` 求和；没有任何已作答行时返回 `Missing`。
 
@@ -182,9 +182,9 @@
 `CompiledExpression::required_reads` 计算求值必然需要读取的题目集合，供流程和动态插值检查分支汇合后的依赖可用性：
 
 - 字面量、`answered`、`row_answered`、`option` 本身不要求读取答案内容。
-- `all` 中前置的 `answered(q)` 或 `row_answered(q, r)` 会保护后续对同一题的读取；`any` 和 `not(answered(...))` 不提供这种正向保护。
+- `all` / `any` 中前置表达式通过 `presence_guards(truth)` 保护后续对同一题的读取：`answered(q)` 与 `row_answered(q, r)` 在 `truth == true`（如 `all`）下提供保护；`not(expr)` 翻转 `truth`（因此 `any(!answered(q), answer(q) > 0)` 或 `any(!row_answered(q, r), ...)` 在 `truth == false` 下同样保护后续分支对该题的读取）；同向逻辑组（`*all == truth`）递归传递保护。
 - `coalesce` 只把回退分支视为必然读取；`if` 将条件与两个分支保守合并；其他复合节点合并子表达式读取。
-- `variable` 节点展开为对应变量依赖的题目集合。
+- `variable` 节点展开为对应变量依赖的题目集合（由文档编译器按拓扑序完整提供，缺失视为内部不变量违约）。
 - `CompiledExpression::literal_boolean` 供流程识别根节点为布尔常量的条件。
 
 ---
@@ -202,7 +202,7 @@
 | `semantics_version` | 执行语义版本，只接受整数 `1` |
 | `variables` | 计算变量数组，声明顺序不决定执行顺序 |
 | `rules` | 每道题最多一条 `QuestionRule` |
-| `aliases` | 可选的实体 ID → 展示别名映射，键为题目、选项、行、变量或流程节点 ID；为空时不序列化 |
+| `aliases` | 可选的实体 ID → 展示别名映射，键为题目、选项、矩阵子行/列、变量或流程节点 ID；为空时不序列化 |
 
 `ComputedVariable` 包含：
 
@@ -221,7 +221,7 @@
 
 ### 3.2 文档编译流程
 
-`DocumentLogic::compile(questions)` 在当前状态下按以下顺序检查并产出 `CompiledDocumentLogic`：
+`DocumentLogic::compile(questions)` 委托内部 `compile_with_thank_you(questions, None)`，按以下顺序检查并产出 `CompiledDocumentLogic`（文档级调用方 `Document::compile_logic_and_piping` 会传入 `Some(&self.thank_you)`）：
 
 1. 校验 `aliases` 的值：必须是 ASCII 标识符 `[A-Za-z_][A-Za-z0-9_]*`，不能是保留字，且各值互不重复。别名键可以指向已删除实体而不影响编译。
 2. 限制变量数与规则数均不超过 `MAX_QUESTIONS`（100）。
@@ -232,18 +232,18 @@
 7. 根据变量之间的依赖执行拓扑排序；同层可执行变量按 UUID 升序取出，生成确定性的 `variable_order`。存在环时返回 `dependency_cycle`，路径 `$.logic.variables`。
 8. 编译题目规则：目标题目必须存在且只能出现一条规则；规则不能为空；每个字段按布尔类型编译；显示/必填规则不能引用当前题或后续题，`validate` 可以引用当前题但不能引用后续题；通过变量间接形成的题目依赖也会展开检查。前向引用返回 `forward_reference`。
 9. 若配置了流程，使用同一身份集合与规则编译结果调用流程编译器；随后编译动态插值模板。未配置流程时，`into_flow_and_piping` 会在需要时构建隐式单页流程。
-10. 规则保持文档声明顺序；变量错误路径定位到 `$.logic.variables[i].expression`，规则错误路径定位到 `$.logic.rules[i].field`。
+10. 规则保持文档声明顺序；变量错误路径定位到 `$.logic.variables[i].expression`，规则错误路径定位到 `$.logic.rules[i].{visible_if|required_if|validate}`。
 
 ### 3.3 变量依赖与求值
 
-- `CompiledDocumentLogic::variable_order()` 返回拓扑顺序的变量 ID。
-- `variable_question_dependencies(id)` 返回该变量传递依赖的全部题目身份，包括它引用的其他变量所依赖的题目。
-- `evict_dependent_variables` 在某题校验失败并回滚答案时，移除传递依赖该题的变量缓存。
-- `evaluate(answers)` 按拓扑顺序计算所有变量，再计算全部题目规则，返回 `DocumentLogicValues`：
-  - `variables: BTreeMap<Uuid, LogicValue>`
-  - `rules: BTreeMap<Uuid, RuleValues>`，其中 `visible_if`、`required_if`、`validate` 均为 `Option<LogicValue>`。
+- 公开接口：
+  - `CompiledDocumentLogic::variable_order()` 返回拓扑顺序的变量 ID。
+  - `evaluate(answers)` 按拓扑顺序计算所有变量，再计算全部题目规则，返回 `DocumentLogicValues`（含 `variables: BTreeMap<Uuid, LogicValue>` 与 `rules: BTreeMap<Uuid, RuleValues>`，其中 `visible_if`、`required_if`、`validate` 均为 `Option<LogicValue>`）。
+- 内部接口（`pub(crate)`，供流程与插值引擎复用）：
+  - `variable_question_dependencies(id)` 返回该变量传递依赖的全部题目身份，包括它引用的其他变量所依赖的题目。
+  - `evict_dependent_variables` 在某题校验失败并回滚答案时，移除传递依赖该题的变量缓存。
+  - `evaluate_expression` 与 `evaluate_variable` 通过可变缓存按需解析变量依赖，短路分支不会触发未使用变量的计算。
 - 求值入口假设答案已经按问卷规则规范化并排除了不适用答案；它不代替题目必填、长度、范围和路径校验。
-- 表达式求值支持按需计算变量：`evaluate_expression` 与 `evaluate_variable` 通过可变缓存解析依赖，短路分支不会触发未使用变量的计算。`CompiledDocumentLogic::evaluate` 则主动按拓扑顺序把所有变量算完。
 
 ### 3.4 身份重写
 
@@ -269,7 +269,9 @@
 - 解析为 AST 后仍由共享 `check_budget` 检查表达式深度不超过 `16`、节点数不超过 `256`。
 - 空白字符包括空格、制表符、回车和换行；`//` 到行尾是注释，不支持块注释。
 - 标识符只允许 ASCII 字母或 `_` 开头，后续为 ASCII 字母数字或 `_`；保留字不能用作别名或标识符。
-- 保留字集合在 `logic_text.pest` 的 `reserved` 规则与 Rust 侧 `RESERVED_WORDS` 中各维护一份，单元测试会核对两者集合完全一致。保留字覆盖版本头、`bind`、`let`、规则关键字、流程关键字、类型名、函数名以及 `true`/`false` 等。
+- 预检会同时对每条字符串字面量执行 JSON 字符串解码（拒绝非法转义与孤立代理项）。
+- 存在未闭合的 `if` 层时 `end` 关闭该 `if` 层，否则作为流程结束节点关键字并置位 `ends_primary`；`true`/`false` 视为操作数（置位 `ends_primary`），紧接完整操作数后的 `-` 视为二元减号而非一元负号。
+- 保留字集合共 48 个，在 `logic_text.pest` 的 `reserved` 规则与 Rust 侧 `RESERVED_WORDS` 中各维护一份，单元测试会核对两者集合完全一致。保留字覆盖版本头、`bind`、`let`、规则关键字、流程关键字、类型名、函数名以及 `true`/`false` 等。
 - 字符串字面量是双引号包裹的 JSON 风格字符串，反斜杠转义由 `serde_json::from_str` 解析；孤立代理项等无效 Unicode 转义会被拒绝。
 
 程序结构：
@@ -299,9 +301,9 @@ bind <category> <alias> = "<uuid>";
 | `entry <node>;` | 设置流程入口节点；流程中出现节点时必须有且仅有一条 `entry` |
 | `page <node> [<question>, ...] -> <node>;` | 页面节点，题目列表可以为空 |
 | `branch <node> { when <expr> -> <node>; ... else -> <node>; }` | 分支节点，必须有 `else`，可没有 `when` |
-| `end <node> = complete|screen_out ["..."];` | 结束节点；可选 JSON 字符串为节点级结束文案，省略与显式空串在模型中严格区分 |
+| `end <node> = complete\|screen_out ["..."];` | 结束节点；可选 JSON 字符串为节点级结束文案，省略与显式空串在模型中严格区分 |
 
-同一题目的 `visible`、`required`、`validate` 分别最多配置一次；文本解析会把针对同一题目的多条规则合并为一个 `QuestionRule`，缺少该字段或重复配置都会返回 `invalid_syntax`。
+同一题目的 `visible`、`required`、`validate` 分别最多配置一次；文本解析会把针对同一题目的多条规则合并为一个 `QuestionRule`，同一字段重复配置会返回 `invalid_syntax`。
 
 ### 4.3 表达式文本语法
 
@@ -361,11 +363,11 @@ bind <category> <alias> = "<uuid>";
 - `LogicTextError` 由扁平化的 `LogicError`（`code`、`path`、`question_id`、`message`）和 `line`、`column` 组成。`line` 从 1 开始；`column` 从 1 开始并按 Unicode 标量计数，不是字节数。
 - 词法/语法错误统一返回 `invalid_syntax`，错误路径为 `$`；完整解析后进行语义编译，语义错误保留对应的 `$.logic...` AST 路径。
 - 语义编译失败时，解析器根据已记录的各语句源码位置，选择与错误路径匹配的最长前缀，将错误定位回具体的变量、规则字段、流程节点、分支条件或结束文案起始位置。
-- 文本预检失败同样带有精确行列，例如超长源码定位到首行首列，括号深度超限定位到第 64 个叠加位置的字符。
+- 文本预检失败同样带有精确行列，例如超长源码定位到首行首列，嵌套深度超出 64（达到 65）定位到对应符号位置。
 - `inspect_logic_text` 先做独立的 `bind` 容错扫描，再进行完整解析：
-  - 扫描时跳过注释和字符串内容，只识别合法的 `bind <category> <alias> = "<uuid>";`，不依赖完整程序是否能解析；
-  - 返回 `LogicTextInspection`：成功时含 `logic: Some(...)`，失败时含 `error`、`error_offset`（字节偏移）、`line`、`column`，但仍尽量保留已经扫描出的 `bindings`；
-  - 扫描器本身不校验绑定实体是否存在或重复，这些由完整 `parse_logic_text` 校验。
+  - 扫描时跳过空白、`//` 注释和顶层字符串内容，只识别合法的 `bind <category> <alias> = "<uuid>";`（类别限于五种且 UUID 通过 `identity::parse`），不依赖完整程序是否能解析；
+  - 返回 `LogicTextInspection`：成功时含 `logic: Some(...)`，失败时含 `error`、`error_offset`（由 `offset_of` 按行列换算的字节偏移）、`line`、`column`，但仍尽量保留已经扫描出的 `bindings`；
+  - 扫描器本身不校验保留字、绑定实体是否存在或重复，这些由完整 `parse_logic_text` 校验。
 
 ### 4.5 格式化与别名
 
@@ -380,14 +382,15 @@ bind <category> <alias> = "<uuid>";
   - 变量：`v{n}`
   - 流程节点：`n{n}`
 - 已配置在 `logic.aliases` 中的别名优先；默认名与占用别名冲突时追加 `_2`、`_3` 等后缀，直到不冲突。
-- 输出顺序为：版本头、全部 `bind`、变量声明、题目规则、流程声明；规则字段按 `visible`、`required`、`validate` 顺序写出，流程节点按节点数组顺序写出。
-- 文本形式映射：
+- 输出顺序为：版本头、全部 `bind`、空行、变量声明、题目规则、流程声明与末尾换行；规则字段按 `visible`、`required`、`validate` 顺序写出，流程节点按节点数组顺序写出。
+- 表达式先经 `Expression::deserialize` 还原为类型化 AST，再按固定文本形式输出：
   - 数字 AST 统一写成 `number("原文")`；
   - 文本写成 JSON 字符串；
   - `not` 写成 `!(...)`，`negate` 写成 `-(...)`；
   - `all` / `any` 写成 `all(...)` / `any(...)`；
   - 二元 `compare` / `arithmetic` 统一加括号并还原为对应运算符；
-  - `if` 写成 `if ... then ... else ... end`；
+  - `if` 写成 `if ... then ... else ... end`（自身不额外包括号）；
+  - `round`/`floor`/`ceil` 在 `digits == 0` 时省略第二个参数（如 `round(x)`），`digits > 0` 时输出 `round(x, {digits})`；
   - 矩阵与文本函数按固定参数格式输出，正则与结束文案使用 JSON 字符串转义。
 - 格式化结果再次解析应得到相同的 `DocumentLogic`，且二次格式化保持逐字一致；只有偏离默认名且不是冲突后缀的别名会保存到 `logic.aliases`，冲突自动追加的后缀不会固化为自定义别名。
 - 格式化结果字节数超过 `MAX_LOGIC_TEXT_BYTES` 时返回 `limit_exceeded`。

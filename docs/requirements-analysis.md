@@ -70,7 +70,7 @@ API 进程内还保存两类易失状态：已发布版本的编译结果缓存�
 4. 浏览器使用 WASM `FlowSession` 和 `FlowInputs` 维护填写会话。普通问卷单页填写；带流程问卷按页面、分支和终点推进，支持上一步、改答、规则显示/隐藏、动态必填、答案约束和动态文本。题面校验失败不改变会话状态；被分支跳过的答案会按引擎结果清理。
 5. 填写进度按“问卷 + 发布版本 + 作用域”保存为浏览器本地事件序列，作用域为匿名 `anonymous` 或题面载入时的登录账号。恢复时逐项回放，只保留能够成功应用的前缀。
 6. 提交时，浏览器先冻结 `version_id`、随机 UUIDv4/v7 幂等键、答案、渠道和填答耗时，再写入本地未决提交后发送 `POST /api/public/surveys/{id}/responses`。提交过程中断、服务端 5xx 或身份需要重新确认时保留冻结载荷，用户可“重试原提交”；网络明确失败或版本变更则按界面流程处理。
-7. 后端在事务中锁定问卷行，校验开放状态、口令、配额与账号资格，使用该版本编译后的规则从入口重新规范化答案并计算路径、三态、流程终点和结束语。前端提交的快照和三态不被当作可信结果。成功后原子写入答卷与幂等记录，返回回执 ID、`complete` 或 `screen_out` 以及最终结束语；仅 `complete` 增加 `complete_count`，达到上限时同事务自动关闭问卷。
+7. 后端在事务中以排他行锁（`FOR UPDATE`）锁定问卷元数据行，校验开放状态、口令、配额与账号资格，使用该版本编译后的规则从入口重新规范化答案并计算路径、三态、流程终点和结束语。前端提交的快照和三态不被当作可信结果。成功后原子写入答卷与幂等记录，返回回执 ID、`complete` 或 `screen_out` 以及最终结束语；仅 `complete` 增加 `complete_count`，达到上限时同事务自动关闭问卷。
 
 提交的幂等语义是公开填写链路的核心约束：
 
@@ -133,7 +133,7 @@ API 进程内还保存两类易失状态：已发布版本的编译结果缓存�
 
 几处关键交界如下：
 
-- **题面格式**：前后端以同一 `Document` JSON 结构交互。前端 TypeScript 类型在 [frontend/src/types.ts](../frontend/src/types.ts) 手工镜像后端 DTO；领域核心的强类型定义在 [logic-core/src/domain.rs](../logic-core/src/domain.rs)。所有配置、答案和流程引用统一使用非零、规范连字符 UUID，输出统一小写。
+- **题面格式**：前后端以同一 `Document` JSON 结构交互。前端 TypeScript 类型在 [frontend/src/types.ts](../frontend/src/types.ts) 手工镜像后端 DTO；领域核心的强类型定义在 [logic-core/src/domain.rs](../logic-core/src/domain.rs)。所有配置、答案和流程引用统一使用非零连字符 UUID（大小写十六进制均接受，拒绝无连字符与 Nil UUID），解析与序列化输出统一小写。
 - **发布快照**：草稿只在 `surveys.draft` 中编辑，发布时将当前草稿复制为 `versions.document`，之后所有公开读取、提交评估、答卷详情和报表都绑定该不可变版本。
 - **填写交互**：浏览器中的流程事件、路径、可见题、必填集、错误和渲染文本来自 WASM 会话快照；真正提交时只发送 `version_id`、`idempotency_key`、答案数组及可选 `channel`、`duration_ms`。后端重新从入口编译和求值，持久化最终答案、三态和 `outcome`。
 - **报表数据来源**：统计、交叉分析和导出读取 `responses` 中已经持久化的 `outcome`、`question_states`、`answers`、渠道和耗时，不按当前规则重算历史答卷。
@@ -162,12 +162,12 @@ API 进程内还保存两类易失状态：已发布版本的编译结果缓存�
 | WASM 边界原生冒烟 | [logic-wasm/tests/smoke.rs](../logic-wasm/tests/smoke.rs) | 同上 | 直接调用与 WASM 导出同体的纯函数，验证 JSON 字符串信封的成功/错误互斥、非法入参归为 `invalid_syntax`、领域错误字段和行列号穿透。`FlowSession` 仅在 wasm32 导出，由前端契约测试加载实际 `.wasm` 覆盖。 |
 | 后端纯内存测试 | [backend/src/tests](../backend/src/tests) | `cargo test --workspace` 中的 `questionnaire-api` 测试 | 使用显式断连数据库和测试配置验证环境配置、错误出口、CSRF、限流、认证凭据、管理员校验、问卷状态机、提交资格与幂等、报表解析/统计/CSV、卡方数学精度；协议测试通过真实 TCP 和 `axum::serve` 发送原始 HTTP，但不需要数据库。 |
 | PostgreSQL 集成测试 | [pg_integration.rs](../backend/src/tests/pg_integration.rs) | 仅在设置 `TEST_DATABASE_URL` 时实际执行；未设置直接返回 | 每个用例在指定数据库创建独立 UUID schema、执行迁移与结构校验后清理。覆盖数据库约束、标题字面匹配、状态计数、登录限次唯一约束、三态 JSONB、渠道/耗时约束、真实 HTTP 创建/发布/提交、并发争抢名额不超发、筛选不占额、自动关闭、广场过滤排序与管理员下架治理闭环。 |
-| 前端单元测试 | [frontend/tests/unit](../frontend/tests/unit) | `pnpm --dir frontend run test:regression`，即 `node --test` | 传输层请求头与错误信封、会话/主题 store、资源加载竞态、文档与流程工具、条件构建、流程图布局、填写输入适配辅助、二维码、UUID、格式化、本地作用域与未决提交、WASM 包装层错误还原。 |
+| 前端单元测试 | [frontend/tests/unit](../frontend/tests/unit) | `pnpm --dir frontend run test:regression`，即 `node --test` | 21 个模块：传输层请求头与错误信封、会话/主题 store、资源加载竞态、文档与流程工具、条件构建、流程图布局、填写输入适配辅助、二维码、UUID、格式化、本地作用域与未决提交、WASM 包装层错误还原。 |
 | 前端集成与契约测试 | [frontend/tests/integration](../frontend/tests/integration)、[frontend/tests/contract](../frontend/tests/contract) | 同上 | 集成测试串起模板、复制矩阵题、流程插入、文本 DSL 往返和实际填写会话；契约测试在 Node 中加载 [logic-wasm 生成物](../frontend/src/wasm/pkg)，与 Rust 共用 `fixtures/survey-logic`，校验流程、文本 DSL 和输入身份在两端一致。 |
-| 前端浏览器环境桩 | [browser.mjs](../frontend/tests/helpers/browser.mjs) | 被 Node 测试引入 | 只模拟被侧模块读取的 `window`、`document`、`localStorage`、`matchMedia`、`history`、`fetch`、定时器和对象 URL，不启动真实浏览器。 |
+| 前端浏览器环境桩 | [browser.mjs](../frontend/tests/helpers/browser.mjs) | 被 Node 测试引入 | 只模拟被测模块读取的 `window`、`document`、`localStorage`、`matchMedia`、`history`、`fetch`、定时器和对象 URL，不启动真实浏览器。 |
 | 静态与构建检查 | [frontend/package.json](../frontend/package.json) | `typecheck`、`build`、`wasm:build` | `typecheck` 运行 `vue-tsc --noEmit`；`build` 先类型检查再由 Vite 构建；`wasm:build` 用 wasm-pack 构建引擎并复制五件产物到前端源码树。 |
 
-共享夹具目录还包含后端/领域核心使用的文档、表达式、提交和空白样例；前端契约测试读取同一目录，因此领域语义的跨端一致性由夹具和两侧测试共同确认，而不是由运行时网络同步。测试配置与启动命令应由仓库的 [README.md](../README.md) 统一说明。
+共享夹具目录共六份文件（`documents.json`、`expressions.json`、`flows.json`、`input-contracts.json`、`submissions.json`、`texts.json`）；前端契约测试读取其中的 `flows`、`input-contracts` 与 `texts` 三份，因此领域语义的跨端一致性由夹具和两侧测试共同确认，而不是由运行时网络同步。测试配置与启动命令应由仓库的 [README.md](../README.md) 统一说明。
 
 ## 文档导航
 

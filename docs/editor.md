@@ -148,7 +148,7 @@
 
 ### 3.5 实时诊断、错误定位与动态插值
 
-编辑页从 [editor-logic.ts](../frontend/src/editor-logic.ts) 引入 `documentDiagnostic`、`editorDraftKey` 和 `pipingCandidates`：
+编辑页从 [editor-context.ts](../frontend/src/editor-context.ts) 引入 `editorDisabledKey` 与 `editorDraftKey`，从 [editor-logic.ts](../frontend/src/editor-logic.ts) 引入 `documentDiagnostic` 和 `pipingCandidates`：
 
 - `docDiagnostic` 对当前 `draft` 实时调用 `documentDiagnostic()`。该函数先检查流程结构（入口、空页面、失效题目引用、出口顺序、不可达节点、页面题目归属顺序），再调用 WASM 的 `compileDocument` 检查规则与全部动态插值。
 - 当诊断落在 `questions` 工作区时，页面顶部横幅显示消息与路径，并提供“定位问题”按钮，滚动并聚焦到对应题目、题干/说明、结束语或题目设计区；题目卡片与结束语字段分别通过 `questionError()`、`thankYouError` 展示对应错误。
@@ -226,7 +226,7 @@
 
 ### 4.1 五套校园模板
 
-文件：[survey-templates.ts](../frontend/src/survey-templates.ts)。模板元数据包含 `id`、`title`、`category`、`description`、`detail`、`icon`、`color`；`createSurveyTemplate(template)` 每次调用都会通过 `newId()` 生成全新 UUIDv7 身份（题目、选项、矩阵行列、变量、流程节点均不复用）。除空模板外，文档均带 `graph logic.dsl_version = 1`、`semantics_version = 1`。
+文件：[survey-templates.ts](../frontend/src/survey-templates.ts)。模板元数据包含 `id`、`title`、`category`、`description`、`detail`、`icon`、`color`；`createSurveyTemplate(template)` 每次调用都会通过 `newId()` 生成全新 UUIDv7 身份（题目、选项、矩阵行列、变量、流程节点均不复用）。除空模板外，文档均带 `logic.dsl_version = 1`、`semantics_version = 1`。
 
 | 模板 ID | 标题 / 分类 | 题目与核心配置 |
 | --- | --- | --- |
@@ -254,11 +254,11 @@
 
 文件：[editor-logic.ts](../frontend/src/editor-logic.ts)。
 
-- `documentDiagnostic(document)` 是整份问卷的诊断入口：先做流程结构检查，再调用 `compileDocument`；把 `LogicError` 的路径映射到可聚焦目标（题目卡片、题干/说明/结束语、逻辑变量、规则、流程节点或逻辑编辑器兜底），并返回 `workspace` 与可选的 `nodeId`。
-- `logicDiagnostic(logic, questions, thankYou = '')` 复用同一套文档诊断逻辑，主要供 `LogicEditor` 检查当前逻辑；`EditorView` 的完整文档检查另由 `documentDiagnostic` 覆盖 `thank_you`。
+- `documentDiagnostic(document)` 是整份问卷的诊断入口：先做流程结构检查，再调用 `compileDocument`；把 `LogicError` 的路径映射到可聚焦目标（问卷标题/说明/目的/结束语、题目卡片及题干/说明、逻辑变量、规则、流程节点或逻辑编辑器兜底），并返回 `workspace` 与可选的 `nodeId`。`EditorView.vue` 与 `LogicEditor.vue` 均直接调用 `documentDiagnostic()`。
+- `formatPipingMessage()` 识别 `$.questions[i].title`、`$.questions[i].description`、`$.logic.flow.nodes[i].message` 与 `$.thank_you` 路径的插值编译错误（`limit_exceeded` 与 `U+0000` 错误除外），生成面向作者的中文修正提示。
 - `flowErrorNodeIds()` 汇总结构错误的节点集合或编译诊断涉及的流程节点，供流程 DAG 标红。
 - `resolvePipingAliases()` 计算与后端一致的别名表：优先使用 `logic.aliases` 自定义别名，否则生成 `qN`、`qN_rM`、`vN`，并避让已占用的自定义别名。
-- `computeFlowDominators()` 按前向边计算支配集合；`pipingCandidates()` 根据题目位置、结束节点或 `thank_you` 上下文过滤严格前置题目/变量，对被分支绕过的依赖自动标记 `needsFallback` 并生成带默认文案的片段。
+- `computeFlowDominators()` 按前向边计算支配集合；`pipingCandidates()` 根据题目位置、结束节点或 `thank_you` 上下文过滤严格前置题目/变量（`thank_you` 上下文会对文案为空或可渲染为空的 `complete` 结束节点求支配交集），对被分支绕过的依赖自动标记 `needsFallback` 并生成带默认文案的片段。
 - `PipingCandidate` 的 `snippet` 直接用于输入框插入；`needsFallback` 在菜单中显示“跨分支 · 自动兜底”。
 
 ## 5. 可视化规则编辑
@@ -268,13 +268,13 @@
 文件：[LogicEditor.vue](../frontend/src/components/LogicEditor.vue)。
 
 - 未配置逻辑时展示规则、计算与分流介绍页，点击“开始配置规则”创建空的 `DocumentLogic`（`dsl_version: 1`、`semantics_version: 1`、空的 `variables` 与 `rules`，无 `flow`）。
-- 顶部提供“移除全部逻辑”按钮，确认后通过 `editWithPiping` 将 `document.logic` 置空，同时保留文档其他内容。
-- 右上角切换“可视化配置 / 文本 DSL”。切到文本模式时，若没有未引用草稿会重新生成文本；存在未应用草稿时保留缓冲区并提示保存时的处理方式。
+- 顶部提供“移除全部逻辑”按钮（在存在未应用文本规则草稿 `textPending` 时禁用），确认后通过 `editWithPiping` 将 `document.logic` 置空，同时保留文档其他内容。
+- 右上角切换“可视化配置 / 文本 DSL”。切到文本模式时，若没有未应用草稿会重新生成文本；存在未应用草稿时保留缓冲区并提示保存时的处理方式。
 - 可视化配置有“题目规则 / 计算变量 / 页面流程”三个子页：
   - **题目规则**：每题最多一组规则；可添加题目规则（默认带 `visible_if: boolean true`），每张规则卡可独立开关 `visible_if`（显示条件）、`required_if`（动态必填）、`validate`（答案校验）三个字段；三个字段全部关闭时该规则被删除。作用题目选择器会禁用已经配置规则的其他题目。显示/必填条件的可选引用题目为当前题之前的题目；答案校验可引用当前题及之前的题目。
   - **计算变量**：可添加变量（默认 `boolean` 常量 true），选择值类型 `boolean / number / text / choice / choices`，通过 `ExpressionEditor` 编辑表达式；显示变量序号与默认别名 `v1`、`v2` 等；变量数量达到 100 后禁用添加；删除变量使用 `editWithPiping`。
   - **页面流程**：渲染 `FlowEditor`。
-- 顶部状态区实时调用 `logicDiagnostic()` 显示“规则检查通过”或第一处错误与路径，并提供“定位配置”按钮；定位会切换到对应子页并聚焦目标元素。
+- 顶部状态区实时调用 `documentDiagnostic(getDraft())` 显示“规则检查通过”或第一处错误与路径，并提供“定位配置”按钮；定位会切换到对应子页并聚焦目标元素。
 
 ### 5.2 ConditionBuilder 与 ExpressionEditor
 
@@ -292,9 +292,9 @@
   - 编辑通过 `update:modelValue` 替换节点对象，不就地修改旧 AST。
 - `condition-builder.ts` 的 `conditionExpression` / `groupExpression` 负责从简洁条件生成 AST，`readConditionGroup` 只接受可无损还原的节点；对 `not(answered)`、`not(selected)` 等可归一化为简洁的否定操作符。矩阵运算符与分值比较有对应双向映射。
 
-### 5.3 共享编辑锁
+### 5.3 共享编辑锁与草稿注入
 
-[editor-context.ts](../frontend/src/editor-context.ts) 提供 `editorDisabledKey`。`SearchSelect.vue`、`ExpressionEditor.vue`、`ConditionBuilder.vue` 等自定义控件注入编辑器只读状态，避免归档或请求期间绕过原生 `fieldset` 的禁用状态。
+[editor-context.ts](../frontend/src/editor-context.ts) 提供 `editorDisabledKey`、`editorDraftKey` 与 `useEditorDraft()`。`EditorView.vue` 同时注入禁用状态与完整草稿引用：`SearchSelect.vue`、`ExpressionEditor.vue`、`ConditionBuilder.vue` 等自定义控件注入 `editorDisabledKey` 以避免归档或请求期间绕过原生 `fieldset` 禁用；`QuestionEditor.vue`、`LogicEditor.vue` 与 `FlowEditor.vue` 通过 `useEditorDraft()` 读取草稿执行 `editWithPiping` 与整文档诊断 `documentDiagnostic()`。
 
 ## 6. 页面流程与流程图
 
@@ -312,6 +312,7 @@
   - **分支节点**：按从上到下顺序检查条件，命中第一条后跳转；每条条件可提高优先级、编辑 `ConditionBuilder`（可用题目为此前页面中的题目）、选择成立目标并删除（至少保留 1 条条件）；最多 16 条条件；另有“以上条件均不成立时”的默认出口。
   - **结束节点**：可选择 `complete`（完成填写，允许确认提交）或 `screen_out`（筛选结束，落库为甄别记录）；可填写最多 1000 字的自定义结束语，留空回退到问卷结束语或系统默认说明；结束语支持通过引用菜单插入动态插值。
   - 页面或分支节点设有“在后面插入”按钮，通过 `insertFlowNode` 插入页面、条件分支或结束节点；插入的新节点接管前驱节点的 `next` 或分支的 `otherwise`，原目标成为新节点出口。结束节点、无出口节点或节点数达到 256 时不允许继续插入。
+- `FlowEditor.vue` 通过 `useEditorDraft()` 获取完整草稿，在 `removeNode()` 与 `removeFlow()` 中经 `editWithPiping()` 维护动态插值别名，并将 `flowAliases` 传入 `FlowDagGraph`；分支列表使用 `WeakMap<FlowBranch, number>` 分配稳定 key，确保提高优先级换位时不串用编辑状态。
 - `FlowTarget` 只列出当前节点之后的节点；若当前绑定的节点不在后续列表中，保留下拉中的“请选择后续节点（当前出口无效）”，让失效引用保持可见。
 - `FlowOverview` 以紧凑列表展示真实出口：页面显示题目列表与下一步目标，分支逐条列出条件目标与否则目标，结束节点显示完成/筛选类型与结束语，入口节点带“入口”标记。节点点击统一通过 `select` 事件定位到详情区。
 - 流程结构改变时保留失效引用，不在编辑器中自动吞掉；结构错误由 `flowErrorNodeIds()` 与实时诊断提示。
@@ -322,17 +323,18 @@
 
 - `buildFlowGraphLayout` 是纯函数布局器，不依赖 DOM、Vue 或第三方图库：
   - 按前向拓扑序做最长路径分层；
-  - 对跨多层长边插入虚拟航点，避免边穿过中间层节点；
+  - 对跨多层长边在层间空隙插入虚拟航点，避免边穿过中间层节点；
   - 做两轮前向 + 后向重心排序降低边交叉；
-  - 输出确定的节点坐标与三次贝塞尔边路径，支持 `LR` 与 `TB` 方向；
-  - 草稿中临时的回跳或自环边不会导致死循环或非法坐标，会以弧线绕回并标记为 `error`。
+  - 输出确定的节点坐标与 C1 连续的三次贝塞尔边路径，支持 `LR`（节点 `208×82`，层/交叉间距 `84/28`）与 `TB`（节点 `228×76`，间距 `68/28`）方向；多出口节点在 `portRatio` `[0.28, 0.72]` 区间分散出端口；
+  - 草稿中临时的回跳或自环边不会导致死循环或非法坐标，会从节点外侧弧形绕回（`arch = 28`）并标记为 `error`（默认标签「非法回跳」）。
 - `applyFlowGraphStatus` 只在静态几何布局上叠加状态，不改变坐标与边路径：
   - 状态优先级为 `error` > `current` > `visited` > `predicted` > `skipped` > `default`；
-  - 根据快照中的 `current_node`、`history`、`path`、`branch_exits` 以及错误节点集合推导节点与边状态；
+  - 先通过 `expandSnapshotPath` 依据 `branch_exits` 补全页面之间的条件分支节点，再推导节点与边状态；
   - 分支出口严格按 `branch_exits` 的下标着色，使多个同目标出口不会串色；
   - 当预测路径尚未抵达结束节点（如分支条件未决）时，从预测前沿可达的下游保持 `default`。
+- `buildFlowGraph` 是依次调用上述两步的便捷包装。
 - `FlowDagGraph` 组件 props 包括 `flow`、`questions`、`errorNodeIds`、`snapshot`、`activeNodeId`、`aliases`、`direction`、`compact`、`title`；`computed` 将静态布局和动态状态分离，改答或聚焦不会重排布局。
-- 图中节点支持点击、Enter 和 Space 触发 `select`；节点包含题目胶囊、入口/终点/当前/已走状态徽章、别名与错误双线框；工具栏提供图例（存在快照或错误时）、适应画布/100% 缩放；`compact` 模式用于预览侧栏。
+- 图中节点支持点击、Enter 和 Space 触发 `select`；分支节点绘制为切角多边形配靛青左饰条，页面与结束节点为圆角卡片；节点包含题目胶囊（超过 3 题折叠为 `+N`）、入口/终点/当前/已走状态徽章、别名与错误双线内框；工具栏提供图例（存在快照或错误时）、适应画布/100% 缩放；`compact` 模式用于预览侧栏。
 
 ## 7. 文本 DSL 工作台
 

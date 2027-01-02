@@ -21,7 +21,7 @@
 ### 1.1 入口与挂载
 
 - 浏览器入口为 `frontend/index.html` 中的 `<div id="app">`，模块脚本指向 `/src/main.ts`。
-- `index.html` 在首次绘制前执行内联主题脚本：读取 `localStorage` 的 `wenxu-theme`，缺省或非法值按 `system` 处理；根据显式偏好或 `matchMedia('(prefers-color-scheme: dark)')` 设置 `document.documentElement.dataset.theme`，并同步 `meta[name="theme-color"]` 的浅色 `#f5f2eb` / 深色 `#121210`。
+- `index.html` 在首次绘制前执行内联主题脚本：读取 `localStorage` 的 `wenxu-theme`，缺省或非法值按 `system` 处理；根据显式偏好或 `matchMedia('(prefers-color-scheme: dark)')` 设置 `document.documentElement.dataset.theme`，并同步 `meta[name="theme-color"]` 的浅色 `#f5f2eb` / 深色 `#121210`（与 `styles.css` 的 `--bg-canvas` 和 `stores.ts` 的 `CANVAS_COLORS` 一致；`index.html` 内注释仍写为 `--canvas`）。
 - [main.ts](../frontend/src/main.ts) 创建 Vue 应用，安装 Pinia 与路由实例，依次导入 `styles.css`、`application.css`，最后挂载到 `#app`。
 - 根组件为 [App.vue](../frontend/src/App.vue)。所有业务样式均为全局 CSS 文件，`frontend/src` 内的 Vue 单文件组件不包含 `<style>` 块。
 
@@ -34,7 +34,7 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 ```
 
 - **工作台外壳**：当路由不是 standalone、且不是匿名访问的 `public` 路由时显示。
-  - 左侧固定侧欄栏展示「问序工坊」品牌、`DSL v1` 标记、工作区导航（「工作台」「我的问卷」「问卷广场」「已归档」「账户设置」，管理员额外显示「平台管理」）、规则引擎状态卡片、外观切换控件和当前账号信息及退出按钮。
+  - 左侧固定侧栏展示「问序工坊」品牌、`DSL v1` 标记、工作区导航（「工作台」「我的问卷」「问卷广场」「已归档」，管理员额外显示「平台管理」，最后是「账户设置」）、规则引擎状态卡片、外观切换控件和当前账号信息及退出按钮。
   - 桌面侧栏在 `760px` 以下隐藏，由顶栏的菜单按钮打开原生 `<dialog>` 移动导航；移动导航包含同样的导航项与「退出登录」。
   - 顶部栏（sticky）展示「个人工作区 / 当前路由标题」面包屑与浅深主题切换按钮。
   - 主内容区为 `<main id="main-content" class="main-content">`。
@@ -162,12 +162,13 @@ publicShell = route.meta.standalone || (route.meta.public && !auth.user)
 
 - [resource.ts](../frontend/src/resource.ts) 的 `useResource(loader, sources)` 返回 `data`（`shallowRef`）、`error`、`loading`、`refresh`。创建时立即加载，`sources` 变化时重新加载；每次请求递增序号，只有最新请求可以写入数据、错误与加载状态；刷新会先清空旧数据；组件卸载时递增序号使挂起请求作废。
 - `json.ts` 的 `decode`、`encode` 直接使用原生 `JSON.parse` / `JSON.stringify`；`copy` 通过 JSON 往返实现深拷贝。
-- `value-contract.ts` 提供与 Rust `str::trim` 一致的 Unicode 空白判定与修剪；`numbers.ts` 定义有限双精度十进制数字及可补全前缀的文法。
-- `uuid.ts` 的 `newId()` 使用 `crypto.getRandomValues` 生成 RFC 9562 UUIDv7；`qr.ts` 提供零依赖 ISO/IEC 18004 Byte UTF-8、Version 1–12、纠错等级 M 的二维码矩阵编码与 SVG 渲染（最大 287 UTF-8 字节）。
-- `format.ts` 负责北京时间日期时间、状态/题型/校园分类名称、答案文本、倒计时、`+08:00` 时间输入转换、渠道清洗与站内分享链接生成。
-- `survey-actions.ts` 统一问卷生命周期操作名称、确认描述、请求调用与成功提示；`published-title.ts` 读取 `/api/surveys/:id/published-title` 并校验标题字段。
-- `editor-context.ts` 导出 `editorDisabledKey` 注入键，供自定义控件共享编辑器禁用状态。
-- `logic.ts` 定义 `LogicError`、`LogicTextError` 与中文错误码映射；`types.ts` 定义与后端字段对应的问卷、用户、广场、填写、报表、交叉分析等 DTO 与领域类型。
+- `value-contract.ts` 提供与 Rust `str::trim` 一致的 Unicode 空白判定 `isBlank()` 与修剪 `trimWhitespace()`；`numbers.ts` 提供有限双精度十进制字面量 `isNumberLiteral()` 与可补全过渡前缀 `isNumberPrefix()` 判定。
+- `uuid.ts` 的 `newId()` 使用 `crypto.getRandomValues` 生成 RFC 9562 UUIDv7；`qr.ts` 提供零依赖 ISO/IEC 18004 Byte UTF-8、Version 1–12、纠错等级 M 的二维码矩阵编码与 SVG 渲染（最大 `MAX_QR_BYTES = 287` UTF-8 字节）。
+- `format.ts` 负责北京时间日期时间、状态/题型/校园分类名称、答案文本、倒计时 `formatCountdown()`、`+08:00` 时间输入转换、数组守卫 `isUnknownArray()`、渠道清洗 `sanitizeChannel()` 与站内分享链接 `shareLink()` 生成。
+- `survey-actions.ts` 统一问卷生命周期操作名称、确认描述、请求调用（`deleteSurvey`、`transitionSurvey`）与成功提示；`published-title.ts` 读取 `/api/surveys/:id/published-title` 并校验标题字段。
+- [editor-context.ts](../frontend/src/editor-context.ts) 导出 `editorDisabledKey` 与 `editorDraftKey` 两个注入键，以及 `useEditorDraft()` 助手（缺少注入或草稿未就绪时立即抛错），供编辑器深层组件共享只读锁与完整草稿引用。
+- `logic.ts` 定义 `LogicError`、`LogicTextError` 与中文错误码映射；`types.ts` 定义与后端字段对应的问卷（含 `matrix_single`）、用户、广场、填写、报表、交叉分析与规则流程 DTO 类型。
+- 编辑器与填写页的领域辅助模块还包括 `documents.ts`、`editor-logic.ts`、`condition-builder.ts`、`flow-tools.ts`、`flow-graph.ts`、`logic-text-tools.ts`、`survey-templates.ts`、`answers.ts`、`flow-inputs.ts` 与 `pending-submission.ts`，详见 [发布者工作台与编纂前端](editor.md) 与 [受访者填写前端](fill.md)。
 
 ---
 

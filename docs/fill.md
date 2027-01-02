@@ -1,6 +1,6 @@
 # 受访者填写前端
 
-公开填写入口是 `/s/:id`。该路由命名为 `fill`，带有 `standalone: true`。在 [frontend/src/router.ts:78-83](../frontend/src/router.ts#L78-L83) 中，该路由被声明为懒加载 `FillView.vue`；在 `App.vue` 中，`standalone` 路由使用公共顶栏外壳，不显示工作台侧栏。页面从免登录的问卷说明开始，依次经过定时开放、登录限次和访问口令三种门禁，再显示题面或直接给出终态。填写会话、题面渲染、本地草稿和未决提交分别由 `FlowFields.vue`、`SurveyFields.vue`、`flow-inputs.ts`、`answers.ts`、`pending-submission.ts` 协作完成。
+公开填写入口是 `/s/:id`。该路由命名为 `fill`，带有 `standalone: true`。在 [frontend/src/router.ts:76-82](../frontend/src/router.ts#L76-L82) 中，该路由被声明为懒加载 `FillView.vue`；在 `App.vue` 中，`standalone` 路由使用公共顶栏外壳，不显示工作台侧栏。页面从免登录的问卷说明开始，依次经过定时开放、登录限次和访问口令三种门禁，再显示题面或直接给出终态。填写会话、题面渲染、本地草稿和未决提交分别由 `FlowFields.vue`、`SurveyFields.vue`、`flow-inputs.ts`、`answers.ts`、`pending-submission.ts` 协作完成。
 
 ## 文件构成
 
@@ -20,7 +20,7 @@
 
 ## 页面入口与加载流程
 
-`FillView.vue` 通过 `route.params.id` 获取问卷标识，通过 `sanitizeChannel(route.query.ch)` 从查询参数提取并清洗渠道标识，保存为 `initialChannel`。渠道值在首次冻结提交时写入载荷；如果值为空，则不写入 `channel` 字段。[frontend/src/format.ts:98-123](../frontend/src/format.ts#L98-L123) 定义了清洗规则：去除首尾空白，拒绝保留标记 `__direct__`、孤立代理项与控制字符，长度上限为 32 个 Unicode 标量值。
+`FillView.vue` 通过 `route.params.id` 获取问卷标识，通过 `sanitizeChannel(route.query.ch)` 从查询参数提取并清洗渠道标识，保存为 `initialChannel`。渠道值在首次冻结提交时写入载荷；如果值为空，则不写入 `channel` 字段。[frontend/src/format.ts:97-106](../frontend/src/format.ts#L97-L106) 定义了清洗规则：去除首尾空白，拒绝保留标记 `__direct__`、孤立代理项与控制字符，长度上限为 32 个 Unicode 标量值。
 
 页面包含以下页面级状态（[frontend/src/views/FillView.vue:48-82](../frontend/src/views/FillView.vue#L48-L82)）：
 
@@ -29,16 +29,16 @@
 - 进度状态：`flowDraft`（待回放事件）、`replayed`（回放结果）、`flowAnswered`（已答题数）、`pending`（内存中的冻结提交）、`loadedScope`（题面载入时冻结的作用域与版本）。
 - `clockOffsetMs`/`nowMs` 用于按服务器时间校准倒计时；`accessCode` 与 `accessCodeInput` 仅在组件内存中保存，不写入本地存储。
 
-`onMounted` 调用 `load()`，同时注册 `beforeunload` 与 `document.visibilitychange` 监听；`onBeforeUnmount` 递增请求序号以丢弃尚未返回的响应，清理定时器并停止计时。[frontend/src/views/FillView.vue:763-797](../frontend/src/views/FillView.vue#L763-L797)
+`onMounted` 调用 `load()`，同时注册 `beforeunload` 与 `document.visibilitychange` 监听；`onBeforeUnmount` 递增请求序号以丢弃尚未返回的响应，清理定时器并停止计时。[frontend/src/views/FillView.vue:777-793](../frontend/src/views/FillView.vue#L777-L793)
 
 ### 元信息与门禁顺序
 
-`load()` 先写入当前草稿，重置页面状态与请求序号，再请求 `GET /api/public/surveys/:id/meta`。[frontend/src/views/FillView.vue:372-440](../frontend/src/views/FillView.vue#L372-L440)
+`load()` 先写入当前草稿，重置页面状态与请求序号，再请求 `GET /api/public/surveys/:id/meta`。[frontend/src/views/FillView.vue:371-432](../frontend/src/views/FillView.vue#L371-L432)
 
 - `/meta` 成功：保存元信息、口令要求与 `server_now` 相对本机时钟的偏移；若剩余开放时间为正则启动 1 秒倒计时并显示倒计时阶段；否则进入 `proceedAfterOpen()`。
-- `/meta` 失败：记录错误码与文案；若为 `quota_reached`，将 `quotaReached` 置为真并调用 `restoreRecoveredPending()` 从本地恢复可重试的未决提交。没有 `meta` 与 `survey` 时，若错误码为 `quota_reached` 或 `not_yet_open`，模板展示终态面板（`terminalStatus`，[frontend/src/views/FillView.vue:154-185](../frontend/src/views/FillView.vue#L154-L185)）；`not_yet_open` 终态提供「立即刷新状态」。
+- `/meta` 失败：记录错误码与文案；若为 `quota_reached`，将 `quotaReached` 置为真并调用 `restoreRecoveredPending()` 从本地恢复可重试的未决提交。没有 `meta` 与 `survey` 时，若错误码为 `quota_reached` 或 `not_yet_open`，模板展示终态面板（`terminalStatus`，[frontend/src/views/FillView.vue:179-198](../frontend/src/views/FillView.vue#L179-L198)）；`not_yet_open` 终态提供「立即刷新状态」。
 
-`proceedAfterOpen()` 的判定顺序为登录、口令、加载题面（[frontend/src/views/FillView.vue:365-370](../frontend/src/views/FillView.vue#L365-L370)）：
+`proceedAfterOpen()` 的判定顺序为登录、口令、加载题面（[frontend/src/views/FillView.vue:364-370](../frontend/src/views/FillView.vue#L364-L370)）：
 
 1. `mode === 'login_once'` 且当前未登录：切换 `loginPanel`，在页面内展示 `AuthForm` 与注册链接。
 2. `requires_access_code` 或已有 `accessCodeRequired` 且尚未持有口令：停留在口令门禁面板。
@@ -52,11 +52,11 @@
 
 ### 登录限次
 
-`scopeFor(mode, accountId)` 决定本地数据作用域：匿名问卷固定为 `anonymous`；登录限次绑定当前账号，缺少账号时返回 `null`，不会降级到匿名作用域。[frontend/src/pending-submission.ts:40-44](../frontend/src/pending-submission.ts#L40-L44)
+`scopeFor(mode, accountId)` 决定本地数据作用域：匿名问卷固定为 `anonymous`；登录限次绑定当前账号，缺少账号时返回 `null`，不会降级到匿名作用域。[frontend/src/pending-submission.ts:38-41](../frontend/src/pending-submission.ts#L38-L41)
 
 `loadSurvey()` 在发起题面请求前读取 `auth.user?.id` 作为账号快照；响应返回后计算 `scope`，若为 `null` 则置 `loginNeeded` 并保留空题面。成功后记录 `loadedScope = { scope, versionId }`，后续草稿、冻结载荷和清理均以此作用域为准。
 
-`loginSuccess()` 的处理如下（[frontend/src/views/FillView.vue:593-617](../frontend/src/views/FillView.vue#L593-L617)）：
+`loginSuccess()` 的处理如下（[frontend/src/views/FillView.vue:592-616](../frontend/src/views/FillView.vue#L592-L616)）：
 
 - 若已存在未决提交且其 `scope` 与当前登录账号不匹配，调用 `rejectAccount()` 进入账号不一致状态，不发送原载荷。
 - 若尚无题面：在已恢复满额未决提交时只做前置核对；`pendingNeedsLogin` 时拒绝当前账号；否则重新进入门禁流程。
@@ -68,11 +68,11 @@
 
 口令门禁的检查流程由 `accessCodePanel`、口令表单和重新验证弹窗组成：
 
-- 面板输入框限制 16 字符，`unlockWithAccessCode()` 校验非空且匹配 `/^[A-Za-z0-9]{4,16}$/`，然后保存到内存 `accessCode` 并重新加载题面（`silentLoading: true`），或从重新验证弹窗直接重试原提交。[frontend/src/views/FillView.vue:442-462](../frontend/src/views/FillView.vue#L442-L462)
-- `loadSurvey()` 通过 `api()` 的 `SendOptions.accessCode` 发送 `X-Survey-Access-Code` 请求头；遇到 401 转登录、`invalid_access_code` 或 403 清除口令并置 `accessCodeRequired`、429/`rate_limited` 展示频率提示。[frontend/src/views/FillView.vue:463-551](../frontend/src/views/FillView.vue#L463-L551)
+- 面板输入框限制 16 字符，`unlockWithAccessCode()` 校验非空且匹配 `/^[A-Za-z0-9]{4,16}$/`，然后保存到内存 `accessCode` 并重新加载题面（`silentLoading: true`），或从重新验证弹窗直接重试原提交。[frontend/src/views/FillView.vue:442-461](../frontend/src/views/FillView.vue#L442-L461)
+- `loadSurvey()` 通过 `api()` 的 `SendOptions.accessCode` 发送 `X-Survey-Access-Code` 请求头；遇到 401 转登录、`invalid_access_code` 或 403 清除口令并置 `accessCodeRequired`、429/`rate_limited` 展示频率提示。[frontend/src/views/FillView.vue:462-549](../frontend/src/views/FillView.vue#L462-L549)
 - 提交前若访问口令失效，页面把 `frozen.accessCode` 设为 undefined，保留原 `payload` 与幂等键，并弹出 `accessCodeModal` 要求重新输入；`cancelAccessCodeRevalidation()` 关闭弹窗且保留题面错误信息；`releasePendingForEditing()` 在非不确定、非提交中的情况下丢弃尚未入库的冻结载荷。
 
-`api()` 对所有非 GET 请求附加 `X-CSRF-Protection: 1`，非空口令附加 `X-Survey-Access-Code`，并向公开填写提交附加可选 `X-Expected-Account`；请求超时与失败被包装为 `ApiError`。[frontend/src/api.ts:30-110](../frontend/src/api.ts#L30-L110)
+`api()` 对所有非 GET 请求附加 `X-CSRF-Protection: 1`，非空口令附加 `X-Survey-Access-Code`，并向公开填写提交附加可选 `X-Expected-Account`；请求超时与失败被包装为 `ApiError`。[frontend/src/api.ts:32-112](../frontend/src/api.ts#L32-L112)
 
 ### 满额与版本变化
 
@@ -82,15 +82,15 @@
 
 ## 题面会话容器 FlowFields
 
-`FlowFields.vue` 被填写页与 `DraftPreview.vue` 共用。输入属性包括 `document`、`disabled`、`submitDisabled`、`preview`、`errors`、`hideFooter`、`restore`；事件包括 `submit(answers)`、`change(count)`、`reset`、`replayed(applied, total)`；通过 `defineExpose` 暴露 `submissionAnswers`、`focusQuestion`、`reset`、`events` 与只读 `snapshot`。[frontend/src/components/FlowFields.vue:14-45](../frontend/src/components/FlowFields.vue#L14-L45)
+`FlowFields.vue` 被填写页与 `DraftPreview.vue` 共用。输入属性包括 `document`、`disabled`、`submitDisabled`、`preview`、`errors`、`hideFooter`、`restore`；事件包括 `submit(answers)`、`change(count)`、`reset`、`replayed(applied, total)`（[frontend/src/components/FlowFields.vue:15-34](../frontend/src/components/FlowFields.vue#L15-L34)）；通过 `defineExpose` 暴露 `submissionAnswers`、`focusQuestion`、`reset`、`events` 与只读 `snapshot`（[frontend/src/components/FlowFields.vue:266-275](../frontend/src/components/FlowFields.vue#L266-L275)）。
 
 内部状态包括 `FlowInputs` 会话、规则问卷已应用事件 `recorded`、当前快照、界面镜像 `values`、未结算题集合 `unsettled`、`touched`、`attempted`、会话错误和根节点引用。`plain` 计算属性以 `!props.document.logic` 区分普通问卷与配置了规则流程的问卷。
 
 ### 会话构建与回放
 
-`buildSession(restore)` 每次创建新的 `FlowInputs(props.document)`，再调用 `replayEvents(session, restore, plain)` 回放暂存事件；构造失败时把错误文案写入 `error`。只有当传入的 `restore` 长度大于 0 时才触发 `replayed(applied, restore.length)`；随后触发 `change(answeredCount)`。[frontend/src/components/FlowFields.vue:48-73](../frontend/src/components/FlowFields.vue#L48-L73)
+`buildSession(restore)` 每次创建新的 `FlowInputs(props.document)`，再调用 `replayEvents(session, restore, plain)` 回放暂存事件；构造失败时把错误文案写入 `error`。只有当传入的 `restore` 长度大于 0 时才触发 `replayed(applied, restore.length)`；随后触发 `change(answeredCount)`。[frontend/src/components/FlowFields.vue:54-74](../frontend/src/components/FlowFields.vue#L54-L74)
 
-`watch` 同时监听 `document`、`document.logic`、`document.questions` 与 `restore`，并设置 `immediate: true`；草稿恢复、题面替换或试填文档变化都会重建会话。[frontend/src/components/FlowFields.vue:120-128](../frontend/src/components/FlowFields.vue#L120-L128)
+`watch` 同时监听 `document`、`document.logic`、`document.questions` 与 `restore`，并设置 `immediate: true`；草稿恢复、题面替换或试填文档变化都会重建会话。[frontend/src/components/FlowFields.vue:119-128](../frontend/src/components/FlowFields.vue#L119-L128)
 
 `reset()` 在 `props.disabled` 时直接返回，否则以空事件重建会话并 emit `reset`。`confirmReset()` 在非预览模式下，若已有答案或历史步数大于 1，会弹出浏览器确认框，再调用 `reset()`。
 
@@ -98,17 +98,17 @@
 
 - 普通问卷只遍历文档题目，为每道已答题目生成一条 `change` 事件，值为克隆后的最新输入，不保留按键历史。
 - 规则问卷返回 `recorded` 的副本，其中 `change` 事件的 `value` 同样克隆。
-[frontend/src/components/FlowFields.vue:90-114](../frontend/src/components/FlowFields.vue#L90-L114)
+[frontend/src/components/FlowFields.vue:88-114](../frontend/src/components/FlowFields.vue#L88-L114)
 
 ### 当前页题目与错误
 
-`pageDocument` 决定当前渲染的题目集合：[frontend/src/components/FlowFields.vue:130-142](../frontend/src/components/FlowFields.vue#L130-L142)
+`pageDocument` 决定当前渲染的题目集合：[frontend/src/components/FlowFields.vue:129-148](../frontend/src/components/FlowFields.vue#L129-L148)
 
 - 流程问卷查找 `snapshot.current_node` 对应的节点；若节点为 `page`，使用该节点的 `question_ids`，否则退回全部题目。
 - 再按 `snapshot.visible` 过滤，并用 `snapshot.required` 覆盖每题的 `required` 状态。
 - `numbers` 按整份文档的题目顺序编号，跨分页保持题号一致。
 
-`fieldErrors` 合并服务端错误与会话校验错误（[frontend/src/components/FlowFields.vue:151-169](../frontend/src/components/FlowFields.vue#L151-L169)）：
+`fieldErrors` 合并服务端错误与会话校验错误（[frontend/src/components/FlowFields.vue:150-168](../frontend/src/components/FlowFields.vue#L150-L168)）：
 
 - 处于 `unsettled` 的数字过渡前缀题目不展示错误。
 - `props.errors[q.id]` 优先作为服务端字段错误。
@@ -125,14 +125,14 @@
 - 规则问卷在 `snapshot.outcome` 为空时显示「下一步」；当 `history.length > 1` 时，左侧显示「上一步」。没有配置规则流程的问卷不显示「上一步」，只显示固定栏的进度提示、清空重填与提交按钮。
 - 当规则问卷抵达 `outcome`（`complete` 或 `screen_out`）后，显示核对或结束页：标题区分「填写完成，请确认提交」与「本次填写已结束」，展示 `rendered_end_message`；`complete` 时列出可见题目及 `answerText()` 格式化后的答案，每道题带「修改」按钮调用 `focusQuestion()` 回到对应题目。`screen_out` 展示筛选结束说明。
 
-`submissionAnswers()` 是 `FlowFields` 交付答案的唯一出口（[frontend/src/components/FlowFields.vue:218-254](../frontend/src/components/FlowFields.vue#L218-L254)）：
+`submissionAnswers()` 是 `FlowFields` 交付答案的唯一出口（[frontend/src/components/FlowFields.vue:218-250](../frontend/src/components/FlowFields.vue#L218-L250)）：
 
 - 会话不可用、`disabled` 或 `submitDisabled` 时返回 `undefined`。
 - 尚未抵达终点：规则问卷调用 `navigate('next')` 并返回 `undefined`，等待用户核对；普通问卷临时调用 `inputs.next()` 做必填与格式校验，失败则保留错误并聚焦，成功后调用 `inputs.submissionAnswers()`，最后通过 `inputs.previous()` 回到可编辑态。
 - 抵达终点后，从会话快照导出按题目字典序排列的 `Answer[]`；导出失败时写入会话错误并返回 `undefined`。
 - `confirm()` 在 `submissionAnswers()` 有值时 emit `submit`。
 
-固定底栏 `fill-footer` 在 `hideFooter` 为假时渲染（[frontend/src/components/FlowFields.vue:345-406](../frontend/src/components/FlowFields.vue#L345-L406)）：
+固定底栏 `fill-footer` 在 `hideFooter` 为假时渲染（[frontend/src/components/FlowFields.vue:346-410](../frontend/src/components/FlowFields.vue#L346-L410)）：
 
 - 左侧：规则问卷的「上一步」、`preview ? '重新预览' : '清空重填'`，以及普通问卷的已答/总题数提示。
 - 右侧：普通问卷显示「提交答卷」（预览态为「检查填写结果」），规则问卷未到终点时显示「下一步」，抵达终点后显示「确认提交答卷 / 确认提交（筛选结束）/ 确认预览结果」。
@@ -150,10 +150,10 @@
 - 每题渲染为 `section#answer-${id}`，带 `tabindex="-1"` 与 `panel-error` 类；`fieldset` 统一应用 `disabled`；`legend` 显示序号、标题、必填/选填标记；`aria-describedby` 组合说明与错误元素的 id。
 - `change(question, value)` 以新对象替换镜像中的该题值，再 emit `change`。
 - `update()` 从 `input`/`textarea` 的 `currentTarget.value` 读取文本。
-- 除矩阵题外，所有非必填且已作答的题目在题卡底部提供「清除此题回答」，点击后以 `null` 更新该题。
+- 所有非必填且已作答的题目（含 `matrix_single`）在题卡底部统一提供「清除此题回答」，点击后以 `null` 更新该题；非必填矩阵题另有逐行「清除」按钮（[frontend/src/components/SurveyFields.vue:295-302](../frontend/src/components/SurveyFields.vue#L295-L302)）。
 - 错误文案显示在 `p#error-${id}`，带 `role="alert"`。
 
-各题型的具体呈现形式如下（[frontend/src/components/SurveyFields.vue:85-317](../frontend/src/components/SurveyFields.vue#L85-L317)）：
+各题型的具体呈现形式如下（[frontend/src/components/SurveyFields.vue:106-294](../frontend/src/components/SurveyFields.vue#L106-L294)）：
 
 | 题型 | 输入形态 | 细节 |
 | --- | --- | --- |
@@ -161,7 +161,7 @@
 | `multiple_choice` | 复选 `checkbox` | 提示允许选择数量的区间；切换时基于当前数组增删选项 |
 | `text` / `textarea` | 单行 `input` / 多行 `textarea` | 实时显示字符计数 `[...value].length / max_length` |
 | `number` | `type="text"` 且 `inputmode="decimal"` | 输入时只 emit `change`，失焦时 emit `commit` 结算；底部提示是否仅限整数以及最小/最大值 |
-| `rating` | 分差在 1 到 10 之间时渲染等距数字按钮，否则渲染 `type="number"` 输入 | 按钮为隐藏的 `radio` 配可点击的方块标签；显示 `min_label`/`max_label` 或默认分值文案 |
+| `rating` | 分差在 0 到 10 之间（`max >= min && max - min <= 10`）时渲染等距数字按钮，否则渲染 `type="number"` 输入 | 按钮为隐藏的 `radio` 配可点击的方块标签；显示 `min_label`/`max_label` 或默认分值文案 |
 | `matrix_single` | 桌面表格 + 移动卡片两套结构同挂载，由 CSS 切换 | 显示已答行数；必填时每行均需选择，选填时可逐行清除；行选择为单选 `radio` |
 
 矩阵题的非必填子行带有「清除」按钮，调用 `clearMatrixRow()` 删除对应行；当对象为空时整体置为 `null`。桌面表格的 `radio` 分组名为 `${question.id}-${row.id}-table`，移动卡片的 `radio` 分组名为 `${question.id}-${row.id}-card`。
@@ -180,7 +180,7 @@
 
 ### FlowInputs
 
-`FlowInputs` 封装 WASM `FlowSession`，是界面与流程引擎之间的适配层（[frontend/src/flow-inputs.ts:12-120](../frontend/src/flow-inputs.ts#L12-L120)）：
+`FlowInputs` 封装 WASM `FlowSession`，是界面与流程引擎之间的适配层（[frontend/src/flow-inputs.ts:10-118](../frontend/src/flow-inputs.ts#L10-L118)）：
 
 - 构造时用 `SurveyDocument` 创建会话并缓存首份只读快照。
 - `snapshot()` 返回缓存的只读快照；`values()` 返回界面镜像的深拷贝；`unsettled()` 返回未结算题目集合的副本。
@@ -200,7 +200,7 @@
 
 ### 回放助手 replayEvents
 
-`replayEvents(form, stored, plain)` 处理来自本地存储的不可信事件数组：[frontend/src/flow-inputs.ts:126-187](../frontend/src/flow-inputs.ts#L126-L187)
+`replayEvents(form, stored, plain)` 处理来自本地存储的不可信事件数组：[frontend/src/flow-inputs.ts:120-183](../frontend/src/flow-inputs.ts#L120-L183)
 
 - 仅接受合法形状的事件：`change` 需有字符串 `question_id` 与合法 `value`；`value` 收窄为 `null`、字符串、有限数字、字符串数组或矩阵对象。
 - 普通问卷拒绝 `next`/`previous`，只接受 `change`。
@@ -232,7 +232,7 @@
 
 ### 页面活跃作答耗时
 
-耗时的记录方式如下（[frontend/src/views/FillView.vue:88-131](../frontend/src/views/FillView.vue#L88-L131)）：
+耗时的记录方式如下（[frontend/src/views/FillView.vue:88-126](../frontend/src/views/FillView.vue#L88-L126)）：
 
 - 使用高精度 `performance.now()`，不可用时退回 `Date.now()`。
 - 由 `accumulatedDurationMs` 保存已累计片段，`activeStartAt` 保存当前可见片段起点；`currentDurationMs()` 返回累计值加当前片段并经 `clampDurationMs()` 裁剪。
@@ -242,7 +242,7 @@
 
 ### 未决提交的冻结与重试
 
-提交逻辑位于 `submit()`（[frontend/src/views/FillView.vue:622-762](../frontend/src/views/FillView.vue#L622-L762)）：
+提交逻辑位于 `submit()`（[frontend/src/views/FillView.vue:621-757](../frontend/src/views/FillView.vue#L621-L757)）：
 
 1. 若正在提交、已有回执或 `versionChanged`，直接返回。
 2. 题面已加载时：
@@ -290,10 +290,10 @@
 
 ### 填写页布局
 
-- `.public-container` 宽度为 `min(720px, calc(100% - 36px))`，居中；在 `<= 540px` 时顶部间距缩小为 12px。[frontend/src/application.css:619-623](../frontend/src/application.css#L619-L623)
-- `.fill-footer` 为吸附底部的固定栏：桌面端左右分布，左侧为返回/重置/进度，右侧为唯一主按钮；`<= 540px` 时改为纵向排列，左右区域与按钮均占满宽度。[frontend/src/application.css:785-820](../frontend/src/application.css#L785-L820) 与 [frontend/src/application.css:1873-1886](../frontend/src/application.css#L1873-L1886)
-- `<= 760px` 时按钮、页签、图标按钮等最小高度或宽度提升至 40px，作为触控目标的大小。[frontend/src/application.css:1705-1725](../frontend/src/application.css#L1705-L1725)
-- `<= 540px` 时表单控件字号为 16px；面板、题卡与问卷头部减小内边距；倒计时数字、单位与分隔符同步缩小；口令字段取消最大宽度限制。[frontend/src/application.css:1764-1886](../frontend/src/application.css#L1764-L1886)
+- `.public-container` 宽度为 `min(720px, calc(100% - 36px))`，居中；在 `<= 540px` 时顶部间距缩小为 12px。[frontend/src/application.css:618-622](../frontend/src/application.css#L618-L622)
+- `.fill-footer` 为吸附底部的固定栏：桌面端左右分布，左侧为返回/重置/进度，右侧为唯一主按钮；`<= 540px` 时改为纵向排列，左右区域与按钮均占满宽度。[frontend/src/application.css:784-820](../frontend/src/application.css#L784-L820) 与 [frontend/src/application.css:1873-1887](../frontend/src/application.css#L1873-L1887)
+- `<= 760px` 时按钮、页签、图标按钮等最小高度或宽度提升至 40px，作为触控目标的大小。[frontend/src/application.css:1705-1722](../frontend/src/application.css#L1705-L1722)
+- `<= 540px` 时表单控件字号为 16px；面板、题卡与问卷头部减小内边距；倒计时数字、单位与分隔符同步缩小；口令字段取消最大宽度限制。[frontend/src/application.css:1764-1888](../frontend/src/application.css#L1764-L1888)
 - 倒计时面板 `.countdown-board` 使用可换行的单位块，包含天、时、分、秒与冒号分隔符。
 
 ### 矩阵题移动布局
@@ -306,7 +306,7 @@
 
 ### 编辑器试填预览的手机模式
 
-`DraftPreview.vue` 提供「桌面 / 手机」切换，手机模式给预览纸张添加 `.preview-mobile`（`max-width: 375px`），矩阵题随该容器切换为卡片布局；桌面且有流程定义时右侧并排显示 `FlowDagGraph` 实时路径追踪，手机模式隐藏该侧栏。[frontend/src/components/DraftPreview.vue:22-115](../frontend/src/components/DraftPreview.vue#L22-L115)
+`DraftPreview.vue` 提供「桌面 / 手机」切换，手机模式给预览纸张添加 `.preview-mobile`（`max-width: 375px`），矩阵题随该容器切换为卡片布局；桌面且有流程定义时右侧并排显示 `FlowDagGraph` 实时路径追踪，手机模式隐藏该侧栏。[frontend/src/components/DraftPreview.vue:48-110](../frontend/src/components/DraftPreview.vue#L48-L110)
 
 ## 测试覆盖
 
@@ -317,7 +317,7 @@
   - `isSubmission` 对完整载荷的接受与对缺失字段、非法答案值类型、非普通对象矩阵的拒绝。
 - [frontend/tests/unit/pending-submission.test.mjs](../frontend/tests/unit/pending-submission.test.mjs)（8 项）
   - 匿名与登录限次作用域、登录限次缺少账号时不降级、草稿键隔离、pending 键隔离、本地载荷校验与作用域来自读取键、pending 键解析、可恢复作用域白名单、渠道与耗时字段校验及剥离额外字段。
-- [frontend/tests/integration/flow-inputs.test.mjs](../frontend/tests/integration/flow-inputs.test.mjs)（19 项）
+- [frontend/tests/integration/flow-inputs.test.mjs](../frontend/tests/integration/flow-inputs.test.mjs)（18 项）
   - 评分与数字原文转换、空串与非法数字透传、数字过渡前缀在失焦与翻页前的结算、永久非法写法立即报错、分支切换清理镜像、答案字典序导出与数组克隆隔离、无流程问卷的必填校验与临时提交回退、合法暂存完整回放、首个不可应用事件截断与成功前缀保留、数字前缀仅接受当前页、首个事件失败不改变会话、普通问卷仅接受改答与损坏事件停止、无答案但成功回放与领域错误计入回放、题级错误文案生成、动态插值更新标题/说明/结束语、耗时裁剪与未决载荷校验、矩阵题必填/选填/克隆/回放。
 - [frontend/tests/contract/input-contracts.test.mjs](../frontend/tests/contract/input-contracts.test.mjs) 使用 `fixtures/survey-logic/input-contracts.json`，从配置身份、选项答案、事件题目身份与文本归一四个方面校对共享夹具在配置编译与 `FlowSession` 引擎中的一致性，其中文本归一测试覆盖引擎对必填/选填文本空白的判定。
 

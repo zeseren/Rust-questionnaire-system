@@ -11,7 +11,7 @@
 - 包名 `logic-wasm`，版本 `0.1.0`，`edition = "2024"`，`rust-version = "1.94"`，`publish = false`。
 - `crate-type = ["cdylib", "rlib"]`：`cdylib` 供 `wasm-pack` 生成 `.wasm`，`rlib` 让原生 `cargo test` 直接链接同一份边界函数。
 - 依赖 `questionnaire-logic`（路径 `../logic-core`）、`serde`（启用 `derive`）、`serde_json`、`wasm-bindgen`。
-- `[package.metadata.wasm-pack]` 中设置 `wasm-opt = false`。注释说明 `wasm-pack 0.15` 的 wasm-opt 调用未带 `--enable-bulk-memory-opt`，而 `wasm-bindgen` 产物包含 `memory.copy`，因此避免在 wasm-pack 阶段执行 wasm-opt。
+- `[package.metadata.wasm-pack]` 中设置 `wasm-opt = false`。注释说明 `wasm-pack 0.15` 的 wasm-opt 调用未带 `--enable-bulk-memory-opt`（binaryen 133 默认关闭该特性，而 `wasm-bindgen` 产物包含 `memory.copy`），因此避免在 wasm-pack 阶段执行 wasm-opt（注释同时提到可配合显式 `wasm-opt`，而当前 `frontend/package.json` 的 `wasm:build` 实际仅执行 `--no-opt` 后直接同步产物）。
 
 [`logic-core/Cargo.toml`](../logic-core/Cargo.toml) 为 `wasm32` 目标配置了 `getrandom`（`wasm_js` 特性）和 `uuid`（`js` 特性）。仓库根目录的 [`.cargo/config.toml`](../.cargo/config.toml) 为 `wasm32-unknown-unknown` 设置：
 
@@ -45,7 +45,7 @@ rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
 
 [`frontend/scripts/copy-wasm.mjs`](../frontend/scripts/copy-wasm.mjs) 执行时：
 
-- 从 `logic-wasm/pkg` 读取上述五个文件，写入 `frontend/src/wasm/pkg`；不复制 `wasm-pack` 同时生成的 `package.json` 与 `.gitignore`。
+- 从 `logic-wasm/pkg` 读取上述五个文件，写入 `frontend/src/wasm/pkg`（写入前会 `rm(..., { force: true })` 移除目标文件）；不复制 `wasm-pack` 同时生成的 `package.json` 与 `.gitignore`。
 - `.wasm` 文件直接按字节复制。
 - 其余文件按 UTF-8 读取，经 Prettier 格式化后写回，配置通过目标目录的 `resolveConfig` 解析。
 - 对 `logic_wasm_bg.js` 额外执行一组文本改写，包括：
@@ -62,7 +62,7 @@ rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
 
 ### 信封格式
 
-所有返回字符串的导出函数使用统一的 [`Envelope<T>`](../logic-wasm/src/lib.rs)：
+所有返回字符串的导出函数使用统一的 [`Envelope<T, E>`](../logic-wasm/src/lib.rs)：
 
 ```json
 { "ok": ... }
@@ -74,7 +74,7 @@ rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
 { "error": { ... } }
 ```
 
-`Envelope<T>` 通过 `#[serde(rename_all = "snake_case")]` 序列化为 `ok` 或 `error` 两个互斥键之一，由 `envelope_generic` 调用一次 `serde_json::to_string` 生成。成功值直接按目标类型的 `Serialize` 实现序列化，不先转换成 `serde_json::Value`。
+`Envelope<T, E>` 通过 `#[serde(rename_all = "snake_case")]` 序列化为 `ok` 或 `error` 两个互斥键之一，由 `envelope_generic` 调用一次 `serde_json::to_string` 生成。错误联合体 `WasmError`（`#[serde(untagged)]`）包含 `Boundary(BoundaryError)`、`Logic(LogicError)`、`Text(LogicTextError)` 三个分支，成功值与错误值均直接按原类型单遍序列化，不先转换成 `serde_json::Value`。
 
 ### 边界错误与领域错误
 
@@ -131,7 +131,7 @@ rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
 | 导出方法 | 签名 | 行为 |
 | --- | --- | --- |
 | `FlowSession::new` | `new(document_json: String) -> Result<FlowSession, JsValue>` | 解码 `Document`，调用 `CoreFlowSession::from_document` 接管文档所有权并编译；失败时抛出 JS 字符串，内容为 `{"error":...}` 信封 |
-| `dispatch` | `dispatch(&mut self, event_json: String) -> String` | 把事件 JSON 解码为 `FlowEvent` 并交给状态机；成功返回 `{"ok":null}`，解码失败返回边界错误，状态机拒绝返回领域错误 |
+| `dispatch` | `dispatch(&mut self, event_json: String) -> String` | 直接调用 `serde_json::from_str` 将事件 JSON 解码为 `FlowEvent` 并交给状态机；成功返回 `{"ok":null}`，解码失败返回边界错误（消息形如 `event_json 不是合法事件：…`，不区分语法/契约），状态机拒绝返回领域错误 |
 | `snapshot` | `snapshot(&self) -> String` | 序列化只读会话快照，返回 `{"ok":snapshot}` |
 
 核心 [`logic-core/src/flow.rs`](../logic-core/src/flow.rs) 中的行为约束包括：
@@ -243,7 +243,6 @@ export const wasmReady: boolean = true
   - `variables[i]`、`rules[i]`、`nodes[i]`；
   - 以及仅带 `question_id` 的错误。
 - `formatPipingMessage` 针对题干标题、题目说明、结束节点文案、提交结束语四类位置，把 `invalid_syntax`、`invalid_reference`、`forward_reference`、`unavailable_dependency` 转换为对应的中文定位提示；`limit_exceeded` 与空字符诊断保留原始消息。
-- `logicDiagnostic` 为兼容旧调用构造临时文档后委托 `documentDiagnostic`。
 - `flowErrorNodeIds` 在规则与流程诊断后收集出错的流程节点 ID。
 - `pipingCandidates` 在计算问卷结束语可用候选时，对完成节点检查 `(!node.message || pipingCanBeEmpty(node.message))`，用该判断筛选“可能渲染为空”的结束节点并求取支配集合交集。
 
@@ -283,7 +282,7 @@ WASM 边界额外规定：
 - `error` 对象始终至少包含 `code`、`path`、`question_id`，领域错误与边界错误均可携带 `message`；文本错误额外携带 `line`、`column`。
 - 边界解码错误固定为 `invalid_syntax`、`path = "$"`、`question_id = null`，消息指向失败参数名。
 - 领域错误由核心错误类型序列化，不经过手工字段拼装。
-- 标识符严格按核心身份边界解析；大写和无连字符的配置身份会被拒绝，事件中的题目身份也会在反序列化层或领域层分别暴露边界/领域错误。共享夹具测试覆盖了这些差异，见 [`frontend/tests/contract/input-contracts.test.mjs`](../frontend/tests/contract/input-contracts.test.mjs)。
+- 标识符严格按核心身份边界解析；标准 36 字符连字符 UUID（十六进制大小写等价，解析与输出归一为小写）被接受，无连字符与全零 Nil UUID 等非规范配置身份会被拒绝，事件中的题目身份也会在反序列化层或领域层分别暴露边界/领域错误。共享夹具测试覆盖了这些行为，见 [`frontend/tests/contract/input-contracts.test.mjs`](../frontend/tests/contract/input-contracts.test.mjs)。
 
 ### 共享语义夹具
 
@@ -368,8 +367,8 @@ WASM 边界额外规定：
 
 [`frontend/tests/contract/input-contracts.test.mjs`](../frontend/tests/contract/input-contracts.test.mjs)：
 
-- 用 `compileDocumentLogic` 验证配置身份引用只接受规范小写 UUID。
-- 用 `FlowSession` 验证选项答案的 UUID 归一化与错误记录。
+- 用 `compileDocumentLogic` 验证配置身份引用按核心规则接受标准 36 字符连字符 UUID（大小写等价）、拒绝无连字符与零值 UUID。
+- 用 `FlowSession` 验证选项答案的 UUID 归一化（大写归一为小写）与错误记录。
 - 验证交互事件中的题目身份在边界反序列化层与领域层分别产生 `invalid_syntax` 与 `invalid_event`。
 - 验证文本答案归一化在必填/非必填场景下与共享夹具一致。
 
@@ -380,7 +379,7 @@ WASM 边界额外规定：
 - [`frontend/tests/unit/documents.test.mjs`](../frontend/tests/unit/documents.test.mjs)：通过 `editWithPiping`、`compileDocument`、`compileDocumentLogic`、`FlowSession` 验证复制/移动/删除题目后的别名改写、规则重写与流程可填写性。
 - [`frontend/tests/unit/logic-text-tools.test.mjs`](../frontend/tests/unit/logic-text-tools.test.mjs)：通过 `inspectLogicText` 验证绑定扫描、注释/字符串跳过、错误保留和节点范围定位。
 - [`frontend/tests/unit/survey-templates.test.mjs`](../frontend/tests/unit/survey-templates.test.mjs)：对五套校园模板运行 `compileDocument`、DSL 往返和 `FlowSession` 演练。
-- [`frontend/tests/unit/editor-logic.test.mjs`](../frontend/tests/unit/editor-logic.test.mjs)：通过 `logicDiagnostic` / `flowErrorNodeIds` 间接调用 `compileDocument` 与 `pipingCanBeEmpty`。
+- [`frontend/tests/unit/editor-logic.test.mjs`](../frontend/tests/unit/editor-logic.test.mjs)：通过 `documentDiagnostic` / `flowErrorNodeIds` / `pipingCandidates` 间接调用 `compileDocument` 与 `pipingCanBeEmpty`。
 - [`frontend/tests/integration/editor-workflow.test.mjs`](../frontend/tests/integration/editor-workflow.test.mjs)：在编纂闭环中使用 `formatLogicText`、`parseLogicText` 和 `FlowInputs`。
 - [`frontend/tests/integration/flow-inputs.test.mjs`](../frontend/tests/integration/flow-inputs.test.mjs)：通过 `FlowInputs` 与 `FlowSession` 验证数字过渡前缀、改答清理、回放和提交答案导出。
 

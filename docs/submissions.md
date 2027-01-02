@@ -19,7 +19,7 @@
 | `GET /api/public/surveys/{id}` | `public_survey` | 可选会话 Cookie、可选 `X-Survey-Access-Code` | `200 PublicSurvey` |
 | `POST /api/public/surveys/{id}/responses` | `submit` | JSON `SubmitRequest`；可选会话 Cookie、`X-Survey-Access-Code`、`X-Expected-Account` | 首次成功 `201 SubmissionReceipt`；合法重试 `200 SubmissionReceipt` |
 
-路径参数通过 `ApiPath<Uuid>` 解析，格式非法返回 `400 invalid_path`。提交请求体通过 `ApiJson<SubmitRequest>` 解析，JSON 格式或字段类型错误返回 `400 invalid_json`，超过大小上限返回 `413 body_too_large`。`app.ts` 不需要额外处理响应格式以外的协议；后端响应统一为 JSON，错误体由 [`backend/src/error.rs`](../backend/src/error.rs) 定义为：
+路径参数通过 `ApiPath<Uuid>` 解析，格式非法返回 `400 invalid_path`。提交请求体通过 `ApiJson<SubmitRequest>` 解析，JSON 格式或字段类型错误返回 `400 invalid_json`，超过大小上限返回 `413 body_too_large`。后端响应统一为 JSON，错误体由 [`backend/src/error.rs`](../backend/src/error.rs) 定义为：
 
 ```json
 {
@@ -89,6 +89,8 @@
 3. 当填写模式为 `login_once` 时，使用 `auth::authenticate` 校验会话 Cookie 有效、会话未过期且账号未被禁用，失败返回 `401 unauthorized`；随后查询该账号是否已有本问卷任何版本的答卷，有则返回 `409 already_submitted`。
 4. 当填写模式为 `anonymous` 或 `mode` 为空时，完全不解释 Cookie，即使请求携带登录 Cookie 也不会产生匿名之外的关联。
 
+（注：OpenAPI 注解中 `409` 说明泛述了“填写模式已变”，但 `read_public_survey` 实际只可能返回 `publisher_disabled`、`taken_down`、`archived`、`deadline_passed`、`quota_reached`、`collection_closed`、`not_yet_open`、`already_submitted`。）
+
 响应字段：`survey_id`、`version_id`、`version_number`、`mode`、`open_at`、`deadline`、`max_responses`、`remaining_responses`、`document`、`privacy`。其中 `document` 是当前发布版本的已编译题面，包含题目、规则和流程等发布内容，不包含发布者草稿、发布者账号或口令信息。
 
 ### 2.4 隐私提示
@@ -105,7 +107,7 @@
 访问口令只通过请求头 `X-Survey-Access-Code` 传递，不写入数据库、Cookie 或日志：
 
 - 问卷创建/更新时，后端用 `SHA256(survey_id 的原始 UUID 字节 + ":" + code)` 计算十六进制摘要并保存到 `surveys.access_code_hash`；数据库要求 nullable 或长度恰为 64。
-- 校验时要求请求头恰好存在一个可转为 UTF-8 文本的值；缺失、重复或包含非 ASCII 值时均返回 `403 invalid_access_code`。
+- 校验时要求请求头恰好存在一个可转为可见 ASCII 文本（`HeaderValue::to_str`）的值；缺失、重复或包含非可见 ASCII 字节时均返回 `403 invalid_access_code`。
 - 比较使用常量时间字节比较，比较对象是请求头口令计算出的摘要与数据库摘要。
 - 当问卷未配置口令时，`enforce_access_code_gate` 直接通过，既不要求请求头也不消耗口令限流配额。
 - 配置口令时，先消耗每分钟 20 次的（客户端 IP 摘要，问卷 ID）口令桶，再校验口令；即使携带正确口令，第 21 次请求也会先返回 `429 rate_limited`，无法绕过已耗尽的守卫。
@@ -129,7 +131,7 @@
 key_hash = hex(SHA256(idempotency_key.as_bytes()))
 ```
 
-UUID 文本在反序列化时规范化为 UUID 值，因此文本大小写、连字符格式不会改变 `key_hash`。数据库只保存 `key_hash`，不保存原始幂等秘密。
+`as_bytes()` 取 16 字节原始 UUID 值，文本大小写与连字符格式不会改变 `key_hash`。数据库只保存 `key_hash`，不保存原始幂等秘密。
 
 ### 3.1 回执结构
 
@@ -268,7 +270,7 @@ UUID 文本在反序列化时规范化为 UUID 值，因此文本大小写、连
 - [`backend/src/lib.rs`](../backend/src/lib.rs)：将 `submissions::router()` 合并进主路由，并统一应用全局 `DefaultBodyLimit` 和 `security::guard`。
 - [`backend/src/security.rs`](../backend/src/security.rs)：提交 POST 的固定窗口限流桶、访问口令限流与校验、客户端 IP 解析。
 - [`backend/src/auth.rs`](../backend/src/auth.rs)：`authenticate` 在公开读取和提交事务内检查会话有效性与账号禁用状态；`hash_secret_bytes` 计算幂等键摘要。
-- [`backend/src/surveys.rs`](../backend/src/surveys.rs)：发布版本、回收设置、关闭、恢复、归档等写路径与提交共享问卷行锁；访问口令摘要计算和校验参数也由此处提供。
+- [`backend/src/surveys.rs`](../backend/src/surveys.rs)：发布版本、回收设置、关闭、恢复、归档等写路径与提交共享 `FOR UPDATE` 问卷行锁（只读复制 `copy_survey` 与版本列表 `list_versions` 使用 `RepeatableRead + ReadOnly` 快照，不加行锁）；访问口令格式校验 `validate_access_code` 在此模块提供（摘要计算与常量时间核验在 `security.rs`）。
 - [`backend/src/admin.rs`](../backend/src/admin.rs)：管理员下架/恢复使用同一 `survey_meta_columns` 与 `FOR UPDATE` 问卷行锁。
 - [`backend/src/reports.rs`](../backend/src/reports.rs)：从 `responses` 表读取列表、明细、统计、交叉表和导出；渠道筛选复用 `submissions::validate_channel`。
 
@@ -277,7 +279,7 @@ UUID 文本在反序列化时规范化为 UUID 值，因此文本大小写、连
 - [`frontend/src/views/FillView.vue`](../frontend/src/views/FillView.vue) 先请求 `/api/public/surveys/{id}/meta`，再请求 `/api/public/surveys/{id}` 获取题面，最后向 `/api/public/surveys/{id}/responses` 发送提交载荷。
 - [`frontend/src/pending-submission.ts`](../frontend/src/pending-submission.ts) 按匿名固定 `anonymous`、登录限次按账号作用域冻结未决提交，保存 `idempotency_key`、`version_id`、`answers`、可选 `channel` 与 `duration_ms`；访问口令只保留在内存。
 - [`frontend/src/api.ts`](../frontend/src/api.ts) 为写请求附加 `X-CSRF-Protection: 1`，按需发送 `X-Expected-Account`（仅登录限次冻结账号）与 `X-Survey-Access-Code`，并对网络错误与响应正文不完整返回未确认状态。
-- [`frontend/src/types.ts`](../frontend/src/types.ts) 声明了与后端一致的 `PublicSurveyMeta`、`Submission`、`Receipt` 等类型。
+- [`frontend/src/types.ts`](../frontend/src/types.ts) 声明了与后端一致的 `PublicSurvey`、`PublicSurveyMeta`、`Submission`（别名 `SubmitRequest`）、`Receipt` 等类型。
 
 ### 7.2 测试覆盖
 
@@ -295,9 +297,8 @@ UUID 文本在反序列化时规范化为 UUID 值，因此文本大小写、连
 
 [`backend/src/tests/pg_integration.rs`](../backend/src/tests/pg_integration.rs) 在设置 `TEST_DATABASE_URL` 时运行，未设置时测试直接返回；每个用例使用独立 UUID schema 并执行迁移和结构指纹校验。与提交相关的覆盖包括：
 
-- `responses` 复合外键、`login_once` 的 `complete` 与 `screen_out` 共享 `(survey_id, respondent_id)` 唯一约束，以及并发提交恰好一条成功。
-- `question_states` 以 JSON 对象持久化，非对象被 CHECK 拒绝；渠道控制字符和耗时越界被数据库约束拒绝。
-- 通过真实 HTTP 管理路由发布包含 `complete` 与 `screen_out` 两条终点的版本；`screen_out` 返回 `201`、正式落库但不增加 `complete_count`、不减少 `remaining_responses`。
-- 20 个并发 `complete` 请求在 `max_responses = 5` 时恰好 5 个成功、15 个 `quota_reached`，问卷自动置为 `closed`；关闭后重放原 `screen_out` 与 `complete` 载荷均返回 `200` 和完全相同的原回执，且不新增答卷。
+- `real_postgresql_migration_and_contract`：`responses` 复合外键、`login_once` 的 `complete` 与 `screen_out` 共享 `(survey_id, respondent_id)` 唯一约束，以及并发提交恰好一条成功；`question_states` 以 JSON 对象持久化，非对象被 CHECK 拒绝。
+- `real_postgresql_concurrent_quota_prevents_oversubscription`：通过真实 HTTP 管理路由发布包含 `complete` 与 `screen_out` 两条终点的版本；`screen_out` 返回 `201`、正式落库但不增加 `complete_count`、不减少 `remaining_responses`；20 个并发 `complete` 请求在 `max_responses = 5` 时恰好 5 个成功、15 个 `quota_reached`，问卷自动置为 `closed`；关闭后重放原 `screen_out` 与 `complete` 载荷均返回 `200` 和完全相同的原回执，且不新增答卷；同时验证渠道控制字符 CHECK、耗时 `0..=604800000` 边界 CHECK 与耗时过滤口径。
+- 另有 `real_postgresql_plaza_filtering_sorting_isolation_and_governance_loop` 覆盖广场筛选排序与管理员下架/恢复闭环。
 
 [`backend/src/tests/security_and_router.rs`](../backend/src/tests/security_and_router.rs) 覆盖：方法与 CSRF 边界、CSRF 失败不占限流配额、认证与提交限流桶相互独立、提交桶按问卷独立计数、`TRUST_PROXY` 下转发头分桶、60 秒窗口重置与桶容量淘汰、以及 OpenAPI 文档包含三个公开填写路径。
