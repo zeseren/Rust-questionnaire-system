@@ -63,7 +63,7 @@ pub(crate) struct PublishSurvey {
 pub(crate) const MAX_RESPONSES_LIMIT: i32 = 1_000_000;
 
 /// 局部修改回收设置：字段省略保留原值，null 清空对应配置，非空值替换。
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CollectionSettings {
     /// 首次发布前必须选定；发布后只能传原模式，不能更换。

@@ -408,8 +408,10 @@ fn collection_settings_deadline_distinguishes_omitted_cleared_and_set() {
     assert_eq!(设定.max_responses, Some(Some(120)));
     assert_eq!(设定.access_code, Some(Some("CS2401".to_owned())));
 
-    let error = serde_json::from_str::<CollectionSettings>(r#"{"mode":"匿名"}"#)
-        .expect_err("未知填写模式必须拒绝");
+    let result = serde_json::from_str::<CollectionSettings>(r#"{"mode":"匿名"}"#);
+    let Err(error) = result else {
+        panic!("未知填写模式必须拒绝");
+    };
     assert!(
         error.to_string().contains("unknown variant"),
         "未知填写模式必须定位到枚举变体：{error}"
@@ -864,12 +866,14 @@ async fn idempotency_conflict_uses_dedicated_error_code() {
     assert_eq!(码, "idempotency_conflict");
 }
 
-fn 预期账号头(值: &str) -> HeaderMap {
+fn 预期账号头(声明: &[&str]) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-expected-account",
-        HeaderValue::from_str(值).expect("测试头必须是合法 ASCII"),
-    );
+    for 值 in 声明 {
+        headers.append(
+            "x-expected-account",
+            HeaderValue::from_str(值).expect("测试头必须是合法 ASCII"),
+        );
+    }
     headers
 }
 
@@ -887,15 +891,22 @@ async fn expected_account_header_does_not_replace_auth_and_rejects_cross_account
         ensure_expected_account(&HeaderMap::new(), Some(a)).is_ok(),
         "登录限次旧客户端不带头必须保持可用"
     );
-    ensure_expected_account(&预期账号头(&a.to_string()), Some(a)).expect("同账号重试必须放行");
-    ensure_expected_account(&预期账号头(&a.to_string().to_uppercase()), Some(a))
+    let 账号 = a.to_string();
+    ensure_expected_account(&预期账号头(&[&账号]), Some(a)).expect("同账号重试必须放行");
+    ensure_expected_account(&预期账号头(&[&账号.to_uppercase()]), Some(a))
         .expect("UUID 文本大小写不影响身份核对");
 
     for (说明, headers, respondent) in [
-        ("已读 A 但 Cookie 是 B", 预期账号头(&a.to_string()), Some(b)),
-        ("匿名不可声明账号", 预期账号头(&a.to_string()), None),
-        ("格式错误", 预期账号头("not-a-uuid"), Some(a)),
-        ("空值", 预期账号头(""), Some(a)),
+        ("已读 A 但 Cookie 是 B", 预期账号头(&[&账号]), Some(b)),
+        ("匿名不可声明账号", 预期账号头(&[&账号]), None),
+        ("格式错误", 预期账号头(&["not-a-uuid"]), Some(a)),
+        ("空值", 预期账号头(&[""]), Some(a)),
+        ("重复相同账号", 预期账号头(&[&账号, &账号]), Some(a)),
+        (
+            "首个匹配但后值不同",
+            预期账号头(&[&账号, &b.to_string()]),
+            Some(a),
+        ),
     ] {
         let error = ensure_expected_account(&headers, respondent).expect_err("声明不一致必须拒绝");
         let (状态, 码, 消息) = 三元组(error).await;

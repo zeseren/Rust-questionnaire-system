@@ -170,7 +170,7 @@ authenticate(headers, &state.db).await
 - **报表与导出**（`reports.rs`）同样使用 `AuthUser` 并以所有者身份查询问卷。
 - **平台治理**（`admin.rs`）所有路由在使用 `AuthUser` 后调用 `require_admin`，非管理员返回 `403 forbidden`（“没有执行此操作的权限”）。治理操作约束、禁用账号删除会话与审计记录的完整链路见 [governance.md](governance.md)。
 - **禁用账号**：管理员禁用用户时，在同一事务中更新 `disabled = true` 并删除该用户全部会话、写入审计；管理员不能修改自己的状态。被禁用账号的既有 Cookie 立即失效。
-- **公开填写**（`submissions.rs`）：`anonymous` 模式完全忽略 Cookie；`login_once` 模式读取题面与正式提交时通过 `auth::authenticate` 校验会话并要求未提交过。`X-Expected-Account` 只在真实 Cookie 认证后核对浏览器冻结的账号，缺失时保持原行为，格式非法或不匹配返回 `409 account_changed`；详见 [submissions.md](submissions.md)。
+- **公开填写**（`submissions.rs`）：`anonymous` 模式完全忽略 Cookie；`login_once` 模式读取题面与正式提交时通过 `auth::authenticate` 校验会话并要求未提交过。可选的 `X-Expected-Account` 只在真实 Cookie 认证后核对浏览器冻结的账号，重复、格式非法或不匹配均返回 `409 account_changed`；详见 [submissions.md](submissions.md)。
 - **公开广场与公开元信息**（`plaza.rs`、`submissions.rs`）不要求认证；OpenAPI 中公开广场不声明 `cookieAuth`。
 
 ## 请求防护闸门

@@ -161,7 +161,7 @@ key_hash = hex(SHA256(idempotency_key.as_bytes()))
 
 1. **锁外请求检查**：校验幂等键、渠道、耗时，计算 `key_hash`。
 2. **开启事务并锁定问卷行**：`lock_public_survey` 调用 `state.db.begin()`，以 `SELECT ... FOR UPDATE`（`LockType::Update`）读取 `surveys` 的 16 个元数据列，不读取 `draft`。问卷不存在返回 `404 not_found`。若模式为 `login_once`，在同一事务内调用 `auth::authenticate` 验证 Cookie，失败返回 `401 unauthorized`；`anonymous` 或模式为空时 `respondent_id` 为 `None`，不解释 Cookie。随后在同一事务内读取发布者的 `users.disabled`。
-3. **核对预期账号**：如果请求带 `X-Expected-Account`，将其解析为 UUID，并要求它与认证得到的 `respondent_id` 完全一致，否则返回 `409 account_changed`。该头缺失时保持原有行为；它不覆盖认证结果，也不能让匿名提交取得账号作用域。
+3. **核对预期账号**：`X-Expected-Account` 可省略。提供时只能出现一次，且必须是与认证得到的 `respondent_id` 一致的 UUID。重复（即使值相同）、格式非法或账号不一致均返回 `409 account_changed`。该头不覆盖认证结果，也不能让匿名提交取得账号作用域。
 4. **查询历史幂等记录**：在事务中按 `(survey_id, scope, key_hash)` 查询 `responses`。`scope` 由 `submission_scope` 生成：匿名固定为 `"anonymous"`，登录账号为 `respondent_id.to_string()`。若找到历史记录但记录中的 `version_id` 与本次请求不同，立即返回 `409 idempotency_conflict`。
 5. **确定提交时间**：在取得行锁后调用 `repository::now_micros()` 得到 `submitted_at`；后续可用性判断、落库时间与自动关闭更新时间都使用这一时刻。
 6. **仅首次提交执行可用性检查**：

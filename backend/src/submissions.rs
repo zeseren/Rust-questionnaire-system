@@ -207,14 +207,14 @@ async fn public_survey_meta(
 /// `validation_failed`。`screen_out` 与 `complete` 都是正式记录，共享 `login_once` 的唯一约束；
 /// 仅 `complete` 计入有效份数上限 `max_responses`，达到上限时同事务自动置为 `closed`。
 /// 可选 `X-Expected-Account` 仅用于在 Cookie 认证后核对浏览器冻结的账号；缺失时保持旧行为，
-/// 不一致或格式非法返回 `409 account_changed`，不查询回执、不写入任何数据。
+/// 重复、不一致或格式非法返回 `409 account_changed`，不查询回执、不写入任何数据。
 #[utoipa::path(
     post,
     path = "/api/public/surveys/{id}/responses",
     tag = "公开填写",
     params(
         ("id" = Uuid, Path, description = "问卷编号"),
-        ("X-Expected-Account" = Option<Uuid>, Header, description = "浏览器冻结的原提交账号；仅在 Cookie 认证后核对，不作为身份来源，匿名填写不传"),
+        ("X-Expected-Account" = Option<Uuid>, Header, description = "浏览器冻结的原提交账号；仅在 Cookie 认证后核对，重复、不一致或格式非法返回 409 account_changed，不作为身份来源，匿名填写不传"),
         ("X-Survey-Access-Code" = Option<String>, Header, description = "启用口令门禁时必填，4..=16 位 ASCII 字母或数字")
     ),
     request_body = SubmitRequest,
@@ -681,15 +681,19 @@ pub(crate) fn submission_scope(respondent_id: Option<Uuid>) -> String {
 }
 
 /// 多标签页中 Pinia 缓存的账号可能落后于真实 Cookie：有声明头时，认证后的
-/// `respondent_id` 必须与声明完全一致；缺失、格式错误或不匹配均在写库前拒绝。
-/// 未带该头的现有客户端保持原行为。
+/// `respondent_id` 必须与声明完全一致；声明头缺失时保持旧行为，重复（即使值相同）、
+/// 格式错误、身份缺失或不匹配均在写库前拒绝。
 pub(crate) fn ensure_expected_account(
     headers: &HeaderMap,
     respondent_id: Option<Uuid>,
 ) -> AppResult<()> {
-    let Some(value) = headers.get(EXPECTED_ACCOUNT_HEADER) else {
+    let mut values = headers.get_all(EXPECTED_ACCOUNT_HEADER).iter();
+    let Some(value) = values.next() else {
         return Ok(());
     };
+    if values.next().is_some() {
+        return Err(account_changed());
+    }
     let expected = value
         .to_str()
         .ok()
